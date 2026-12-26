@@ -1,0 +1,433 @@
+use rusty_md::{Atom, Backend, Ensemble, Nep4, Settings, Simulation, System};
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Directory(PathBuf);
+impl Directory {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("rusty-md-cli-{}-{id}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cli(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rusty-md"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn error(out: Output, fragment: &str) {
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(fragment),
+        "expected {fragment:?} in {stderr:?}"
+    );
+}
+
+#[test]
+fn explicit_backend_and_nonzero_exit() {
+    error(cli(&["no-file"]), "missing --backend");
+    error(
+        cli(&["--backend", "auto", "no-file"]),
+        "unsupported backend",
+    );
+    error(
+        cli(&["--backend", "portable", "--backend", "avx512", "no-file"]),
+        "duplicate --backend",
+    );
+    error(
+        cli(&["--backend", "portable", "--workers", "0", "no-file"]),
+        "--workers",
+    );
+    error(cli(&["--backend", "portable"]), "missing input file");
+    assert!(cli(&["--help"]).status.success());
+    let version = cli(&["--version"]);
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap().trim(),
+        format!("rusty-md {}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+const SETUP: &str = r#"
+system xyz "seed #1.xyz" temperature 8 K seed 18446744073709551615
+potential lj sigma 3.405 A cutoff 8.5 A epsilon 10.32 meV
+timestep 0.0005 ps
+ensemble nvt svr seed 9223372036854775809 temperature 8 K tau 10 fs
+"#;
+
+fn make_input(dir: &Directory, body: &str) -> String {
+    let path = dir.0.join("hello world.rmd");
+    fs::write(dir.0.join("seed #1.xyz"),"2\nLattice=\"30 0 0 0 30 0 0 0 30\" Properties=id:I:1:species:S:1:pos:R:3\n-15 Ar 1 1 1\n91 Ar 5 1 1\n").unwrap();
+    fs::write(&path, format!("{SETUP}{body}")).unwrap();
+    path.to_str().unwrap().into()
+}
+
+#[test]
+fn quoted_paths_comments_and_multiframe_xyz_run_from_another_directory() {
+    for (backend, name) in [(Backend::Portable, "portable"), (Backend::Avx512, "avx512")] {
+        let dir = Directory::new();
+        let path = make_input(
+            &dir,
+            r#"
+output xyz "path with #.xyz"   # the comment starts outside the string
+modify insert Ar at (5 + step * 2) 1 1 Å every 1 fs
+output xyz to "path with #.xyz" every 2 steps
+output thermo to observations.txt every 2 steps
+run 1 step
+run 1.5 fs
+modify delete id -15
+output xyz "path with #.xyz"
+output print "done # { \"quoted\" }" step time atoms last_id
+"#,
+        );
+        let xyz = dir.0.join("path with #.xyz");
+        let check = cli(&["--check", "--workers", "2", "--backend", name, &path]);
+        if !backend.is_available() {
+            error(check, "unavailable");
+            continue;
+        }
+        assert!(check.status.success(), "{:?}", check);
+        assert!(!xyz.exists());
+        let out = cli(&["--workers", "2", &path, "--backend", name]);
+        assert!(out.status.success(), "{:?}", out);
+        assert_eq!(out.stdout, b"done # { \"quoted\" } 4 2 3 93\n");
+        assert_eq!(
+            fs::read_to_string(dir.0.join("observations.txt"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        let frames = fs::read_to_string(xyz).unwrap();
+        let mut lines = frames.lines();
+        for (step, ids) in [
+            (0, vec![-15, 91]),
+            (2, vec![-15, 91, 92]),
+            (4, vec![-15, 91, 92, 93]),
+            (4, vec![91, 92, 93]),
+        ] {
+            let frame = lines
+                .by_ref()
+                .take(ids.len() + 2)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let header = frame.lines().nth(1).unwrap();
+            assert!(header.contains("id:I:1"));
+            assert!(header.contains(&format!("Step={step} Time={}", step / 2)));
+            assert_eq!(System::parse_xyz(&frame).unwrap().ids, ids);
+        }
+        assert!(lines.next().is_none());
+    }
+}
+
+#[test]
+fn preflight_does_not_truncate_output_or_run_earlier_commands_on_static_errors() {
+    let dir = Directory::new();
+    let output = dir.0.join("saved.txt");
+    fs::write(&output, "previous data").unwrap();
+    for (body, message) in [
+        (
+            "output thermo to saved.txt\nrun 500 steps\nif false {unknown thing}",
+            "hello world.rmd:8:",
+        ),
+        ("output xyz to \"seed #1.xyz\"", "overwrite input"),
+        ("output thermo to \"hello world.rmd\"", "overwrite input"),
+        (
+            "output thermo to saved.txt\noutput xyz to saved.txt",
+            "cannot mix",
+        ),
+        (
+            "output thermo to saved.txt\nrun 1 steps\nmodify insert Qq at 0 0 0 A",
+            "unknown element",
+        ),
+        (
+            "output thermo to saved.txt\nrun 1 steps\nlet x = sqrt(3, 5)",
+            "arguments",
+        ),
+    ] {
+        let path = make_input(&dir, body);
+        let out = cli(&["--backend", "portable", &path]);
+        assert!(out.stdout.is_empty());
+        error(out, message);
+        assert_eq!(fs::read_to_string(&output).unwrap(), "previous data");
+    }
+}
+
+#[test]
+fn shipped_examples_run_unchanged_on_each_backend() {
+    // Use the documented relative layout without touching the user's trajectory.
+    let dir = Directory::new();
+    for file in [
+        "examples/fixed.rmd",
+        "examples/growth.rmd",
+        "examples/argon-fcc.xyz",
+        "tests/fixtures/synthetic/nep/FeC/nep.txt",
+        "examples/iron.xyz",
+    ] {
+        let path = dir.0.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::copy(file, path).unwrap();
+    }
+    fs::create_dir(dir.0.join("target")).unwrap();
+    for (backend, name) in [(Backend::Portable, "portable"), (Backend::Avx512, "avx512")] {
+        if !backend.is_available() {
+            continue;
+        }
+        let example = |file: &str| {
+            let path = dir.0.join("examples").join(file);
+            let out = cli(&["--backend", name, "--workers", "4", path.to_str().unwrap()]);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let thermo = example("fixed.rmd");
+        let rows: Vec<_> = thermo.lines().skip(1).collect();
+        assert_eq!(rows.len(), 5);
+        for (i, row) in rows.iter().enumerate() {
+            let fields: Vec<f64> = row.split_whitespace().map(|x| x.parse().unwrap()).collect();
+            assert_eq!(fields[..3], [50. * i as f64, 50. * i as f64, 108.]);
+            assert_eq!(fields[4] + fields[5], fields[6]);
+        }
+        let log = example("growth.rmd");
+        let mut rows = log.lines().skip(1);
+        let trajectory = fs::read_to_string(dir.0.join("target/growth.xyz")).unwrap();
+        let growth = fs::read_to_string(dir.0.join("examples/growth.rmd")).unwrap();
+        fs::write(
+            dir.0.join("examples/verbose.rmd"),
+            growth.replace("run 3 fs", "output print pressure every 1 step\nrun 3 fs"),
+        )
+        .unwrap();
+        assert_eq!(example("verbose.rmd").lines().count(), 85);
+        assert_eq!(
+            trajectory,
+            fs::read_to_string(dir.0.join("target/growth.xyz")).unwrap()
+        );
+
+        // Use the ordinary Rust API with an independent schedule and full
+        // observations. Only the script splits the 20..40 interval at 30.
+        let mut seed = System::read_xyz("examples/iron.xyz").unwrap();
+        seed.thermalize(300., 4815).unwrap();
+        let initial = seed.positions.clone();
+        let mut md = Simulation::new(
+            seed,
+            Nep4::read("tests/fixtures/synthetic/nep/FeC/nep.txt").unwrap(),
+            Settings {
+                backend,
+                workers: 4,
+                dt: 0.1,
+                ensemble: Ensemble::Svr {
+                    temperature: 300.,
+                    tau: 100.,
+                    seed: 7301,
+                },
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+        let mut lines = trajectory.lines();
+        for (i, carbons) in [vec![], vec![91], vec![92], vec![92, 93], vec![93, 94]]
+            .iter()
+            .enumerate()
+        {
+            let count = 4 + carbons.len();
+            let text = lines
+                .by_ref()
+                .take(count + 2)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let system = System::parse_xyz(&text).unwrap();
+            assert_eq!(system.ids[..4], [0, 7, 31, 90]);
+            assert_eq!(system.ids[4..], carbons[..]);
+            assert!(system.species[4..].iter().all(|s| s == "C"));
+            let step = i * 20;
+            let time = i * 2;
+            assert!(text.contains(&format!("Step={step} Time={time}")));
+            if i > 0 {
+                md.advance(20).unwrap();
+                let [x, y] = [[8.75, 8.75], [11.25, 8.75], [8.75, 11.25], [11.25, 11.25]][i - 1];
+                let mut carbon = Atom::new("C", [x, y, 13.]).unwrap();
+                carbon.velocity[2] = -0.02;
+                md.insert(carbon).unwrap();
+                if step % 40 == 0 {
+                    md.delete(90 + (step / 40) as i64).unwrap();
+                }
+                let row = rows.next().unwrap();
+                assert!(row.starts_with(&format!("{step} {time} {count} {} ", 90 + i)));
+                let observed: f64 = row.split_whitespace().last().unwrap().parse().unwrap();
+                let expected = initial
+                    .iter()
+                    .flatten()
+                    .zip(md.system().positions.iter().flatten())
+                    .map(|(p, q)| (p - q).powi(2))
+                    .sum::<f64>()
+                    / 4.;
+                assert!((observed - expected).abs() < 1e-14);
+            }
+            assert_eq!(system, *md.system());
+        }
+        assert!(lines.next().is_none());
+        assert!(rows.next().is_none());
+    }
+}
+
+#[test]
+fn production_origin_and_temperature_example_outputs() {
+    for (backend, name) in [(Backend::Portable, "portable"), (Backend::Avx512, "avx512")] {
+        if !backend.is_available() {
+            continue;
+        }
+        for (example, count) in [("production", 10), ("ramp", 24), ("sinusoid", 80)] {
+            let path = format!("examples/{example}.rmd");
+            let check = cli(&["--check", "--backend", name, &path]);
+            assert!(check.status.success(), "{check:?}");
+            let out = cli(&["--backend", name, "--workers", "2", &path]);
+            assert!(out.status.success(), "{out:?}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(text.lines().count(), 1 + count);
+            for line in text.lines().skip(1) {
+                let v: Vec<_> = line
+                    .split_whitespace()
+                    .map(|x| x.parse::<f64>().unwrap())
+                    .collect();
+                assert!(v.iter().all(|x| x.is_finite()));
+                if example == "production" {
+                    assert_eq!(v[2], v[1] - 3000.);
+                    assert!(v[3] > 0.);
+                } else {
+                    assert_eq!(v[1], v[0] - 1.);
+                    let expected = if example == "ramp" {
+                        300. + 1000. * (v[1] / 10000.).min(1.)
+                    } else {
+                        1300. + 100. * (std::f64::consts::TAU * v[1] / 10000.).sin()
+                    };
+                    assert!((v[2] - expected).abs() < 1e-10);
+                    assert!(v[3] > 0.);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn neither_check_nor_execution_truncates_hard_linked_inputs_or_destinations() {
+    for linked in ["initial.xyz", "nep.txt", "protocol.rmd", "first.txt"] {
+        let dir = Directory::new();
+        let base = &dir.0;
+        fs::copy("tests/fixtures/angular/model.xyz", base.join("initial.xyz")).unwrap();
+        fs::copy("tests/fixtures/angular/nep.txt", base.join("nep.txt")).unwrap();
+        fs::write(base.join("first.txt"), "keep preceding output").unwrap();
+        let source = base.join("protocol.rmd");
+        fs::write(&source,"system initial.xyz\npotential nep4 nep.txt\noutput print 2 to first.txt\nrun 1 step\noutput print 3 to alias.txt\n").unwrap();
+        fs::hard_link(base.join(linked), base.join("alias.txt")).unwrap();
+        let names = [
+            "initial.xyz",
+            "nep.txt",
+            "protocol.rmd",
+            "first.txt",
+            "alias.txt",
+        ];
+        let snapshot = || names.map(|name| fs::read(base.join(name)).unwrap());
+        let before = snapshot();
+        for check in [true, false] {
+            let mut args = vec!["--backend", "portable", source.to_str().unwrap()];
+            if check {
+                args.push("--check");
+            }
+            let out = cli(&args);
+            assert_eq!(snapshot(), before, "linked to {linked}, check {check}");
+            error(
+                out,
+                if linked == "first.txt" {
+                    "conflicting outputs"
+                } else {
+                    "overwrite input"
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn recheck_identity_on_execution_and_on_the_opened_handle() {
+    use rusty_md::Protocol;
+    use std::io::{self, Write};
+    struct LinkOnWrite<'a>(&'a Directory, bool);
+    impl Write for LinkOnWrite<'_> {
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if !self.1 {
+                self.1 = true;
+                let dir = &self.0.0;
+                fs::hard_link(dir.join("seed #1.xyz"), dir.join("late.txt"))?;
+            }
+            Ok(data.len())
+        }
+    }
+    let dir = Directory::new();
+    let path = make_input(&dir, "output print 10\noutput print 11 to late.txt\n");
+    let protocol = Protocol::read(path).unwrap();
+    let input = dir.0.join("seed #1.xyz");
+    let alias = dir.0.join("late.txt");
+    let before = fs::read(&input).unwrap();
+    fs::hard_link(&input, &alias).unwrap();
+    assert!(protocol.check(Backend::Portable, 1).is_err());
+    let mut out = Vec::new();
+    assert!(protocol.execute(Backend::Portable, 1, &mut out).is_err());
+    assert!(out.is_empty());
+    assert_eq!(fs::read(&input).unwrap(), before);
+    fs::remove_file(alias).unwrap();
+    protocol.check(Backend::Portable, 1).unwrap();
+    let error = protocol
+        .execute(Backend::Portable, 1, LinkOnWrite(&dir, false))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("overwrite input"), "{error}");
+    assert_eq!(fs::read(input).unwrap(), before);
+}
+
+#[test]
+fn recurring_delete_rejected_before_output_with_location_and_no_truncation() {
+    let dir = Directory::new();
+    let script = dir.0.join("delete.rmd");
+    let output = dir.0.join("saved.txt");
+    fs::copy("examples/argon-fcc.xyz", dir.0.join("unit.xyz")).unwrap();
+    fs::write(&output, "still here").unwrap();
+    let prefix = "system unit.xyz repeat 3 3 3\npotential lj epsilon 0.01032 eV sigma 3.405 A cutoff 8.5 A\ntimestep 1 fs\noutput print 5 to saved.txt\n";
+    for body in [
+        "modify delete id 1 every 1 step\nrun 2 steps",
+        "modify delete id 1 every 1 step\nrun 1 step\nrun 0 steps\nensemble nve\nrun 1 step",
+        "modify delete id 1 every 0.5 fs\nrun 1 step",
+        "modify delete id 1 every 1.5 fs\nrun 2 steps\nif atoms > 3 { run 1 step } else { run 2 steps }",
+        "modify delete id 1 every 5000000 steps\nfor i in 1..=10000000 { run 1 step }",
+    ] {
+        fs::write(&script, format!("{prefix}{body}")).unwrap();
+        for check in [true, false] {
+            let mut args = vec!["--backend", "portable", script.to_str().unwrap()];
+            if check {
+                args.push("--check");
+            }
+            let out = cli(&args);
+            assert!(out.stdout.is_empty());
+            error(out, "delete.rmd:5:1: cannot delete the same ID 1 twice");
+            assert_eq!(fs::read_to_string(&output).unwrap(), "still here");
+        }
+    }
+}

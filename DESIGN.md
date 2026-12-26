@@ -1,0 +1,160 @@
+# rusty-md design philosophy
+
+**Document version 0.7**
+
+rusty-md is a high-performance molecular dynamics (MD) code written in Rust for systems of **a few hundred to a few thousand atoms**. The goal is to minimize time to solution for a single trajectory, targeting **microseconds of simulated time per wall-clock day (µs/day)**.
+
+**Think of rusty-md as a compiler for MD simulations.** Given a backend, potential, and simulation settings, select a statically specialized program for the entire MD hot loop. Aim for the performance of a hand-written loop for the same physics and hardware.
+
+## Input language
+
+**Treat the input script as the source code of a simulation protocol.** Combine GPUMD’s concise, keyword-based commands with the scripting capabilities of LAMMPS and the structured control flow of modern programming languages.
+
+Prioritize human readability, conciseness, and consistency. Use descriptive keywords, named parameters, and explicit physical units. Keep simple simulations simple while allowing complex simulation protocols to be expressed directly in the input script.
+
+Use whitespace to separate arguments, newlines to terminate statements, `#` for comments, and braces to delimit blocks. Filenames, paths, element symbols, and other simple arguments require no quotation marks. Allow double quotes for arguments containing whitespace.
+
+### Core keywords
+
+Keep the top-level vocabulary small and stable. Extend functionality through subcommands and parameters wherever possible.
+
+| Keyword | Purpose |
+|---|---|
+| `let` | Declare variables and evaluate expressions. |
+| `system` | Define the atomic system. |
+| `potential` | Specify the interatomic potential. |
+| `timestep` | Specify the integration timestep. |
+| `ensemble` | Define the statistical ensemble and thermostat. |
+| `compute` | Perform scientific calculations and analyses. |
+| `output` | Write simulation data and results. |
+| `modify` | Modify the simulation state. |
+| `run` | Advance the simulation. |
+
+### Variables and control flow
+
+Support arithmetic expressions, mathematical functions, comparisons, logical expressions, and standard control-flow constructs including `if`, `else`, `for`, `while`, `break`, and `continue`.
+
+Ordinary variables are evaluated when their declaration is executed. Dynamic variables, declared using `let dynamic`, are evaluated on demand from the current simulation state.
+
+Preserve the order of operations. Expressions must reflect the simulation state at the point of evaluation, independently of the output schedule.
+
+### Computation, output, and modification
+
+Separate scientific analysis (`compute`), data output (`output`), and state modification (`modify`).
+
+Use `compute` for operations such as radial distribution functions, mean squared displacements, self-diffusion coefficients, viscosity, etc. Allow computations to be named using `as` and their results to be referenced by other commands and expressions.
+
+Support the `every` modifier for scheduling recurring computations, outputs, and modifications using either physical time or MD steps. Keep computation and output frequencies independent. Without `every`, output and modification commands execute immediately.
+
+Preserve scheduled operations and accumulated measurements across consecutive run segments.
+
+### Compilation and execution
+
+Translate input scripts and Rust API calls into a common simulation specification. Analyze and validate the complete protocol before execution wherever possible. Provide clear diagnostics identifying the source location of errors.
+
+Resolve static expressions and dependencies ahead of execution. Evaluate dynamic expressions only when required. Allow the compiler to specialize execution programs, combine compatible operations, reuse intermediate results, and eliminate unnecessary calculations.
+
+Keep script parsing and interpretation outside the MD hot loop.
+
+## Specialize the whole hot loop
+
+Use Rust’s generics, const generics, macros, etc. as needed to compile variants for different backends, potential families, integrators, thermostats, and observable requirements. Resolve these choices once at setup to avoid repeated dispatch inside the loop. Favor measured gains in trajectory throughput over a smaller binary.
+
+Keep masses, timesteps, cutoffs, and NEP weights as data. Support arbitrary valid model dimensions within documented limits. Decisions that depend on the evolving state, such as when to rebuild a neighbor list, belong inside the loop.
+
+Compute quantities only when required. An NVE run sampling energy every 100 steps can skip intermediate energy reductions. A thermostat may need kinetic energy every step.
+
+For a fixed set of atoms, velocity Verlet needs one initial force evaluation and one per step. Reuse these evaluations for observations and across unchanged run segments.
+
+## Separate physics from execution
+
+Physical models define equations, dependencies, and state transitions. Each backend chooses layouts, traversal, and scheduling. Allow compatible operations to share a pass over the atoms without forcing intermediate arrays or synchronization at module boundaries.
+
+Keep simulation state resident on the backend. Reuse worker-local scratch space so ordinary timesteps require no heap allocation. Neighbor-list rebuilds may grow storage as needed.
+
+Splitting an unchanged run into segments must preserve the dynamics, thermostat state, random streams, observation schedule, and neighbor-list displacement history.
+
+## Variable particle count
+
+Treat the active atom count as runtime data. Keep it fixed within each MD segment and allow insertion and deletion between segments. Retain the specialized program, prepared potential, backend resources, and persistent CPU worker team across changes. Allow the protocol to introduce species supported by the potential even if they are absent initially.
+
+Keep storage capacity separate from the active atom count. Grow storage as needed between segments without adding work to ordinary timesteps.
+
+Allow higher-level programs to combine specialized MD and for example Monte Carlo phases that share backend-resident state. As an example, rejected trials must leave the physical state and cached forces unchanged. After insertion or deletion, ensure that neighbor data, forces, kinetic energy, degrees of freedom, and thermostat state are consistent with the new system and the simulation protocol before MD resumes.
+
+### Atom IDs
+
+Give each atom a unique integer ID. If the initial extended XYZ frame declares an `id` property (`id:I:1`), preserve its values exactly. Reject missing, malformed, or duplicate IDs when the property is declared. If it is absent, assign IDs from 1 to N in the order the atoms appear in the file.
+
+Keep IDs stable across run segments, internal reordering, and changes in atom count. Give each inserted atom a fresh ID and never reuse a deleted atom’s ID within the trajectory. Write `id:I:1` in every extended XYZ output frame.
+
+## Execution backends
+
+The first release requires two CPU backends.
+
+- **Portable CPU** runs across architectures without requiring a specific SIMD instruction set.
+- **AVX-512** targets the AVX-512 subsets of the AMD Zen 5 (`znver5`) ISA profile. Isolate specialized instructions from portable code and verify CPU and operating system support at setup.
+
+Keep the physical specification independent of CPU execution choices so future backends can use NVIDIA CUDA or AMD ROCm.
+
+### One persistent worker team per CPU simulation
+
+Create one fixed team at setup and reuse it across all timesteps and run segments. Every threaded phase shares this team. Never spawn threads in the hot loop or create separate pools per phase.
+
+Vary work assignments and active participation as costs change. Run a phase serially when that is faster. Exploit parallelism across atoms and within each environment. For small systems, NEP can expose additional parallelism across neighbors, descriptor channels, and hidden neurons.
+
+## First production release
+
+Both CPU backends must support velocity Verlet integration for every listed potential in NVE and NVT.
+
+| Component | Required support |
+| --- | --- |
+| Pair potentials | Lennard-Jones 12–6 and Morse, both truncated and unshifted. |
+| Machine learning interatomic potentials | NEP4 models (`nep4` and `nep4_zbl`), including optional universal ZBL repulsion with fixed switching radii. |
+| Ensembles and thermostats | NVE without a thermostat. NVT with either a four-element Nosé–Hoover chain (NHC) or global stochastic velocity rescaling (SVR). |
+| Neighbor list | Buffered Verlet list with a configurable skin for fixed, fully periodic orthorhombic and triclinic cells. |
+
+Use Å, fs, amu, eV, and K. For unconstrained dynamics, use 3N degrees of freedom for both temperature and thermostatting. Sample kinetic quantities after the full step, including thermostat scaling. Assign SVR draws by seed and absolute step, independently of worker scheduling, worker count, and output frequency.
+
+Match species by symbol to NEP4 model indices, even when only a subset is present. Support global and species-specific radial and angular cutoffs and all six optional `l_max` switches. Document limits and reject unsupported models clearly at setup. Treat neighbor counts in model files as hints and accommodate larger environments.
+
+The buffered neighbor set covers all periodic images at or within the applicable cutoff plus skin, excluding only the atom’s own zero image. Full lists, half lists, and equivalent representations must account for each physical contribution exactly once and provide complete NEP environments.
+
+Preserve image identities across boundary crossings. Rebuild before force evaluation if any atom’s unwrapped displacement since the last build exceeds half the skin. Use current distances for physical cutoffs. Truncated pair energies and forces vanish at and beyond the cutoff.
+
+## Validate correctness
+
+Check energies, forces, and virials against independent double-precision references using documented absolute and relative tolerances, including for approximate math and reduced precision. Test neighbor coverage against exhaustive image enumeration.
+
+Away from cutoff discontinuities, check forces by finite differences of energy. Check the total configurational virial (eV) by deforming cell and positions together. For `r′ = (I + ε)r`, verify `W[a,b] = −∂U/∂ε[b,a]` at zero deformation.
+
+Compare short-time integration, NVE conservation, and NVT statistics across backends and worker counts. Account for energy jumps when pairs cross unshifted cutoffs. Long trajectories may diverge even when both implementations are correct.
+
+Prefer safe Rust. Isolate `unsafe` operations behind narrow interfaces with documented safety invariants.
+
+## Benchmarking and performance optimization
+
+**Optimizations must generalize across supported potential parameterizations and system sizes.** Use hardware capabilities and workload properties such as neighbor populations and descriptor dimensions. Never hard-code execution paths, worker counts, or tuning tables for particular benchmark systems, atom counts, NEP models, or parameter combinations.
+
+Measure complete timesteps, including rebuilds, synchronization, and reductions. Report wall time per step, µs/day (1 fs timestep), and variability across repeated runs under matched settings and hardware budgets. Use kernel timings to locate bottlenecks.
+
+Check gains and regressions on systems and models held out from tuning. Vary size, composition, geometry, and NEP parameterization. When performance is equivalent, prefer the simpler design.
+
+## References
+
+| Topic | Sources |
+| --- | --- |
+| Input language | GPUMD [simulation protocol](https://gpumd.org/gpumd/input_files/run_in.html). LAMMPS [variables and expressions](https://docs.lammps.org/variable.html), [loops](https://docs.lammps.org/Howto_multiple.html), and [conditionals](https://docs.lammps.org/if.html). |
+| Rust specialization | The Rust Reference on [generics](https://doc.rust-lang.org/reference/items/generics.html) and [macros](https://doc.rust-lang.org/reference/macros.html), and the Rust Compiler Development Guide on [monomorphization](https://rustc-dev-guide.rust-lang.org/backend/monomorph.html). |
+| CPU features and safety | LLVM’s [Zen 5 feature set](https://llvm.org/doxygen/X86TargetParser_8cpp_source.html#l00242), Rust’s [code generation attributes](https://doc.rust-lang.org/reference/attributes/codegen.html), [runtime feature detection](https://doc.rust-lang.org/std/macro.is_x86_feature_detected.html), and [unsafe Rust](https://doc.rust-lang.org/book/ch20-01-unsafe-rust.html). |
+| Velocity Verlet | W. C. Swope et al., [J. Chem. Phys. **76**, 637–649 (1982)](https://doi.org/10.1063/1.442716), Appendix. |
+| Buffered neighbor lists and periodic images | L. Verlet, [Phys. Rev. **159**, 98–103 (1967)](https://doi.org/10.1103/PhysRev.159.98). LAMMPS documentation on [neighbor lists](https://docs.lammps.org/stable/Developer_par_neigh.html) and [periodic replicas](https://docs.lammps.org/stable/Developer_par_comm.html). |
+| Pair potential equations | LAMMPS documentation for [Lennard-Jones 12–6](https://docs.lammps.org/pair_lj.html) and [Morse](https://docs.lammps.org/pair_morse.html). |
+| NEP descriptors and NEP4 | Z. Fan et al., [J. Chem. Phys. **157**, 114801 (2022)](https://doi.org/10.1063/5.0106617). K. Song et al., [Nat. Commun. **15**, 10208 (2024)](https://doi.org/10.1038/s41467-024-54554-x). |
+| NEP4 model files | The [GPUMD v5.9.1 reader](https://raw.githubusercontent.com/brucefan1983/GPUMD/v5.9.1/src/force/nep.cu) illustrates the `nep4` and `nep4_zbl` headers and switching radii. |
+| Universal ZBL repulsion | J. F. Ziegler, J. P. Biersack and U. Littmark, [*The Stopping and Range of Ions in Solids*](https://agris.fao.org/search/en/providers/122535/records/65dde9ba4c5aef494fd72ca3) (Pergamon, 1985). |
+| Many-body forces and virials | Z. Fan et al., [Phys. Rev. B **92**, 094301 (2015)](https://doi.org/10.1103/PhysRevB.92.094301). |
+| Nosé–Hoover chains | G. J. Martyna, M. L. Klein and M. Tuckerman, [J. Chem. Phys. **97**, 2635–2643 (1992)](https://doi.org/10.1063/1.463940). |
+| Stochastic velocity rescaling | G. Bussi, D. Donadio and M. Parrinello, [J. Chem. Phys. **126**, 014101 (2007)](https://doi.org/10.1063/1.2408420). |
+| Physical validation | P. T. Merz and M. R. Shirts, [PLoS ONE **13**, e0202764 (2018)](https://doi.org/10.1371/journal.pone.0202764). |
+| Performance measurement | T. Hoefler and R. Belli, [*Scientific Benchmarking of Parallel Computing Systems*](https://doi.org/10.1145/2807591.2807644), SC15 (2015). |

@@ -1,0 +1,837 @@
+//! Numeric expressions. Names become slots or direct reads. The MD loop
+//! never sees the expression tree, symbol table or parser.
+mod target;
+use super::{Binding, Context, Reading, Symbols};
+use crate::{Error, KB, Result, Sample, System, Vec3, invalid, simulation::Need};
+use std::cmp::Ordering;
+use std::fmt;
+use std::sync::Arc;
+pub(super) use target::Watches;
+
+/// Integer literals, step numbers and IDs never pass through a double.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Number {
+    Int(i128),
+    Real(f64),
+}
+
+impl fmt::Display for Number {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Int(x) => x.fmt(out),
+            Self::Real(x) => x.fmt(out),
+        }
+    }
+}
+
+impl Number {
+    pub fn real(x: f64) -> Result<Self> {
+        if x.is_finite() {
+            Ok(Self::Real(x))
+        } else {
+            invalid("non-finite expression result")
+        }
+    }
+
+    pub fn float(self) -> f64 {
+        match self {
+            Self::Int(x) => x as f64,
+            Self::Real(x) => x,
+        }
+    }
+
+    pub fn integer<T: TryFrom<i128>>(self, what: &str) -> Result<T> {
+        let n = match self {
+            Self::Int(n) => Some(n),
+            Self::Real(x) if x.fract() == 0. && x >= i128::MIN as f64 && x < i128::MAX as f64 => {
+                Some(x as i128)
+            }
+            _ => None,
+        };
+        n.and_then(|x| T::try_from(x).ok()).ok_or_else(|| {
+            Error(format!(
+                "expected an in-range integer for {what}, got {self}"
+            ))
+        })
+    }
+
+    fn boolean(b: bool) -> Self {
+        Self::Int(i128::from(b))
+    }
+
+    fn compare(self, other: Self) -> Ordering {
+        // Comparing an ID with a real must not round the ID first.
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a.cmp(&b),
+            (Self::Real(a), Self::Real(b)) => a.partial_cmp(&b).unwrap(),
+            (Self::Int(a), Self::Real(b)) => {
+                if b >= i128::MAX as f64 {
+                    return Ordering::Less;
+                }
+                if b < i128::MIN as f64 {
+                    return Ordering::Greater;
+                }
+                a.cmp(&(b as i128))
+                    .then_with(|| 0_f64.partial_cmp(&b.fract()).unwrap())
+            }
+            _ => other.compare(self).reverse(),
+        }
+    }
+    pub fn truth(self) -> bool {
+        self.float() != 0.
+    }
+}
+
+struct Inputs<'a> {
+    dt: f64,
+    step: u64,
+    system: &'a System,
+    sample: Option<Sample>,
+    target: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+enum Field {
+    Step,
+    Time,
+    Timestep,
+    Atoms,
+    Volume,
+    LastId,
+    Temperature,
+    TargetTemperature,
+    Kinetic,
+    Potential,
+    Total,
+    Pressure,
+}
+
+impl Field {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "step" => Self::Step,
+            "time" => Self::Time,
+            "dt" => Self::Timestep,
+            "atoms" | "count" => Self::Atoms,
+            "volume" => Self::Volume,
+            "last_id" => Self::LastId,
+            "temperature" => Self::Temperature,
+            "target_temperature" => Self::TargetTemperature,
+            "kinetic" => Self::Kinetic,
+            "potential" => Self::Potential,
+            "total" => Self::Total,
+            "pressure" => Self::Pressure,
+            _ => return None,
+        })
+    }
+
+    fn need(self) -> Need {
+        match self {
+            Self::Temperature | Self::Kinetic => Need::Kinetic,
+            Self::Potential | Self::Total => Need::Energy,
+            Self::Pressure => Need::Full,
+            _ => Need::Forces,
+        }
+    }
+
+    fn read(self, md: Inputs<'_>) -> Result<Number> {
+        let s = md.system;
+        let missing = || Error("requested observable missing at this step".into());
+        let sample = || md.sample.ok_or_else(missing);
+        Number::real(match self {
+            Self::Step => return Ok(Number::Int(md.step as i128)),
+            Self::Time => md.step as f64 * md.dt,
+            Self::Timestep => md.dt,
+            Self::Atoms => return Ok(Number::Int(s.ids.len() as i128)),
+            Self::LastId => return Ok(Number::Int(*s.ids.last().unwrap() as i128)),
+            Self::Volume => s.cell.volume(),
+            Self::Temperature => sample()?.temperature,
+            Self::TargetTemperature => md.target.unwrap_or(0.),
+            Self::Kinetic => sample()?.kinetic,
+            Self::Potential => sample()?.potential.ok_or_else(missing)?,
+            Self::Total => sample()?.total_energy().ok_or_else(missing)?,
+            Self::Pressure => {
+                let t = sample()?;
+                let w = t.virial.ok_or_else(missing)?;
+                (2. * t.kinetic + w[0][0] + w[1][1] + w[2][2]) / (3. * s.cell.volume())
+            }
+        })
+    }
+}
+
+fn builtin(name: &str) -> Option<Number> {
+    Some(match name {
+        "pi" => Number::Real(std::f64::consts::PI),
+        "e" => Number::Real(std::f64::consts::E),
+        "kb" => Number::Real(KB),
+        "true" => Number::Int(1),
+        "false" => Number::Int(0),
+        _ => return None,
+    })
+}
+
+pub(super) fn check_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.starts_with(|c: char| c.is_ascii_digit())
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        || builtin(name).is_some()
+        || Field::parse(name).is_some()
+        || matches!(
+            name,
+            "and" | "or" | "not" | "in" | "as" | "every" | "to" | "dynamic"
+        )
+    {
+        return invalid(format!("invalid or reserved name {name:?}"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Binary {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Pow,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+impl Binary {
+    fn parse(token: &str) -> Option<(Self, u8)> {
+        use Binary::*;
+        Some(match token {
+            "||" | "or" => (Or, 1),
+            "&&" | "and" => (And, 2),
+            "==" => (Eq, 3),
+            "!=" => (Ne, 3),
+            "<" => (Lt, 4),
+            "<=" => (Le, 4),
+            ">" => (Gt, 4),
+            ">=" => (Ge, 4),
+            "+" => (Add, 5),
+            "-" => (Sub, 5),
+            "*" => (Mul, 6),
+            "/" => (Div, 6),
+            "%" => (Rem, 6),
+            "^" | "**" => (Pow, 8),
+            _ => return None,
+        })
+    }
+
+    fn shortcut(self, x: Number) -> Option<Number> {
+        match self {
+            Self::And if !x.truth() => Some(Number::Int(0)),
+            Self::Or if x.truth() => Some(Number::Int(1)),
+            _ => None,
+        }
+    }
+
+    fn apply(self, x: Number, y: Number) -> Result<Number> {
+        use Binary::*;
+        use Number::Int;
+        let (a, b) = (x.float(), y.float());
+        if matches!(self, Div | Rem) && b == 0. {
+            return invalid("division by zero");
+        }
+        if let (Int(i), Int(j)) = (x, y) {
+            let exact = match self {
+                Add => Some(i.checked_add(j)),
+                Sub => Some(i.checked_sub(j)),
+                Mul => Some(i.checked_mul(j)),
+                Rem => Some(i.checked_rem(j)),
+                Div if i.checked_rem(j) == Some(0) => Some(i.checked_div(j)),
+                _ => None,
+            };
+            if let Some(value) = exact {
+                return value
+                    .map(Int)
+                    .ok_or_else(|| Error("integer expression overflow".into()));
+            }
+        }
+        Ok(match self {
+            Eq => Number::boolean(x.compare(y) == Ordering::Equal),
+            Ne => Number::boolean(x.compare(y) != Ordering::Equal),
+            Lt => Number::boolean(x.compare(y).is_lt()),
+            Le => Number::boolean(x.compare(y).is_le()),
+            Gt => Number::boolean(x.compare(y).is_gt()),
+            Ge => Number::boolean(x.compare(y).is_ge()),
+            And => Number::boolean(x.truth() && y.truth()),
+            Or => Number::boolean(x.truth() || y.truth()),
+            Add => Number::real(a + b)?,
+            Sub => Number::real(a - b)?,
+            Mul => Number::real(a * b)?,
+            Div => Number::real(a / b)?,
+            Rem => Number::real(a % b)?,
+            Pow => Number::real(a.powf(b))?,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Function {
+    One(fn(f64) -> f64),
+    Two(fn(f64, f64) -> f64),
+    Abs,
+    Round(fn(f64) -> f64),
+    Min,
+    Max,
+    Id,
+    Mass,
+    Position(usize),
+    Velocity(usize),
+    Force(usize),
+}
+
+impl Function {
+    fn parse(name: &str) -> Result<Self> {
+        use Function::*;
+        Ok(match name {
+            "sqrt" => One(f64::sqrt),
+            "cbrt" => One(f64::cbrt),
+            "exp" => One(f64::exp),
+            "ln" | "log" => One(f64::ln),
+            "log10" => One(f64::log10),
+            "log2" => One(f64::log2),
+            "sin" => One(f64::sin),
+            "cos" => One(f64::cos),
+            "tan" => One(f64::tan),
+            "asin" => One(f64::asin),
+            "acos" => One(f64::acos),
+            "atan" => One(f64::atan),
+            "sinh" => One(f64::sinh),
+            "cosh" => One(f64::cosh),
+            "tanh" => One(f64::tanh),
+            "abs" => Abs,
+            "floor" => Round(f64::floor),
+            "ceil" => Round(f64::ceil),
+            "round" => Round(f64::round),
+            "trunc" => Round(f64::trunc),
+            "min" => Min,
+            "max" => Max,
+            "pow" => Two(f64::powf),
+            "atan2" => Two(f64::atan2),
+            "hypot" => Two(f64::hypot),
+            "id" => Id,
+            "mass" => Mass,
+            "x" => Position(0),
+            "y" => Position(1),
+            "z" => Position(2),
+            "vx" => Velocity(0),
+            "vy" => Velocity(1),
+            "vz" => Velocity(2),
+            "fx" => Force(0),
+            "fy" => Force(1),
+            "fz" => Force(2),
+            _ => return invalid(format!("unknown function {name:?}")),
+        })
+    }
+
+    fn apply(self, x: Number, y: Option<Number>, md: Option<(&System, &[Vec3])>) -> Result<Number> {
+        use Function::*;
+        match self {
+            One(f) => Number::real(f(x.float())),
+            Two(f) => Number::real(f(x.float(), y.unwrap().float())),
+            Abs => match x {
+                Number::Int(i) => i
+                    .checked_abs()
+                    .map(Number::Int)
+                    .ok_or_else(|| Error("integer expression overflow".into())),
+                Number::Real(r) => Number::real(r.abs()),
+            },
+            Round(f) => match x {
+                Number::Int(_) => Ok(x),
+                Number::Real(r) => Number::real(f(r)),
+            },
+            Min | Max => {
+                let y = y.unwrap();
+                let take_y = if matches!(self, Min) {
+                    x.compare(y).is_gt()
+                } else {
+                    x.compare(y).is_lt()
+                };
+                Ok(if take_y { y } else { x })
+            }
+            _ => {
+                let (s, forces) = md.unwrap();
+                if matches!(self, Id) {
+                    let i: usize = x.integer("atom index")?;
+                    let id = s
+                        .ids
+                        .get(i)
+                        .ok_or_else(|| Error(format!("atom index {i} out of bounds")))?;
+                    return Ok(Number::Int(*id as i128));
+                }
+                let id: i64 = x.integer("atom ID")?;
+                let i = s
+                    .ids
+                    .iter()
+                    .position(|&n| n == id)
+                    .ok_or_else(|| Error(format!("no atom with ID {id}")))?;
+                Ok(Number::Real(match self {
+                    Mass => s.masses[i],
+                    Position(k) => s.positions[i][k],
+                    Velocity(k) => s.velocities[i][k],
+                    Force(k) => forces[i][k],
+                    _ => unreachable!(),
+                }))
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Selector {
+    Scalar,
+    Bin(Expr),
+    Samples,
+    Time,
+    Lag,
+    Atoms,
+}
+
+impl Selector {
+    fn get(
+        &self,
+        reading: Option<&Reading>,
+        index: impl FnOnce() -> Result<Number>,
+    ) -> Result<Number> {
+        if matches!(self, Selector::Samples) {
+            return Ok(Number::Int(reading.map_or(0, |r| r.samples) as i128));
+        }
+        let r = reading.ok_or_else(|| Error("computation has no sample yet".into()))?;
+        Ok(match self {
+            Selector::Scalar => r.scalar(),
+            Selector::Bin(_) => {
+                let i: usize = index()?.integer("RDF bin")?;
+                Number::Real(
+                    *r.values
+                        .get(i)
+                        .ok_or_else(|| Error(format!("RDF bin {i} out of bounds")))?,
+                )
+            }
+            Selector::Time => Number::Real(r.time),
+            Selector::Lag => Number::Real(r.lag),
+            Selector::Atoms => Number::Int(r.atoms as i128),
+            Selector::Samples => unreachable!(),
+        })
+    }
+}
+
+#[derive(Clone)]
+enum Node {
+    Literal(Number),
+    Slot(usize),
+    Live(Field),
+    Read(usize, Selector),
+    Not(Expr),
+    Binary(Binary, Expr, Expr),
+    Call(Function, Expr, Option<Expr>),
+}
+
+#[derive(Clone)]
+pub(super) struct Expr {
+    node: Arc<Node>,
+    pub need: Need,
+    depth: u8,
+    visits: u32,
+}
+
+impl Expr {
+    // Parser nesting alone misses long left-associated operators and
+    // chains of aliases. Bound the evaluated tree as it is assembled.
+    fn make(node: Node) -> Result<Self> {
+        let (mut depth, mut visits) = (1, 1);
+        let mut need = Need::Forces;
+        let mut child = |x: &Self| {
+            depth = depth.max(x.depth + 1);
+            visits += x.visits;
+            need = need.max(x.need);
+        };
+        match &node {
+            Node::Literal(_) | Node::Slot(_) => {}
+            Node::Live(field) => need = field.need(),
+            Node::Read(_, Selector::Bin(x)) | Node::Not(x) => child(x),
+            Node::Read(_, _) => {}
+            Node::Binary(_, x, y) => {
+                child(x);
+                child(y);
+            }
+            Node::Call(_, x, y) => {
+                child(x);
+                if let Some(y) = y {
+                    child(y);
+                }
+            }
+        }
+        if depth > 128 || visits > 1_000_000 {
+            return invalid(
+                "expression after expanding dynamic variables is too large or too deep",
+            );
+        }
+        Ok(Self {
+            node: Arc::new(node),
+            need,
+            depth,
+            visits,
+        })
+    }
+    pub fn literal(x: Number) -> Self {
+        Self {
+            node: Arc::new(Node::Literal(x)),
+            need: Need::Forces,
+            depth: 1,
+            visits: 1,
+        }
+    }
+    pub fn scaled(self, scale: f64) -> Result<Self> {
+        if scale == 1. {
+            Ok(self)
+        } else {
+            Self::binary(Binary::Mul, self, Self::literal(Number::Real(scale)))
+        }
+    }
+    pub fn constant(&self) -> Option<Number> {
+        if let Node::Literal(x) = *self.node {
+            Some(x)
+        } else {
+            None
+        }
+    }
+
+    // A scheduled command captures ordinary variables and loop indices
+    // once. State lookups and named measurements can change at each tick.
+    pub fn fixed_when_captured(&self) -> bool {
+        match &*self.node {
+            Node::Literal(_) | Node::Slot(_) | Node::Live(Field::Timestep | Field::Volume) => true,
+            Node::Live(_) | Node::Read(..) => false,
+            Node::Not(x) => x.fixed_when_captured(),
+            Node::Binary(_, x, y) => x.fixed_when_captured() && y.fixed_when_captured(),
+            Node::Call(op, x, y) => {
+                matches!(
+                    op,
+                    Function::One(_)
+                        | Function::Two(_)
+                        | Function::Abs
+                        | Function::Round(_)
+                        | Function::Min
+                        | Function::Max
+                ) && x.fixed_when_captured()
+                    && y.as_ref().is_none_or(Self::fixed_when_captured)
+            }
+        }
+    }
+
+    fn binary(op: Binary, x: Self, y: Self) -> Result<Self> {
+        if let Some(a) = x.constant() {
+            if let Some(v) = op.shortcut(a) {
+                return Ok(Self::literal(v));
+            }
+            if let Some(b) = y.constant() {
+                return Ok(Self::literal(op.apply(a, b)?));
+            }
+        }
+        Self::make(Node::Binary(op, x, y))
+    }
+
+    pub fn parse(source: &str, symbols: &Symbols) -> Result<Self> {
+        let mut p = Parser {
+            input: source.trim(),
+            symbols,
+            depth: 0,
+            skipped: false,
+        };
+        let expr = p.expression(1)?;
+        if !p.input.is_empty() {
+            return invalid(format!("unexpected expression suffix {:?}", p.input));
+        }
+        Ok(expr)
+    }
+
+    /// Validate only operands that will definitely be evaluated.
+    pub fn check_reads(
+        &self,
+        available: &[bool],
+        ids: Option<&std::collections::BTreeSet<crate::AtomId>>,
+    ) -> Result<()> {
+        let visit = |x: &Self| x.check_reads(available, ids);
+        match &*self.node {
+            Node::Read(slot, selector) => {
+                if !matches!(selector, Selector::Samples) && !available[*slot] {
+                    return invalid("computation has no sample yet");
+                }
+                if let Selector::Bin(index) = selector {
+                    visit(index)?;
+                }
+            }
+            Node::Not(x) => visit(x)?,
+            Node::Binary(op, a, b) => {
+                visit(a)?;
+                if !matches!(op, Binary::And | Binary::Or) || a.constant().is_some() {
+                    visit(b)?;
+                }
+            }
+            Node::Call(op, x, y) => {
+                visit(x)?;
+                if let Some(y) = y {
+                    visit(y)?;
+                }
+                if let Some(n) = x.constant() {
+                    match op {
+                        Function::Id => {
+                            let i = n.integer::<usize>("atom index")?;
+                            if ids.is_some_and(|s| i >= s.len()) {
+                                return invalid(format!("atom index {i} out of bounds"));
+                            }
+                        }
+                        Function::Mass
+                        | Function::Position(_)
+                        | Function::Velocity(_)
+                        | Function::Force(_) => {
+                            let id = n.integer::<crate::AtomId>("atom ID")?;
+                            if ids.is_some_and(|s| !s.contains(&id)) {
+                                return invalid(format!("no atom with ID {id}"));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn eval(&self, ctx: &Context<'_>) -> Result<Number> {
+        Ok(match &*self.node {
+            Node::Literal(x) => *x,
+            Node::Slot(i) => ctx.env.vars[*i],
+            Node::Live(field) => field.read(Inputs {
+                dt: ctx.md.settings().dt,
+                step: ctx.md.step(),
+                system: ctx.md.system(),
+                sample: ctx.md.sample(),
+                target: ctx.md.target_temperature(),
+            })?,
+            Node::Read(slot, selector) => selector.get(ctx.reading(*slot), || {
+                let Selector::Bin(x) = selector else {
+                    unreachable!()
+                };
+                x.eval(ctx)
+            })?,
+            Node::Not(x) => Number::boolean(!x.eval(ctx)?.truth()),
+            Node::Binary(op, x, y) => {
+                let a = x.eval(ctx)?;
+                if let Some(v) = op.shortcut(a) {
+                    v
+                } else {
+                    op.apply(a, y.eval(ctx)?)?
+                }
+            }
+            Node::Call(op, x, y) => op.apply(
+                x.eval(ctx)?,
+                y.as_ref().map(|arg| arg.eval(ctx)).transpose()?,
+                Some((ctx.md.system(), ctx.md.forces())),
+            )?,
+        })
+    }
+}
+
+struct Parser<'a> {
+    input: &'a str,
+    symbols: &'a Symbols,
+    depth: usize,
+    // Check names and syntax in an unreachable right operand, but never
+    // evaluate its arithmetic, even if all its operands are constants.
+    skipped: bool,
+}
+
+impl<'a> Parser<'a> {
+    fn take(&mut self, n: usize) -> &'a str {
+        let (head, rest) = self.input.split_at(n);
+        self.input = rest.trim_start();
+        head
+    }
+    fn eat(&mut self, token: &str) -> bool {
+        if self.input.starts_with(token) {
+            self.take(token.len());
+            true
+        } else {
+            false
+        }
+    }
+    fn require(&mut self, token: &str) -> Result<()> {
+        if self.eat(token) {
+            Ok(())
+        } else {
+            invalid(format!("expected {token:?} in expression"))
+        }
+    }
+    fn expression(&mut self, min: u8) -> Result<Expr> {
+        self.depth += 1;
+        if self.depth > 128 {
+            return invalid("expression nesting too deep");
+        }
+        let mut left = self.primary()?;
+        while let Some(token) = [
+            "||", "&&", "==", "!=", "<=", ">=", "**", "and", "or", "<", ">", "+", "-", "*", "/",
+            "%", "^",
+        ]
+        .into_iter()
+        .find(|t| {
+            self.input.strip_prefix(t).is_some_and(|rest| {
+                !matches!(*t, "and" | "or")
+                    || !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            })
+        }) {
+            let (op, prec) = Binary::parse(token).unwrap();
+            if prec < min {
+                break;
+            }
+            self.take(token.len());
+            let outer = self.skipped;
+            self.skipped |= left.constant().and_then(|v| op.shortcut(v)).is_some();
+            let right = self.expression(if op == Binary::Pow { prec } else { prec + 1 })?;
+            self.skipped = outer;
+            if !outer {
+                left = Expr::binary(op, left, right)?;
+            }
+        }
+        self.depth -= 1;
+        Ok(left)
+    }
+
+    fn primary(&mut self) -> Result<Expr> {
+        if self.eat("(") {
+            let x = self.expression(1)?;
+            self.require(")")?;
+            return Ok(x);
+        }
+        if self.eat("-") {
+            return Expr::binary(
+                Binary::Sub,
+                Expr::literal(Number::Int(0)),
+                self.expression(7)?,
+            );
+        }
+        if self.eat("+") {
+            return self.expression(7);
+        }
+        if self.eat("!") || self.eat("not ") {
+            let x = self.expression(7)?;
+            return Ok(match x.constant() {
+                Some(v) => Expr::literal(Number::boolean(!v.truth())),
+                None => Expr::make(Node::Not(x))?,
+            });
+        }
+        if self
+            .input
+            .starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        {
+            let bytes = self.input.as_bytes();
+            let mut n = bytes
+                .iter()
+                .take_while(|c| c.is_ascii_digit() || **c == b'.')
+                .count();
+            if matches!(bytes.get(n), Some(b'e' | b'E')) {
+                n += 1;
+                if matches!(bytes.get(n), Some(b'+' | b'-')) {
+                    n += 1;
+                }
+                n += bytes[n..].iter().take_while(|c| c.is_ascii_digit()).count();
+            }
+            let literal = self.take(n);
+            let bad = || Error(format!("invalid numeric literal {literal:?}"));
+            let x = if literal.contains(['.', 'e', 'E']) {
+                Number::real(literal.parse().map_err(|_| bad())?)?
+            } else {
+                Number::Int(literal.parse().map_err(|_| bad())?)
+            };
+            return Ok(Expr::literal(x));
+        }
+        let size = self
+            .input
+            .bytes()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'.')
+            .count();
+        if size == 0 {
+            return invalid(format!("expected expression at {:?}", self.input));
+        }
+        let name = self.take(size);
+        if self.eat("(") {
+            let func = Function::parse(name)?;
+            let x = self.expression(1)?;
+            let y = if self.eat(",") {
+                Some(self.expression(1)?)
+            } else {
+                None
+            };
+            self.require(")")?;
+            if matches!(func, Function::Two(_) | Function::Min | Function::Max) != y.is_some() {
+                return invalid(format!("wrong number of arguments for {name}"));
+            }
+            if !self.skipped
+                && matches!(
+                    func,
+                    Function::One(_)
+                        | Function::Two(_)
+                        | Function::Abs
+                        | Function::Round(_)
+                        | Function::Min
+                        | Function::Max
+                )
+                && let Some(a) = x.constant()
+                && y.as_ref().is_none_or(|v| v.constant().is_some())
+            {
+                return Ok(Expr::literal(func.apply(
+                    a,
+                    y.as_ref().and_then(Expr::constant),
+                    None,
+                )?));
+            }
+            return Expr::make(Node::Call(func, x, y));
+        }
+        if let Some(value) = builtin(name) {
+            return Ok(Expr::literal(value));
+        }
+        if let Some(field) = Field::parse(name) {
+            return Expr::make(Node::Live(field));
+        }
+        let (key, member) = name.split_once('.').unwrap_or((name, ""));
+        match self.symbols.get(key) {
+            Some(Binding::Slot(i) | Binding::Index(i)) if member.is_empty() => {
+                Expr::make(Node::Slot(*i))
+            }
+            Some(Binding::Alias(x)) if member.is_empty() => Ok(x.clone()),
+            Some(&Binding::Result { slot, bins, .. }) => {
+                let select = match member {
+                    "samples" => Selector::Samples,
+                    "time" => Selector::Time,
+                    "lag" => Selector::Lag,
+                    "atoms" => Selector::Atoms,
+                    "" if bins.is_none() => Selector::Scalar,
+                    "" if self.eat("[") => {
+                        let index = self.expression(1)?;
+                        self.require("]")?;
+                        if let Some(n) = index.constant()
+                            && n.integer::<usize>("RDF bin")? >= bins.unwrap()
+                        {
+                            return invalid(format!("RDF bin {n} out of bounds for {key}"));
+                        }
+                        Selector::Bin(index)
+                    }
+                    "" => return invalid(format!("RDF {key} needs a bin index")),
+                    _ => return invalid(format!("unknown result field {name:?}")),
+                };
+                Expr::make(Node::Read(slot, select))
+            }
+            _ => invalid(format!("unknown name {name:?}")),
+        }
+    }
+}

@@ -1,0 +1,9 @@
+# Two cycles of a 10 ps drive, sampled once at the start of each MD step.
+system xyz argon-gas.xyz repeat 2 2 2 temperature 1300 K seed 4815
+potential lj epsilon 0.01032 eV sigma 3.405 A cutoff 8.5 A
+timestep 1 fs
+let dynamic target = 1300 + 100 * sin(2 * pi * time / 10000)
+ensemble nvt nhc temperature target K tau 100 fs
+output print "step target_time_fs target_K kinetic_temperature_K"
+output print step (time - dt) target_temperature temperature every 250 steps
+run 20 ps

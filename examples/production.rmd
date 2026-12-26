@@ -1,0 +1,13 @@
+# Start with a conventional FCC unit cell and equilibrate 108 Ar atoms.
+system xyz argon-fcc.xyz repeat 3 3 3 temperature 20 K seed 4815
+potential lj epsilon 0.01032 eV sigma 3.405 A cutoff 8.5 A
+timestep 1 fs
+ensemble nvt svr temperature 35 K tau 100 fs seed 7301
+run 3 ps
+
+# Record displacements from the production origin, retaining all velocities.
+ensemble nve
+compute msd as displacement every 100 steps
+output print "step time_fs lag_fs msd_A2 T_K total_eV"
+output print step time displacement.lag displacement temperature total every 500 steps
+run 5 ps

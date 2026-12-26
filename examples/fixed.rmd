@@ -1,0 +1,10 @@
+# Argon in a periodic face-centered cubic crystal
+system xyz argon-fcc.xyz repeat 3 3 3 temperature 35 K seed 4815
+potential lj epsilon 0.01032 eV sigma 3.405 A cutoff 8.5 A
+timestep 1 fs
+ensemble nve
+
+output print "step time_fs atoms temperature_K kinetic_eV potential_eV total_eV"
+output thermo
+output thermo every 50 steps
+run 200 steps

@@ -1,0 +1,29 @@
+[package]
+name = "rusty-md"
+default-run = "rusty-md"
+version = "0.1.0"
+license = "MIT"
+edition = "2024"
+rust-version = "1.89"
+description = "Specialized molecular dynamics for small periodic systems"
+publish = false
+
+[profile.release]
+debug = "line-tables-only"
+
+[profile.test]
+opt-level = 2
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[[bin]]
+name = "rmd-bench"
+path = "tools/bench.rs"
+
+[features]
+profile = ["profile-workers"]
+profile-workers = []

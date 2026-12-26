@@ -1,0 +1,8 @@
+/target/
+/results/
+*.profraw
+*.perf.data
+__pycache__/
+
+# Keep supplied models, configurations and optional downloads local.
+/assets/

@@ -1,0 +1,65 @@
+"""Measure the standalone RDF driver on matched, interleaved release builds."""
+import argparse
+import csv
+from math import isclose, isfinite
+from pathlib import Path
+from statistics import median
+import subprocess
+import sys
+
+
+def measure(binary, backend, cpus, path, radius, bins, samples, mode):
+    args = ["taskset", "-c", ",".join(cpus), binary, backend, str(len(cpus)),
+            path / "model.xyz", path / "nep.txt", str(radius), str(bins), str(samples), mode]
+    us, value = map(float, subprocess.check_output(args).split())
+    if not (us > 0 and isfinite(us) and isfinite(value)):
+        raise ValueError(f"invalid measurement {us} {value}")
+    return us, value
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("builds", nargs="+", type=Path, help="release directories, baseline first")
+    parser.add_argument("--models", required=True, type=Path, help="directory with C and FeCH")
+    parser.add_argument("--cpus", required=True, help="comma-separated physical CPU numbers")
+    parser.add_argument("--workers", type=int, nargs="+", default=[1, 2, 4])
+    parser.add_argument("--backend", required=True, nargs="+", choices=["portable", "avx512"])
+    parser.add_argument("--repeats", type=int, default=7)
+    opt = parser.parse_args()
+    cpus = opt.cpus.split(",")
+    if min(opt.workers + [opt.repeats]) < 1 or max(opt.workers) > len(set(cpus)):
+        parser.error("use positive worker counts and repeats and give every worker a CPU")
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(["model", "backend", "workers", "cutoff_A", "bins", "mode", "samples",
+                     "build", "median_us", "mad_us", "paired_speedup"])
+    for model in ["C", "FeCH"]:
+        for radius, bins, mode in [(4, 80, "fixed"), (7, 68, "fixed"), (10, 240, "fixed"),
+                                   (7, 128, "edit")]:
+            samples = 12 if mode == "edit" or model == "FeCH" else 120
+            for backend in opt.backend:
+                for workers in opt.workers:
+                    case = [model, backend, workers, radius, bins, mode, samples]
+                    times = [[] for _ in opt.builds]
+                    reference = None
+                    # Discard one full pair in addition to the three warmup frames per process.
+                    for rep in range(-1, opt.repeats):
+                        order = range(len(times))
+                        for i in reversed(order) if rep % 2 else order:
+                            us, value = measure(opt.builds[i] / "rdf-bench", backend, cpus[:workers],
+                                                opt.models / model, radius, bins, samples, mode)
+                            if reference is None:
+                                reference = value
+                            if not isclose(reference, value, rel_tol=2e-12):
+                                raise ValueError(f"{case} checksum changed {reference} -> {value}")
+                            if rep >= 0:
+                                times[i].append(us)
+                    for i, series in enumerate(times):
+                        med = median(series)
+                        mad = median(abs(t - med) for t in series)
+                        speedup = median(a/b for a, b in zip(times[0], series))
+                        writer.writerow([*case, i, f"{med:.2f}", f"{mad:.2f}", f"{speedup:.2f}"])
+                    sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

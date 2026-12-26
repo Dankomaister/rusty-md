@@ -1,0 +1,852 @@
+mod spec;
+pub(crate) use spec::Need;
+pub use spec::SimulationSpec;
+mod edit;
+mod temperature;
+use crate::analysis::Histogram;
+use crate::system::IdSource;
+use edit::Decision;
+pub use edit::{Atom, Edit};
+use temperature::Target;
+pub use temperature::TargetInputs;
+#[cfg(test)]
+mod reversal;
+#[cfg(target_arch = "x86_64")]
+mod vector;
+use crate::force::{Evaluator, Kernel, Output};
+use crate::geometry::{add, dot, mul, sub};
+use crate::pair::{Lj, Morse, Pair};
+use crate::thermostat::{Control, Controller};
+use crate::{
+    Ensemble, Error, KB, MASS_VELOCITY_TO_EV, Result, System, Tensor, Vec3, invalid, positive,
+};
+
+/// Execution backend. The portable backend imposes no extra ISA requirements.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Backend {
+    /// Portable Rust with no additional instruction set requirements.
+    #[default]
+    Portable,
+    /// x86-64 with AVX-512 F, DQ and VL, AVX2, FMA, POPCNT and OS support.
+    /// Unavailable platforms reject setup.
+    Avx512,
+}
+impl Backend {
+    /// Whether this CPU and OS can run the selected program.
+    pub fn is_available(self) -> bool {
+        match self {
+            Self::Portable => true,
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx512 => crate::avx512::Avx512::detect().is_some(),
+            #[cfg(not(target_arch = "x86_64"))]
+            Self::Avx512 => false,
+        }
+    }
+}
+
+/// Interaction model. Each pair law applies one parameter set to all pairs.
+/// Both laws are truncated without shifting or tail corrections.
+#[derive(Clone, Debug)]
+pub enum Potential {
+    /// A one-hidden-layer NEP4 model, optionally with universal ZBL.
+    Nep4(crate::Nep4),
+    /// 4 ε [(σ/r)¹² − (σ/r)⁶].
+    LennardJones {
+        /// Nonnegative well depth in eV.
+        epsilon: f64,
+        /// Positive zero-crossing distance in Å.
+        sigma: f64,
+        /// Positive truncation radius in Å, excluded from the interaction.
+        cutoff: f64,
+    },
+    /// D [exp(−2α(r−r₀)) − 2 exp(−α(r−r₀))].
+    Morse {
+        /// Nonnegative well depth D in eV.
+        depth: f64,
+        /// Positive inverse length α in Å⁻¹.
+        alpha: f64,
+        /// Positive equilibrium separation r₀ in Å.
+        equilibrium: f64,
+        /// Positive truncation radius in Å, excluded from the interaction.
+        cutoff: f64,
+    },
+}
+
+impl From<crate::Nep4> for Potential {
+    fn from(model: crate::Nep4) -> Self {
+        Self::Nep4(model)
+    }
+}
+
+/// Output at step 0 and positive absolute multiples of the given interval.
+/// The initial sample is available via [Simulation::sample], and is never
+/// sent to a run callback. Intermediate timesteps skip optional reductions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sampling {
+    /// Forces only, plus reductions required for thermostatting.
+    None,
+    /// Kinetic energy and temperature.
+    Kinetic(u64),
+    /// Kinetic quantities and potential energy.
+    Energy(u64),
+    /// Energy quantities and the total configurational virial.
+    Full(u64),
+}
+
+/// Initial choices for one simulation. The default uses one portable worker,
+/// NVE at 1 fs, a 0.6 Å skin and full output every step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    /// Timestep in fs.
+    pub dt: f64,
+    /// Neighbor buffer in Å. Zero is allowed.
+    pub skin: f64,
+    /// Team size including the caller. A phase may use a subset.
+    pub workers: usize,
+    /// CPU implementation.
+    pub backend: Backend,
+    /// Temperature control.
+    pub ensemble: Ensemble,
+    /// Absolute observation schedule.
+    pub sampling: Sampling,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            dt: 1.,
+            skin: 0.6,
+            workers: 1,
+            backend: Backend::Portable,
+            ensemble: Ensemble::Nve,
+            sampling: Sampling::Full(1),
+        }
+    }
+}
+
+/// Quantities at one completed step, after thermostat scaling.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sample {
+    /// Number of completed steps since setup.
+    pub step: u64,
+    /// Time in fs.
+    pub time: f64,
+    /// Total kinetic energy in eV.
+    pub kinetic: f64,
+    /// Temperature in K using 3N degrees of freedom.
+    pub temperature: f64,
+    /// Applied thermostat target in K, distinct from the measured
+    /// temperature. None in NVE.
+    pub target_temperature: Option<f64>,
+    /// Total potential energy in eV when requested.
+    pub potential: Option<f64>,
+    /// Configurational virial in eV, `W[a,b] = −∂U/∂ε[b,a]`.
+    pub virial: Option<Tensor>,
+    /// Additional extended Hamiltonian terms (eV) for the Nosé–Hoover chain.
+    pub bath_energy: Option<f64>,
+}
+impl Sample {
+    /// Physical kinetic plus potential energy, excluding any thermostat.
+    pub fn total_energy(&self) -> Option<f64> {
+        self.potential.map(|u| u + self.kinetic)
+    }
+}
+
+/// Read-only snapshot borrowed for the duration of a sampling callback.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame<'a> {
+    /// Quantities requested by the sampling schedule.
+    pub sample: Sample,
+    /// Unwrapped state at the same instant, in the original atom order.
+    pub system: &'a System,
+    /// Forces in eV/Å, in the original atom order.
+    pub forces: &'a [Vec3],
+}
+
+/// Cumulative work counters including the initial evaluation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Statistics {
+    /// Timings from the `profile-workers` or `profile` feature.
+    #[cfg(feature = "profile-workers")]
+    pub profile: crate::Profile,
+    /// Accepted particle insertions and deletions.
+    pub particle_edits: u64,
+    /// Initial force plus one per completed step and accepted particle edit.
+    pub force_evaluations: u64,
+    /// Force calls that also accumulated potential energy.
+    pub energy_evaluations: u64,
+    /// Force calls that also accumulated the configurational virial.
+    pub virial_evaluations: u64,
+    /// List builds, including the initial build during setup.
+    pub neighbor_builds: u64,
+    /// Number of entries in the latest list (half or full).
+    pub buffered_entries: usize,
+    /// Workers assigned to the force phase at the last build.
+    pub active_workers: usize,
+}
+
+struct State {
+    system: System,
+    options: Settings,
+    stats: Statistics,
+    step: u64,
+    output: Output,
+    kinetic: f64,
+    sample: Option<Sample>,
+    half_kick: Vec<f64>,
+}
+
+type Callback<'a> = dyn FnMut(Frame<'_>) + 'a;
+trait Program: Send {
+    fn rdf(&self, system: &System, histogram: &mut Histogram) -> Result<()>;
+    fn switch(&mut self, s: &mut State, ensemble: Ensemble) -> Result<()>;
+    fn edit(
+        &mut self,
+        candidate: &mut State,
+        need: Need,
+        decide: Option<&mut Decision<'_>>,
+    ) -> Result<bool>;
+    #[cfg(test)]
+    fn reverse_chain(&mut self) -> [[f64; 4]; 2];
+    #[cfg(feature = "profile-workers")]
+    fn worker_profiles(&self) -> &[crate::WorkerProfile];
+    fn run(
+        &mut self,
+        state: &mut State,
+        target: u64,
+        sampling: Sampling,
+        observe: &mut Callback<'_>,
+        temperature: Option<&Target>,
+    ) -> Result<()>;
+}
+
+/// A prepared, stateful trajectory. Reuse it for consecutive run segments.
+/// The worker team ends when the simulation is dropped.
+pub struct Simulation {
+    state: State,
+    program: Box<dyn Program>,
+    temperature: Option<Target>,
+    ids: IdSource,
+    candidate: Option<Box<State>>,
+    failed: bool,
+}
+
+impl Simulation {
+    /// Validate inputs, select the specialized program, build the list and
+    /// compute the initial force exactly once.
+    pub fn new(system: System, potential: impl Into<Potential>, options: Settings) -> Result<Self> {
+        SimulationSpec {
+            system,
+            potential: potential.into(),
+            dt: options.dt,
+            skin: options.skin,
+            ensemble: options.ensemble,
+        }
+        .start(options.backend, options.workers, options.sampling)
+    }
+
+    fn build(system: System, potential: Potential, options: Settings) -> Result<Self> {
+        if options.workers == 0 || options.workers > crate::team::MAX_WORKERS {
+            return invalid("workers must be in 1..=1024");
+        }
+        if matches!(
+            options.sampling,
+            Sampling::Energy(0) | Sampling::Full(0) | Sampling::Kinetic(0)
+        ) {
+            return invalid("sampling interval must be nonzero");
+        }
+        let mut state = State::new(system, options);
+        state.prepare()?;
+        #[cfg(target_arch = "x86_64")]
+        let wide = match options.backend {
+            Backend::Portable => None,
+            Backend::Avx512 => Some(
+                crate::avx512::Avx512::detect()
+                    .ok_or_else(|| Error("AVX-512 unavailable on this CPU or OS".into()))?,
+            ),
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        if options.backend == Backend::Avx512 {
+            return invalid("AVX-512 requires x86-64");
+        }
+        macro_rules! pair_program {
+            ($law:expr) => {{
+                let law = $law;
+                #[cfg(target_arch = "x86_64")]
+                if let Some(cpu) = wide {
+                    compile(&mut state, crate::pair_avx512::Wide(law, cpu))
+                } else {
+                    compile(&mut state, Pair(law))
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                compile(&mut state, Pair(law))
+            }};
+        }
+        let program = match potential {
+            Potential::Nep4(model) => {
+                let compiled = crate::nep::Prepared::new(&model, &state.system)?;
+                #[cfg(target_arch = "x86_64")]
+                if let Some(cpu) = wide {
+                    compile(&mut state, crate::nep::Wide::new(compiled, cpu))
+                } else {
+                    compile(&mut state, compiled.portable())
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                compile(&mut state, compiled.portable())
+            }
+            Potential::LennardJones {
+                epsilon,
+                sigma,
+                cutoff,
+            } => pair_program!(Lj::new(epsilon, sigma, cutoff)?),
+            Potential::Morse {
+                depth,
+                alpha,
+                equilibrium,
+                cutoff,
+            } => pair_program!(Morse::new(depth, alpha, equilibrium, cutoff)?),
+        }?;
+        if !state.output.force.iter().flatten().all(|f| f.is_finite()) {
+            return invalid("non-finite initial force; check for overlapping atoms");
+        }
+        Ok(Self {
+            ids: IdSource::new(&state.system.ids),
+            candidate: None,
+            temperature: None,
+            state,
+            program,
+            failed: false,
+        })
+    }
+
+    /// Select the ensemble for subsequent steps. No time passes and the
+    /// physical state, cached forces, list history and schedules are retained.
+    /// The chain starts at rest on entry or a change of coupling time. With
+    /// unchanged coupling time an NHC target change preserves all four links.
+    /// SVR draws are keyed by seed and absolute step, including on re-entry.
+    /// This also cancels any previous ramp or temperature function.
+    pub fn set_ensemble(&mut self, ensemble: Ensemble) -> Result<()> {
+        if self.failed {
+            return invalid("simulation stopped after a numerical error");
+        }
+        if ensemble != self.state.options.ensemble {
+            self.program.switch(&mut self.state, ensemble)?;
+        }
+        self.temperature = None;
+        Ok(())
+    }
+
+    /// Advance exactly `steps`, invoking the callback at scheduled absolute
+    /// steps. A numerical failure invalidates further runs of this trajectory.
+    pub fn run(&mut self, steps: u64, mut observe: impl FnMut(Frame<'_>)) -> Result<()> {
+        self.segment(steps, None, &mut observe)
+    }
+
+    pub(crate) fn segment(
+        &mut self,
+        steps: u64,
+        end: Option<Need>,
+        observe: &mut Callback<'_>,
+    ) -> Result<()> {
+        if self.failed {
+            return invalid("simulation stopped after a numerical error");
+        }
+        let target = self
+            .state
+            .step
+            .checked_add(steps)
+            .filter(|&t| t < u64::MAX)
+            .ok_or_else(|| Error("step counter overflow".into()))?;
+        if !(target as f64 * self.state.options.dt).is_finite() {
+            return invalid("trajectory time is not representable");
+        }
+        // Protocol boundaries request a single observation. Its absolute
+        // step is also an interval with no intervening multiples.
+        let sampling = match end {
+            None => self.state.options.sampling,
+            Some(Need::Forces) => Sampling::None,
+            Some(Need::Kinetic) => Sampling::Kinetic(target),
+            Some(Need::Energy) => Sampling::Energy(target),
+            Some(Need::Full) => Sampling::Full(target),
+        };
+        let result = self.program.run(
+            &mut self.state,
+            target,
+            sampling,
+            observe,
+            self.temperature.as_ref(),
+        );
+        self.failed = result.is_err();
+        if self.failed {
+            self.state.sample = None;
+        }
+        result
+    }
+    /// Run without a callback. The configured sampling schedule is preserved.
+    pub fn advance(&mut self, steps: u64) -> Result<()> {
+        self.run(steps, |_| {})
+    }
+    /// Completed steps since setup.
+    pub fn step(&self) -> u64 {
+        self.state.step
+    }
+    /// Elapsed physical time in fs.
+    pub fn time(&self) -> f64 {
+        self.step() as f64 * self.state.options.dt
+    }
+    /// Current unwrapped system.
+    pub fn system(&self) -> &System {
+        &self.state.system
+    }
+    /// Current forces in eV/Å.
+    pub fn forces(&self) -> &[Vec3] {
+        &self.state.output.force
+    }
+    /// Sample at the current step, or None between scheduled outputs.
+    pub fn sample(&self) -> Option<Sample> {
+        self.state.sample
+    }
+    pub(crate) fn rdf(&self, histogram: &mut Histogram) -> Result<()> {
+        self.program.rdf(self.system(), histogram)
+    }
+
+    /// Work counters covering all segments.
+    pub fn statistics(&self) -> Statistics {
+        self.state.stats
+    }
+    /// Force work by active worker for the most recent evaluation.
+    #[cfg(feature = "profile-workers")]
+    pub fn worker_profiles(&self) -> &[crate::WorkerProfile] {
+        self.program.worker_profiles()
+    }
+    /// Effective run settings.
+    pub fn settings(&self) -> Settings {
+        self.state.options
+    }
+}
+
+fn compile<K: Kernel>(s: &mut State, kernel: K) -> Result<Box<dyn Program>> {
+    let n = s.system.positions.len();
+    let mut evaluator = Evaluator::new(kernel, &s.options, n)?;
+    evaluator.rebuild(&s.system, &mut s.stats)?;
+    let control = Controller::new(s.options.ensemble, s.options.dt, 3 * n, s.kinetic);
+    let need = s.options.sampling.at(0);
+    evaluator.observe(s, need, control.bath_energy())?;
+    Ok(Box::new(Verlet { evaluator, control }))
+}
+
+struct Verlet<K: Kernel> {
+    evaluator: Evaluator<K>,
+    control: Controller,
+}
+
+impl<K: Kernel> Evaluator<K> {
+    #[inline]
+    fn force<const O: u8>(&mut self, s: &mut State, sample: bool) -> Result<()> {
+        if self.list.has_contacts() {
+            self.list.check_contacts(&s.system.positions)?;
+        }
+        if sample && O == 3 {
+            self.evaluate::<true, true>(&s.system.positions, &mut s.output, &mut s.stats);
+        } else if sample && O == 2 {
+            self.evaluate::<true, false>(&s.system.positions, &mut s.output, &mut s.stats);
+        } else {
+            self.evaluate::<false, false>(&s.system.positions, &mut s.output, &mut s.stats);
+        }
+        Ok(())
+    }
+}
+
+impl<K: Kernel> Program for Verlet<K> {
+    fn rdf(&self, system: &System, histogram: &mut Histogram) -> Result<()> {
+        let e = &self.evaluator;
+        histogram.sample(
+            system,
+            &mut e.team.borrow_mut(),
+            &e.list,
+            K::HALF,
+            e.kernel.minimum(),
+        )
+    }
+
+    fn switch(&mut self, s: &mut State, ensemble: Ensemble) -> Result<()> {
+        // A direct API call can follow an unsampled NVE step. Use exactly
+        // the backend reduction a scheduled sample would have performed.
+        let kinetic = if s.kinetic.is_nan() {
+            s.kick::<K, true, false>(&self.evaluator.kernel)?
+        } else {
+            s.kinetic
+        };
+        let dt = s.options.dt;
+        let df = 3 * s.system.ids.len();
+        ensemble.validate(dt, kinetic, df)?;
+        let mut next = self.control;
+        match (&mut next, s.options.ensemble, ensemble) {
+            (
+                Controller::Chain(chain),
+                Ensemble::NoseHoover { tau: old, .. },
+                Ensemble::NoseHoover { temperature, tau },
+            ) if old == tau => {
+                chain.update(temperature, tau, dt, df, kinetic);
+            }
+            _ => next = Controller::new(ensemble, dt, df, kinetic),
+        }
+        let bath = next.bath_energy();
+        if bath.is_some_and(|x| !x.is_finite()) {
+            return invalid("non-finite chain energy on ensemble change");
+        }
+        if let Some(sample) = &mut s.sample {
+            sample.bath_energy = bath;
+            sample.target_temperature = ensemble.temperature();
+        }
+        s.kinetic = kinetic;
+        s.options.ensemble = ensemble;
+        self.control = next;
+        Ok(())
+    }
+
+    fn edit(
+        &mut self,
+        candidate: &mut State,
+        need: Need,
+        decide: Option<&mut Decision<'_>>,
+    ) -> Result<bool> {
+        self.try_change(candidate, need, decide)
+    }
+    #[cfg(test)]
+    fn reverse_chain(&mut self) -> [[f64; 4]; 2] {
+        let Controller::Chain(chain) = &mut self.control else {
+            unreachable!()
+        };
+        chain.reverse_chain()
+    }
+
+    #[cfg(feature = "profile-workers")]
+    fn worker_profiles(&self) -> &[crate::WorkerProfile] {
+        &self.evaluator.workers
+    }
+
+    fn run(
+        &mut self,
+        s: &mut State,
+        target: u64,
+        sampling: Sampling,
+        observe: &mut Callback<'_>,
+        temperature: Option<&Target>,
+    ) -> Result<()> {
+        let e = &mut self.evaluator;
+        match (&mut self.control, temperature) {
+            (Controller::Nve(t), _) => e.segment(t, s, target, sampling, observe),
+            (Controller::Chain(t), None) => e.segment(t, s, target, sampling, observe),
+            (Controller::Svr(t), None) => e.segment(t, s, target, sampling, observe),
+            (Controller::Chain(t), Some(p)) => e.driven(t, s, target, sampling, observe, p),
+            (Controller::Svr(t), Some(p)) => e.driven(t, s, target, sampling, observe, p),
+        }
+    }
+}
+
+impl<K: Kernel> Evaluator<K> {
+    fn observe(&mut self, s: &mut State, need: Need, bath: Option<f64>) -> Result<()> {
+        match need {
+            Need::Full => self.force::<3>(s, true)?,
+            Need::Energy => self.force::<2>(s, true)?,
+            _ => self.force::<0>(s, false)?,
+        }
+        s.capture(need, bath)
+    }
+
+    fn segment<T: Control>(
+        &mut self,
+        t: &mut T,
+        s: &mut State,
+        target: u64,
+        sampling: Sampling,
+        observe: &mut Callback<'_>,
+    ) -> Result<()> {
+        match sampling {
+            Sampling::None => self.integrate::<T, 0>(t, s, target, 1, observe),
+            Sampling::Kinetic(n) => self.integrate::<T, 1>(t, s, target, n, observe),
+            Sampling::Energy(n) => self.integrate::<T, 2>(t, s, target, n, observe),
+            Sampling::Full(n) => self.integrate::<T, 3>(t, s, target, n, observe),
+        }
+    }
+
+    fn integrate<T: Control, const O: u8>(
+        &mut self,
+        control: &mut T,
+        s: &mut State,
+        target: u64,
+        interval: u64,
+        observe: &mut Callback<'_>,
+    ) -> Result<()> {
+        while s.step < target {
+            let step = s.step + 1;
+            let sample = O != 0 && step.is_multiple_of(interval);
+            self.verlet::<T, O>(control, s, step, sample)?;
+            if sample {
+                let sample = s.record::<O>(control.bath_energy())?;
+                s.sample = Some(sample);
+                observe(s.frame(sample));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn verlet<T: Control, const O: u8>(
+        &mut self,
+        control: &mut T,
+        s: &mut State,
+        step: u64,
+        sample: bool,
+    ) -> Result<()> {
+        let scale = control.before(s.kinetic);
+        if T::BEFORE && !positive(scale) {
+            return invalid("invalid initial thermostat scale during integration");
+        }
+        // Decide the two kicks independently. The drift can take
+        // an empty list into contact or leave all sites isolated.
+        let rebuild = if self.needs_kick() {
+            s.drift::<T, K, true>(self, scale)?
+        } else {
+            s.drift::<T, K, false>(self, scale)?
+        };
+        if rebuild {
+            self.rebuild(&s.system, &mut s.stats)?;
+        } else {
+            start_clock!(pack);
+            self.list.refresh(&s.system.positions);
+            charge!(s.stats.profile.refresh, pack);
+        }
+        self.force::<O>(s, sample)?;
+        let kinetic = match (T::NEEDS_KINETIC || sample, self.needs_kick()) {
+            (true, true) => s.kick::<K, true, true>(&self.kernel)?,
+            (true, false) => s.kick::<K, true, false>(&self.kernel)?,
+            (false, true) => s.kick::<K, false, true>(&self.kernel)?,
+            // Drift rejected nonfinite displacements. The velocity
+            // stays finite without a second kick.
+            (false, false) => 0.,
+        };
+        if T::NEEDS_KINETIC {
+            let scale = control.after(kinetic, step);
+            if !scale.is_finite() || scale == 0. {
+                return invalid("thermostat produced an invalid velocity scale");
+            }
+            s.scale(&self.kernel, scale);
+            s.kinetic = kinetic * scale * scale;
+            if !s.kinetic.is_finite() {
+                return invalid("non-finite kinetic energy after thermostat scaling");
+            }
+        } else {
+            // No kinetic reduction was requested on an unsampled NVE step.
+            s.kinetic = if sample { kinetic } else { f64::NAN };
+        }
+        s.step = step;
+        s.sample = None;
+        Ok(())
+    }
+}
+
+// A rounded maximum alone cannot distinguish equality from motion
+// past the limit. Revisit all potentially tied atoms, including tails.
+#[cold]
+fn check_displacements(positions: &[Vec3], reference: &[Vec3], skin: f64, lower: f64) -> bool {
+    positions.iter().zip(reference).any(|(&p, &start)| {
+        if p == start {
+            return false;
+        }
+        let d = sub(p, start);
+        dot(d, d) >= lower && crate::exact::exceeds(p, start, skin)
+    })
+}
+
+impl State {
+    fn new(system: System, options: Settings) -> Self {
+        Self {
+            system,
+            options,
+            stats: Statistics::default(),
+            step: 0,
+            output: Output::default(),
+            kinetic: 0.,
+            sample: None,
+            half_kick: Vec::new(),
+        }
+    }
+
+    fn prepare(&mut self) -> Result<()> {
+        let dt = self.options.dt;
+        self.kinetic = SimulationSpec::check_state(&self.system, dt, self.options.skin)?;
+        let n = self.system.positions.len();
+        self.options.ensemble.validate(dt, self.kinetic, 3 * n)?;
+        self.half_kick.clear();
+        self.half_kick.extend(
+            self.system
+                .masses
+                .iter()
+                .map(|m| (0.5 * dt / MASS_VELOCITY_TO_EV) / m),
+        );
+        if !self.half_kick.iter().copied().all(positive) {
+            return invalid("invalid timestep to mass ratio");
+        }
+        self.output.force.resize(n, [0.; 3]);
+        self.sample = None;
+        Ok(())
+    }
+
+    fn drift<T: Control, K: Kernel, const FORCE: bool>(
+        &mut self,
+        evaluator: &Evaluator<K>,
+        scale: f64,
+    ) -> Result<bool> {
+        let reference = &evaluator.list.reference;
+        let skin = self.options.skin;
+        #[cfg(target_arch = "x86_64")]
+        let (completed, mut farthest) = if let Some(token) = evaluator.kernel.avx512() {
+            // SAFETY: the selected kernel carries the checked ISA capability.
+            unsafe { vector::drift::<T, FORCE>(token, self, reference, scale)? }
+        } else {
+            (0, 0.0_f64)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let (completed, mut farthest) = (0, 0.0_f64);
+        // Keep the maximum on the fast path. Like the SIMD drift,
+        // report any invalid lane before consulting the displacement.
+        let mut invalid_state = false;
+        for ((((p, v), &f), &kick), &start) in self.system.positions[completed..]
+            .iter_mut()
+            .zip(&mut self.system.velocities[completed..])
+            .zip(&self.output.force[completed..])
+            .zip(&self.half_kick[completed..])
+            .zip(&reference[completed..])
+        {
+            if T::BEFORE {
+                *v = mul(*v, scale);
+            }
+            if FORCE {
+                *v = add(*v, mul(f, kick));
+            }
+            *p = add(*p, mul(*v, self.options.dt));
+            let displacement = sub(*p, start);
+            let d2 = dot(displacement, displacement);
+            invalid_state |= !d2.is_finite();
+            if farthest < d2 {
+                farthest = d2;
+            }
+        }
+        if invalid_state {
+            return invalid("non-finite displacement during integration");
+        }
+        let limit = (0.5 * skin).powi(2);
+        // Each component sees one subtraction, a square and up to two
+        // positive additions. With normal results, the resulting norm
+        // and the squared limit together have error below 8 eps. Include
+        // gradual underflow separately, also for a skin of zero.
+        let error = 8. * (f64::EPSILON * limit + f64::from_bits(1));
+        if farthest < limit - error {
+            Ok(false)
+        } else if farthest > limit + error {
+            Ok(true)
+        } else {
+            Ok(check_displacements(
+                &self.system.positions,
+                reference,
+                skin,
+                limit - error,
+            ))
+        }
+    }
+
+    fn kick<L: Kernel, const KINETIC: bool, const FORCE: bool>(
+        &mut self,
+        _kernel: &L,
+    ) -> Result<f64> {
+        #[cfg(target_arch = "x86_64")]
+        let (completed, mut kinetic) = if let Some(token) = _kernel.avx512() {
+            // SAFETY: the selected kernel carries the checked ISA capability.
+            unsafe { vector::finish::<KINETIC, FORCE>(token, self)? }
+        } else {
+            (0, 0.)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let (completed, mut kinetic) = (0, 0.);
+        let mut partial = [0.; 8];
+        for (i, (((v, &f), &kick), &mass)) in self.system.velocities[completed..]
+            .iter_mut()
+            .zip(&self.output.force[completed..])
+            .zip(&self.half_kick[completed..])
+            .zip(&self.system.masses[completed..])
+            .enumerate()
+        {
+            if FORCE {
+                *v = add(*v, mul(f, kick));
+            }
+            if KINETIC {
+                partial[i % 8] += mass * dot(*v, *v);
+            } else if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
+                return invalid("non-finite velocity; check timestep and pair distances");
+            }
+        }
+        if KINETIC {
+            kinetic += partial.into_iter().sum::<f64>();
+        }
+        kinetic *= 0.5 * MASS_VELOCITY_TO_EV;
+        if !kinetic.is_finite() {
+            return invalid("non-finite kinetic energy");
+        }
+        Ok(kinetic)
+    }
+
+    fn scale<K: Kernel>(&mut self, _kernel: &K, scale: f64) {
+        let v = self.system.velocities.as_flattened_mut();
+        #[cfg(target_arch = "x86_64")]
+        if let Some(token) = _kernel.avx512() {
+            // SAFETY: the selected kernel carries the checked ISA capability.
+            unsafe {
+                vector::scale(token, v, scale);
+            }
+            return;
+        }
+        for u in v {
+            *u *= scale;
+        }
+    }
+
+    fn frame(&self, sample: Sample) -> Frame<'_> {
+        Frame {
+            sample,
+            system: &self.system,
+            forces: &self.output.force,
+        }
+    }
+
+    fn capture(&mut self, need: Need, bath: Option<f64>) -> Result<()> {
+        self.sample = match need {
+            Need::Forces => None,
+            Need::Kinetic => Some(self.record::<1>(bath)?),
+            Need::Energy => Some(self.record::<2>(bath)?),
+            Need::Full => Some(self.record::<3>(bath)?),
+        };
+        Ok(())
+    }
+
+    fn record<const O: u8>(&self, bath_energy: Option<f64>) -> Result<Sample> {
+        let temperature = self.kinetic / (1.5 * KB * self.system.positions.len() as f64);
+        if !temperature.is_finite()
+            || bath_energy.is_some_and(|x| !x.is_finite())
+            || (O >= 2 && !self.output.energy.is_finite())
+            || (O == 3 && !self.output.virial.iter().flatten().all(|w| w.is_finite()))
+        {
+            return invalid("non-finite sample; check timestep and pair distances");
+        }
+        Ok(Sample {
+            step: self.step,
+            time: self.step as f64 * self.options.dt,
+            kinetic: self.kinetic,
+            temperature,
+            target_temperature: self.options.ensemble.temperature(),
+            potential: (O >= 2).then_some(self.output.energy),
+            virial: (O == 3).then_some(self.output.virial),
+            bath_energy,
+        })
+    }
+}

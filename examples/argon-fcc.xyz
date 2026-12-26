@@ -1,0 +1,6 @@
+4
+Lattice="5.4 0 0 0 5.4 0 0 0 5.4" Properties=species:S:1:pos:R:3 pbc="T T T"
+Ar 0.0 0.0 0.0
+Ar 0.0 2.7 2.7
+Ar 2.7 0.0 2.7
+Ar 2.7 2.7 0.0

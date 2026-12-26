@@ -1,0 +1,9 @@
+# Dilute argon. Reach the prescribed endpoint at 10 ps, then hold for 2 ps.
+system xyz argon-gas.xyz repeat 2 2 2 temperature 300 K seed 4815
+potential lj epsilon 0.01032 eV sigma 3.405 A cutoff 8.5 A
+timestep 1 fs
+ensemble nvt svr temperature 300 K to 1300 K over 10 ps tau 100 fs seed 7301
+output print "step target_time_fs target_K kinetic_temperature_K"
+output print step (time - dt) target_temperature temperature every 500 steps
+run 10 ps
+run 2 ps
