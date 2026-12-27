@@ -1,6 +1,6 @@
 # rusty-md design philosophy
 
-**Document version 0.7**
+**Document version 0.8**
 
 rusty-md is a high-performance molecular dynamics (MD) code written in Rust for systems of **a few hundred to a few thousand atoms**. The goal is to minimize time to solution for a single trajectory, targeting **microseconds of simulated time per wall-clock day (µs/day)**.
 
@@ -22,6 +22,8 @@ Keep the top-level vocabulary small and stable. Extend functionality through sub
 |---|---|
 | `let` | Declare variables and evaluate expressions. |
 | `system` | Define the atomic system. |
+| `region` | Define a named spatial region. |
+| `group` | Define a named group of atoms using a selection. |
 | `potential` | Specify the interatomic potential. |
 | `timestep` | Specify the integration timestep. |
 | `ensemble` | Define the statistical ensemble and thermostat. |
@@ -37,6 +39,23 @@ Support arithmetic expressions, mathematical functions, comparisons, logical exp
 Ordinary variables are evaluated when their declaration is executed. Dynamic variables, declared using `let dynamic`, are evaluated on demand from the current simulation state.
 
 Preserve the order of operations. Expressions must reflect the simulation state at the point of evaluation, independently of the output schedule.
+
+### Atom groups, selections, and spatial regions
+
+A **region** defines a volume in 3D space. A **selection** tests a condition on an atom. A **group** names the set of atom IDs matching a selection. Geometry and membership can change independently.
+
+Define regions using `block`, `cone`, `cylinder`, `ellipsoid`, `plane` (an oriented half-space), `prism`, and `sphere`. Combine named regions using `union`, `intersect`, `difference`, and `complement`. Include the boundary of each primitive. Overlaps in a union contribute only once. Use unwrapped Cartesian coordinates by default and allow bounded regions to repeat periodically in orthorhombic and triclinic cells.
+
+Each geometric parameter can be fixed or dynamic. Capture ordinary values at declaration and evaluate live expressions, including `let dynamic` variables, on demand. A sphere can follow a moving center while retaining a fixed radius. Composed regions follow changes in their operands.
+
+Select atoms by element, ID, atom properties, group membership, distance to other atoms, or location inside a region. Combine conditions with `and`, `or`, and `not`. Support groups and inline selections in `compute`, `output`, and `modify` where applicable.
+
+- `group` captures the matching IDs at declaration. Only deletion removes a member. Later insertions never join the group.
+- `group dynamic` selects from the current atoms whenever used. It sees earlier insertions and deletions at the same step.
+
+Make the center of mass and mass-weighted radius of gyration available directly in expressions, independently of scheduled measurements. Use a consistent unwrapped image of a compact cluster across periodic boundaries. Reject circular dependencies and report a clear error if either quantity is requested for an empty group.
+
+Allow `modify insert` to sample positions uniformly within a bounded region of positive volume, even if it contains no atoms. As an example, for nanotube growth, a sphere can follow the Fe catalyst’s center of mass while a user expression converts its instantaneous radius of gyration into an insertion radius. Resolve the geometry once per insertion event and keep it fixed across placement attempts.
 
 ### Computation, output, and modification
 
@@ -54,6 +73,8 @@ Translate input scripts and Rust API calls into a common simulation specificatio
 
 Resolve static expressions and dependencies ahead of execution. Evaluate dynamic expressions only when required. Allow the compiler to specialize execution programs, combine compatible operations, reuse intermediate results, and eliminate unnecessary calculations.
 
+Share geometry, selection, and group calculations while their inputs are unchanged. A region used only for occasional insertion should add no work to intervening MD steps.
+
 Keep script parsing and interpretation outside the MD hot loop.
 
 ## Specialize the whole hot loop
@@ -62,9 +83,7 @@ Use Rust’s generics, const generics, macros, etc. as needed to compile variant
 
 Keep masses, timesteps, cutoffs, and NEP weights as data. Support arbitrary valid model dimensions within documented limits. Decisions that depend on the evolving state, such as when to rebuild a neighbor list, belong inside the loop.
 
-Compute quantities only when required. An NVE run sampling energy every 100 steps can skip intermediate energy reductions. A thermostat may need kinetic energy every step.
-
-For a fixed set of atoms, velocity Verlet needs one initial force evaluation and one per step. Reuse these evaluations for observations and across unchanged run segments.
+Compute quantities only when required. An NVE run sampling energy every 100 steps can skip intermediate energy reductions. A thermostat may need kinetic energy every step. For a fixed set of atoms, velocity Verlet needs one initial force evaluation and one per step. Reuse these evaluations for observations and across unchanged run segments.
 
 ## Separate physics from execution
 
@@ -90,12 +109,26 @@ Keep IDs stable across run segments, internal reordering, and changes in atom co
 
 ## Execution backends
 
-The first release requires two CPU backends.
+All backends must implement the same physics for a given protocol. Reject unsupported combinations of potential, integrator, and ensemble at setup.
 
 - **Portable CPU** runs across architectures without requiring a specific SIMD instruction set.
 - **AVX-512** targets the AVX-512 subsets of the AMD Zen 5 (`znver5`) ISA profile. Isolate specialized instructions from portable code and verify CPU and operating system support at setup.
 
 Keep the physical specification independent of CPU execution choices so future backends can use NVIDIA CUDA or AMD ROCm.
+
+### Feature parity and native execution
+
+**Every simulation feature must be implemented for every supported backend.** This includes potentials, integrators, ensembles, thermostats, neighbor lists, scientific computations and analyses, atom groups, selections, spatial regions, particle modifications, and any other simulation-related functionality.
+
+Each backend must execute these operations natively, exploiting its hardware capabilities and preferred data layouts, parallelization strategies, and instruction sets. Keep simulation data resident on the selected backend and avoid unnecessary data transfers and synchronization.
+
+For example, radial distribution function (RDF) computation must have a native implementation for Portable CPU, AVX-512, and any future CUDA or ROCm backend. An AVX-512 implementation must exploit SIMD where beneficial, and a GPU implementation must perform the computation on the GPU.
+
+Share algorithms, mathematical expressions, and implementation code across backends wherever appropriate through generics, macros, and other specialization mechanisms. Never silently fall back to another backend or route performance-sensitive operations through a generic CPU implementation.
+
+Backend-independent functionality, such as input parsing, protocol compilation, file I/O, and formatting and writing results, may use a shared host-side implementation.
+
+Consider a simulation feature complete only when it has been implemented, validated, and performance-tested on every supported backend. Apply the same requirement to existing features when introducing a new backend.
 
 ### One persistent worker team per CPU simulation
 
@@ -103,24 +136,25 @@ Create one fixed team at setup and reuse it across all timesteps and run segment
 
 Vary work assignments and active participation as costs change. Run a phase serially when that is faster. Exploit parallelism across atoms and within each environment. For small systems, NEP can expose additional parallelism across neighbors, descriptor channels, and hidden neurons.
 
-## First production release
+## Physical conventions
 
-Both CPU backends must support velocity Verlet integration for every listed potential in NVE and NVT.
+### Dynamics and observables
 
-| Component | Required support |
-| --- | --- |
-| Pair potentials | Lennard-Jones 12–6 and Morse, both truncated and unshifted. |
-| Machine learning interatomic potentials | NEP4 models (`nep4` and `nep4_zbl`), including optional universal ZBL repulsion with fixed switching radii. |
-| Ensembles and thermostats | NVE without a thermostat. NVT with either a four-element Nosé–Hoover chain (NHC) or global stochastic velocity rescaling (SVR). |
-| Neighbor list | Buffered Verlet list with a configurable skin for fixed, fully periodic orthorhombic and triclinic cells. |
+Use Å, fs, amu, eV, and K. Use the same degrees of freedom for temperature and thermostatting. For unconstrained dynamics, this gives 3N degrees of freedom for N active atoms. Sample kinetic quantities after the full integration step, including any thermostat scaling.
 
-Use Å, fs, amu, eV, and K. For unconstrained dynamics, use 3N degrees of freedom for both temperature and thermostatting. Sample kinetic quantities after the full step, including thermostat scaling. Assign SVR draws by seed and absolute step, independently of worker scheduling, worker count, and output frequency.
+Tie random draws to the simulation events that use them. For global stochastic velocity rescaling (SVR), assign draws by seed and absolute MD step. Worker count, worker scheduling, and output frequency must leave the draw sequence unchanged.
 
-Match species by symbol to NEP4 model indices, even when only a subset is present. Support global and species-specific radial and angular cutoffs and all six optional `l_max` switches. Document limits and reject unsupported models clearly at setup. Treat neighbor counts in model files as hints and accommodate larger environments.
+### Interatomic potentials
 
-The buffered neighbor set covers all periodic images at or within the applicable cutoff plus skin, excluding only the atom’s own zero image. Full lists, half lists, and equivalent representations must account for each physical contribution exactly once and provide complete NEP environments.
+Map atoms to the model’s species indices by chemical symbol, even when only a subset of species is present. Honor the model’s cutoffs and optional terms. For NEP4, these include global or species-specific radial and angular cutoffs, `l_max` switches, and any specified ZBL repulsion. Document limits and reject unsupported models at setup. Treat neighbor counts in model files as storage hints and accommodate larger environments.
 
-Preserve image identities across boundary crossings. Rebuild before force evaluation if any atom’s unwrapped displacement since the last build exceeds half the skin. Use current distances for physical cutoffs. Truncated pair energies and forces vanish at and beyond the cutoff.
+Apply physical cutoffs using current distances. For truncated, unshifted pair potentials, use the original energy and force strictly inside the cutoff. Both vanish at and beyond it.
+
+### Periodic neighbors
+
+Include every periodic image required by the interaction, excluding only the atom’s own zero image. Preserve image identities across boundary crossings. Full lists, half lists, and equivalent representations must count each physical contribution exactly once and provide complete local environments for many-body potentials.
+
+When using a buffered Verlet list in a fixed orthorhombic or triclinic cell, include all images at or within the applicable cutoff plus a configurable skin. Rebuild before force evaluation if any atom’s unwrapped displacement since the last build exceeds half the skin.
 
 ## Validate correctness
 
@@ -129,6 +163,8 @@ Check energies, forces, and virials against independent double-precision referen
 Away from cutoff discontinuities, check forces by finite differences of energy. Check the total configurational virial (eV) by deforming cell and positions together. For `r′ = (I + ε)r`, verify `W[a,b] = −∂U/∂ε[b,a]` at zero deformation.
 
 Compare short-time integration, NVE conservation, and NVT statistics across backends and worker counts. Account for energy jumps when pairs cross unshifted cutoffs. Long trajectories may diverge even when both implementations are correct.
+
+Test geometry and membership independently, including boundary points, overlapping regions, periodic crossings, particle edits, and split runs.
 
 Prefer safe Rust. Isolate `unsafe` operations behind narrow interfaces with documented safety invariants.
 
@@ -145,6 +181,7 @@ Check gains and regressions on systems and models held out from tuning. Vary siz
 | Topic | Sources |
 | --- | --- |
 | Input language | GPUMD [simulation protocol](https://gpumd.org/gpumd/input_files/run_in.html). LAMMPS [variables and expressions](https://docs.lammps.org/variable.html), [loops](https://docs.lammps.org/Howto_multiple.html), and [conditionals](https://docs.lammps.org/if.html). |
+| Regions and groups | LAMMPS documentation on [regions](https://docs.lammps.org/region.html), [groups](https://docs.lammps.org/group.html), [center of mass](https://docs.lammps.org/compute_com.html), and [radius of gyration](https://docs.lammps.org/compute_gyration.html). |
 | Rust specialization | The Rust Reference on [generics](https://doc.rust-lang.org/reference/items/generics.html) and [macros](https://doc.rust-lang.org/reference/macros.html), and the Rust Compiler Development Guide on [monomorphization](https://rustc-dev-guide.rust-lang.org/backend/monomorph.html). |
 | CPU features and safety | LLVM’s [Zen 5 feature set](https://llvm.org/doxygen/X86TargetParser_8cpp_source.html#l00242), Rust’s [code generation attributes](https://doc.rust-lang.org/reference/attributes/codegen.html), [runtime feature detection](https://doc.rust-lang.org/std/macro.is_x86_feature_detected.html), and [unsafe Rust](https://doc.rust-lang.org/book/ch20-01-unsafe-rust.html). |
 | Velocity Verlet | W. C. Swope et al., [J. Chem. Phys. **76**, 637–649 (1982)](https://doi.org/10.1063/1.442716), Appendix. |
