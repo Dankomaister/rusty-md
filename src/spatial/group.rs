@@ -1,0 +1,509 @@
+use super::{Geometry, Resolve, Revision, SpatialState};
+use crate::geometry::{add, dot, mul, sub};
+use crate::simulation::Cpu;
+use crate::{
+    AtomId, Error, KB, MASS_VELOCITY_TO_EV, Result, System, Vec3, exact, invalid, positive,
+};
+use std::sync::{Arc, Mutex};
+
+/// A scalar atom property in the engine's internal units.
+#[derive(Clone, Copy, Debug)]
+pub enum AtomProperty {
+    /// Mass, amu.
+    Mass,
+    /// Unwrapped position in Å, Cartesian axis 0, 1 or 2.
+    Position(usize),
+    /// Velocity in Å/fs, Cartesian axis 0, 1 or 2.
+    Velocity(usize),
+    /// Force in eV/Å, Cartesian axis 0, 1 or 2.
+    Force(usize),
+    /// Speed in Å/fs.
+    Speed,
+    /// Force magnitude in eV/Å.
+    ForceNorm,
+    /// Kinetic energy in eV.
+    Kinetic,
+}
+
+/// Numeric comparison with no implicit tolerance.
+#[derive(Clone, Copy, Debug)]
+pub enum Comparison {
+    /// Less than.
+    Lt,
+    /// Less than or equal.
+    Le,
+    /// Equal.
+    Eq,
+    /// Not equal.
+    Ne,
+    /// Greater than or equal.
+    Ge,
+    /// Greater than.
+    Gt,
+}
+
+impl Comparison {
+    fn fill(self, out: &mut [u8], threshold: f64, values: impl Iterator<Item = f64>) {
+        for (y, value) in out.iter_mut().zip(values) {
+            *y = u8::from(self.test(value, threshold));
+        }
+    }
+
+    fn test<T: PartialOrd>(self, a: T, b: T) -> bool {
+        match self {
+            Self::Lt => a < b,
+            Self::Le => a <= b,
+            Self::Eq => a == b,
+            Self::Ne => a != b,
+            Self::Ge => a >= b,
+            Self::Gt => a > b,
+        }
+    }
+}
+
+/// A predicate over the current atom rows. For example, a distance selection
+/// is relative to every *other* member of the referenced group, including
+/// periodic images. Compose predicates using anonymous dynamic groups.
+pub enum Selection {
+    /// Every active atom.
+    All,
+    /// A case-sensitive element symbol.
+    Element(String),
+    /// Compare a stable signed ID, without passing it through a float.
+    Id(Comparison, AtomId),
+    /// Membership in a fixed list of IDs.
+    Ids(Vec<AtomId>),
+    /// A scalar property compared to a value in internal units.
+    Property(AtomProperty, Comparison, f64),
+    /// A named group, with its original membership policy.
+    Group(Group),
+    /// At most this many Å from another member.
+    Within(f64, Group),
+    /// Inside this fixed or live geometry.
+    Inside(Geometry),
+    /// Intersection.
+    And(Group, Group),
+    /// Union.
+    Or(Group, Group),
+    /// Negation.
+    Not(Group),
+}
+
+/// Center and size in a common compact periodic image.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MassMoments {
+    /// Total selected mass in amu.
+    pub mass: f64,
+    /// Mass-weighted center in Å, in the unwrapped image of the lowest ID.
+    pub center: Vec3,
+    /// Root mean square distance to the center, weighted by mass, in Å.
+    pub radius: f64,
+}
+
+pub(crate) type Mask = Arc<Vec<u8>>;
+
+#[derive(Default)]
+struct Cache {
+    revision: Option<Revision>,
+    mask: Mask,
+    rows: Option<Arc<Vec<usize>>>,
+    count: usize,
+    anchor: Option<usize>,
+    moments: Option<(Revision, MassMoments)>,
+    kinetic: Option<(Revision, f64)>,
+}
+
+impl Cache {
+    fn index(&mut self) {
+        let rows = self.rows.get_or_insert_with(|| Arc::new(Vec::new()));
+        let rows = Arc::make_mut(rows);
+        rows.clear();
+        // Keep capacity even if the group temporarily becomes empty.
+        rows.reserve(self.mask.len());
+        rows.extend(
+            self.mask
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &keep)| (keep != 0).then_some(i)),
+        );
+    }
+}
+
+struct Membership {
+    rule: Rule,
+    population_only: bool,
+    cache: Mutex<Cache>,
+}
+
+enum Rule {
+    Selection(Selection),
+    Live(Box<Resolve<Selection>>),
+}
+
+/// A shareable selection, memoized across consumers at unchanged inputs.
+/// Static groups are represented by captured IDs, never row indices.
+#[derive(Clone)]
+pub struct Group(Arc<Membership>);
+
+impl std::fmt::Debug for Group {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Group").finish_non_exhaustive()
+    }
+}
+
+impl Group {
+    /// Select on demand. Element, mass and ID tests need only be renewed
+    /// after an edit. Coordinates and forces can change every step.
+    pub fn dynamic(mut selection: Selection) -> Self {
+        use Selection::*;
+        let population_only = match &mut selection {
+            Ids(ids) => {
+                ids.sort_unstable();
+                ids.dedup();
+                true
+            }
+            All | Element(_) | Id(..) | Property(AtomProperty::Mass, ..) => true,
+            Group(g) | Not(g) => g.0.population_only,
+            And(a, b) | Or(a, b) => a.0.population_only && b.0.population_only,
+            _ => false,
+        };
+        Self(Arc::new(Membership {
+            rule: Rule::Selection(selection),
+            population_only,
+            cache: Mutex::default(),
+        }))
+    }
+
+    /// Evaluate a changing numeric threshold or ID at the point of use.
+    pub fn live(f: impl Fn(SpatialState<'_>) -> Result<Selection> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(Membership {
+            rule: Rule::Live(Box::new(f)),
+            population_only: false,
+            cache: Mutex::default(),
+        }))
+    }
+
+    /// Freeze matching IDs at this boundary. Subsequent insertions cannot
+    /// join the group, even after a deletion or a change in atom order.
+    pub fn capture(&self, state: SpatialState<'_>) -> Result<Self> {
+        Ok(Self::dynamic(Selection::Ids(self.ids(state)?)))
+    }
+
+    /// Current selected IDs in resident atom order.
+    pub fn ids(&self, state: SpatialState<'_>) -> Result<Vec<AtomId>> {
+        let mask = self.mask(state)?;
+        Ok(state
+            .system
+            .ids
+            .iter()
+            .zip(mask.iter())
+            .filter_map(|(&id, &keep)| (keep != 0).then_some(id))
+            .collect())
+    }
+
+    fn members(&self, state: SpatialState<'_>) -> Result<std::sync::MutexGuard<'_, Cache>> {
+        let key = if self.0.population_only {
+            state.revision.population()
+        } else {
+            state.revision
+        };
+        let _guard = super::Visit::enter(Arc::as_ptr(&self.0) as usize)?;
+        let mut cache = self.0.cache.lock().unwrap();
+        if cache.revision != Some(key) {
+            // Invalidate before writing. A failed evaluation cannot leave
+            // a partial mask visible under the previous revision.
+            cache.revision = None;
+            let mask = Arc::make_mut(&mut cache.mask);
+            mask.resize(state.system.ids.len(), 0);
+            match &self.0.rule {
+                Rule::Selection(s) => s.select(state, mask)?,
+                Rule::Live(f) => {
+                    let mut rule = f(state)?;
+                    if let Selection::Ids(ids) = &mut rule {
+                        ids.sort_unstable();
+                    }
+                    rule.select(state, mask)?;
+                }
+            }
+            cache.count = mask.iter().map(|&v| v as usize).sum();
+            cache.anchor = None;
+            if cache.rows.is_some() {
+                cache.index();
+            }
+            cache.revision = Some(key);
+        }
+        Ok(cache)
+    }
+
+    pub(crate) fn mask(&self, state: SpatialState<'_>) -> Result<Mask> {
+        Ok(self.members(state)?.mask.clone())
+    }
+
+    /// Number of current members, zero for an empty selection.
+    pub fn count(&self, state: SpatialState<'_>) -> Result<usize> {
+        Ok(self.members(state)?.count)
+    }
+
+    /// Compact image anchored at the smallest ID. Each fractional span
+    /// must be strictly less than half a cell, so no spanning cluster
+    /// or half-cell tie is silently assigned a center.
+    pub fn moments(&self, state: SpatialState<'_>) -> Result<MassMoments> {
+        let mut cache = self.members(state)?;
+        let mut key = state.revision;
+        if self.0.population_only {
+            key = key.population();
+            key.step = state.step;
+        }
+        if let Some((rev, moments)) = cache.moments
+            && rev == key
+        {
+            return Ok(moments);
+        }
+        let first = if let Some(i) = cache.anchor {
+            i
+        } else {
+            let i = state
+                .system
+                .ids
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| cache.mask[*i] != 0)
+                .min_by_key(|(_, id)| *id)
+                .map(|(i, _)| i)
+                .ok_or_else(|| {
+                    Error("center of mass or gyration requested for an empty group".into())
+                })?;
+            cache.anchor = Some(i);
+            i
+        };
+        let moments = moments(state, &cache.mask, state.system.positions[first])?;
+        cache.moments = Some((key, moments));
+        Ok(moments)
+    }
+
+    /// Translational kinetic energy in eV, including center-of-mass motion.
+    pub fn kinetic(&self, state: SpatialState<'_>) -> Result<f64> {
+        let mut cache = self.members(state)?;
+        if let Some((key, k)) = cache.kinetic
+            && key == state.revision
+        {
+            return Ok(k);
+        }
+        let k = state.cpu.kinetic(state.system, &cache.mask);
+        cache.kinetic = Some((state.revision, k));
+        Ok(k)
+    }
+
+    /// Kinetic temperature with three degrees of freedom per member.
+    pub fn temperature(&self, state: SpatialState<'_>) -> Result<f64> {
+        let n = self.count(state)?;
+        if n == 0 {
+            return invalid("temperature requested for an empty group");
+        }
+        Ok(self.kinetic(state)? / (1.5 * KB * n as f64))
+    }
+}
+
+impl Selection {
+    fn select(&self, state: SpatialState<'_>, out: &mut [u8]) -> Result<()> {
+        use Selection::*;
+        let s = state.system;
+        match self {
+            All => out.fill(1),
+            Element(name) => {
+                for (y, symbol) in out.iter_mut().zip(&s.species) {
+                    *y = u8::from(symbol == name);
+                }
+            }
+            Id(op, value) => {
+                let start = match state.cpu {
+                    Cpu::Portable => 0,
+                    #[cfg(target_arch = "x86_64")]
+                    Cpu::Wide(token) => {
+                        // SAFETY: token certifies the selected ISA.
+                        unsafe { super::wide::ids(token, &s.ids, *op, *value, out) }
+                    }
+                };
+                for (y, &id) in out[start..].iter_mut().zip(&s.ids[start..]) {
+                    *y = u8::from(op.test(id, *value));
+                }
+            }
+            Ids(ids) => {
+                if s.ids.is_sorted() {
+                    let mut cursor = 0;
+                    for (y, &id) in out.iter_mut().zip(&s.ids) {
+                        while cursor < ids.len() && ids[cursor] < id {
+                            cursor += 1;
+                        }
+                        *y = u8::from(ids.get(cursor) == Some(&id));
+                    }
+                } else {
+                    for (y, id) in out.iter_mut().zip(&s.ids) {
+                        *y = u8::from(ids.binary_search(id).is_ok());
+                    }
+                }
+            }
+            Property(prop, op, threshold) => {
+                use AtomProperty::*;
+                if !threshold.is_finite()
+                    || matches!(prop, Position(k) | Velocity(k) | Force(k) if *k > 2)
+                {
+                    return invalid("invalid property comparison or axis");
+                }
+                let start = match state.cpu {
+                    Cpu::Portable => 0,
+                    #[cfg(target_arch = "x86_64")]
+                    Cpu::Wide(token) => {
+                        // SAFETY: token certifies the selected ISA.
+                        unsafe {
+                            super::wide::properties(token, state, *prop, *op, *threshold, out)
+                        }
+                    }
+                };
+                let out = &mut out[start..];
+                let t = *threshold;
+                let v = s.velocities[start..].iter();
+                let f = state.forces[start..].iter();
+                let masses = s.masses[start..].iter().copied();
+                let norm = |&x: &Vec3| dot(x, x).sqrt();
+                match *prop {
+                    Position(k) => op.fill(out, t, s.positions[start..].iter().map(|p| p[k])),
+                    Velocity(k) => op.fill(out, t, v.map(|p| p[k])),
+                    Force(k) => op.fill(out, t, f.map(|p| p[k])),
+                    Mass => op.fill(out, t, masses),
+                    Speed => op.fill(out, t, v.map(norm)),
+                    ForceNorm => op.fill(out, t, f.map(norm)),
+                    Kinetic => op.fill(
+                        out,
+                        t,
+                        masses
+                            .zip(v)
+                            .map(|(m, &v)| 0.5 * MASS_VELOCITY_TO_EV * m * dot(v, v)),
+                    ),
+                }
+            }
+            Group(g) => out.copy_from_slice(&g.mask(state)?),
+            Not(g) => {
+                let mask = g.mask(state)?;
+                for (y, &v) in out.iter_mut().zip(mask.iter()) {
+                    *y = 1 - v;
+                }
+            }
+            And(a, b) | Or(a, b) => {
+                let (a, b) = (a.mask(state)?, b.mask(state)?);
+                if matches!(self, And(..)) {
+                    for i in 0..out.len() {
+                        out[i] = a[i] & b[i];
+                    }
+                } else {
+                    for i in 0..out.len() {
+                        out[i] = a[i] | b[i];
+                    }
+                }
+            }
+            Inside(region) => {
+                region.resolve(state)?.select(state, out)?;
+            }
+            Within(radius, g) => {
+                if !positive(*radius) || !positive(radius * radius) {
+                    return invalid("distance selection needs a positive finite radius");
+                }
+                let rows = {
+                    let mut cache = g.members(state)?;
+                    if cache.rows.is_none() {
+                        cache.index();
+                    }
+                    cache.rows.clone().unwrap()
+                };
+                state.within(&rows, *radius, out)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Sums {
+    pub mass: [f64; 8],
+    pub first: [[f64; 8]; 3],
+    pub lo: Vec3,
+    pub hi: Vec3,
+    pub wrapped: bool,
+    pub rows: usize,
+}
+
+#[inline]
+pub(super) fn offset(s: &System, origin: Vec3, p: Vec3) -> (Vec3, Vec3, bool) {
+    let d = sub(p, origin);
+    let f = s.cell.fractional(d);
+    if f.iter().all(|x| x.abs() < 0.5) {
+        (d, f, false)
+    } else {
+        let image = f.map(|x| -x.round());
+        (
+            exact::displacement(origin, p, image, &s.cell.vectors()),
+            add(f, image),
+            true,
+        )
+    }
+}
+
+fn moments(state: SpatialState<'_>, mask: &[u8], origin: Vec3) -> Result<MassMoments> {
+    let s = state.system;
+    let mut sums = match state.cpu {
+        Cpu::Portable => Sums::default(),
+        #[cfg(target_arch = "x86_64")]
+        Cpu::Wide(token) => {
+            // SAFETY: token certifies the selected ISA.
+            unsafe { super::wide::first_moment(token, s, mask, origin) }
+        }
+    };
+    for (i, &keep) in mask.iter().enumerate().skip(sums.rows) {
+        if keep == 0 {
+            continue;
+        }
+        let (d, f, wrapped) = offset(s, origin, s.positions[i]);
+        sums.wrapped |= wrapped;
+        let m = s.masses[i];
+        sums.mass[i % 8] += m;
+        for a in 0..3 {
+            sums.lo[a] = sums.lo[a].min(f[a]);
+            sums.hi[a] = sums.hi[a].max(f[a]);
+            sums.first[a][i % 8] += d[a] * m;
+        }
+    }
+    if (0..3).any(|a| sums.hi[a] - sums.lo[a] >= 0.5 - 16. * f64::EPSILON) {
+        return invalid("ambiguous periodic group image: fractional span reaches half a cell");
+    }
+    let mass: f64 = sums.mass.into_iter().sum();
+    let mean = mul(sums.first.map(|x| x.into_iter().sum()), mass.recip());
+    let mut variance = match state.cpu {
+        Cpu::Portable => [0.; 8],
+        #[cfg(target_arch = "x86_64")]
+        Cpu::Wide(token) => {
+            // SAFETY: token certifies the selected ISA.
+            unsafe { super::wide::variance(token, s, mask, origin, mean, sums.wrapped) }
+        }
+    };
+    for (i, &keep) in mask.iter().enumerate().skip(sums.rows) {
+        if keep != 0 {
+            let delta = if sums.wrapped {
+                offset(s, origin, s.positions[i]).0
+            } else {
+                sub(s.positions[i], origin)
+            };
+            let d = sub(delta, mean);
+            variance[i % 8] += s.masses[i] * dot(d, d);
+        }
+    }
+    let radius = (variance.into_iter().sum::<f64>() / mass).sqrt();
+    let center = add(origin, mean);
+    if !positive(mass) || !radius.is_finite() || !center.iter().all(|v| v.is_finite()) {
+        return invalid("unrepresentable group mass moments");
+    }
+    Ok(MassMoments {
+        mass,
+        center,
+        radius,
+    })
+}

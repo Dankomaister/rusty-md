@@ -1,5 +1,7 @@
 # Complete protocol benchmarks
 
+This report describes earlier revisions. See the [CPU execution audit](NATIVE.md) for design 0.8. The current generator uses 2 fs and a 1.0 Å skin for the two Fe/C slab scripts. To reproduce the historical 0.5 fs slab and edit timings below, use the generator from the measured revision together with its original binaries. Neither slab input is a nucleation run.
+
 On four physical cores, the largest gain was in the sparse FeCH run with thermodynamics and RDF/MSD every 100 steps and XYZ every 1,000. Its median paired wall time fell **8.69% on Portable and 32.96% on AVX-512**. At that cadence the original serial histogram alone cost about 150 µs per step. The reduction in total step time is largest on the faster MD backend.
 
 The dense carbon run with output took **669.79 µs/step on Portable and 127.13 µs/step on AVX-512**. Fe/C growth took **245.33 and 57.28 µs/step** respectively. The flat-expression controls matched constant-target files byte for byte. Their paired time changes ranged from +0.01% to +0.25%. In this matrix the largest measured difference from a constant-target control was +1.31% for AVX-512 NHC heating, where the model rebuilt its list 26 times instead of nine.

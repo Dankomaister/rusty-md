@@ -196,6 +196,41 @@ pub struct System {
 }
 
 impl System {
+    pub(crate) fn retain_mask(&mut self, mask: &[u8], keep: u8) {
+        fn select<T>(rows: &mut Vec<T>, mask: &[u8], keep: u8) {
+            assert_eq!(rows.len(), mask.len());
+            let mut flags = mask.iter();
+            rows.retain(|_| *flags.next().unwrap() == keep);
+        }
+        select(&mut self.positions, mask, keep);
+        select(&mut self.velocities, mask, keep);
+        select(&mut self.masses, mask, keep);
+        select(&mut self.ids, mask, keep);
+        select(&mut self.species, mask, keep);
+    }
+
+    pub(crate) fn selected(&self, mask: &[u8], count: usize) -> Self {
+        let mut s = Self {
+            cell: self.cell,
+            ids: Vec::with_capacity(count),
+            species: Vec::with_capacity(count),
+            masses: Vec::with_capacity(count),
+            positions: Vec::with_capacity(count),
+            velocities: Vec::with_capacity(count),
+        };
+        for (i, &keep) in mask.iter().enumerate() {
+            if keep == 0 {
+                continue;
+            }
+            s.ids.push(self.ids[i]);
+            s.species.push(self.species[i].clone());
+            s.masses.push(self.masses[i]);
+            s.positions.push(self.positions[i]);
+            s.velocities.push(self.velocities[i]);
+        }
+        s
+    }
+
     /// Use default elemental masses and zero velocities.
     pub fn new(
         cell: Cell,
@@ -338,15 +373,16 @@ impl System {
     /// unwrapped and velocities are in Å/fs. Use a buffered writer when
     /// streaming multiple frames. This does not save thermostat state.
     pub fn write_xyz(&self, out: impl std::io::Write) -> Result<()> {
-        self.write_frame(out, None)
+        self.validate()?;
+        self.write_frame(out, None, None)
     }
 
     pub(crate) fn write_frame(
         &self,
         mut out: impl std::io::Write,
         clock: Option<(u64, f64)>,
+        mask: Option<&[u8]>,
     ) -> Result<()> {
-        self.validate()?;
         if self
             .species
             .iter()
@@ -354,7 +390,8 @@ impl System {
         {
             return invalid("XYZ species must be nonempty words");
         }
-        writeln!(out, "{}", self.positions.len())?;
+        let n = mask.map_or(self.ids.len(), |m| m.iter().map(|&x| x as usize).sum());
+        writeln!(out, "{n}")?;
         let mut lattice = self.cell.vectors().into_iter().flatten();
         write!(out, "Lattice=\"{}", lattice.next().unwrap())?;
         for component in lattice {
@@ -369,6 +406,9 @@ impl System {
         }
         writeln!(out)?;
         for i in 0..self.positions.len() {
+            if mask.is_some_and(|m| m[i] == 0) {
+                continue;
+            }
             let [x, y, z] = self.positions[i];
             let [vx, vy, vz] = self.velocities[i];
             writeln!(

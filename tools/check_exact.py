@@ -5,6 +5,7 @@ are far outside the physical cell limits of the public trajectory interface.
 """
 import argparse
 from collections import Counter
+import json
 import math
 from pathlib import Path
 from random import Random
@@ -172,6 +173,19 @@ def oracle(a, b, images, lattice, cutoff, skin):
                              *map(rounded, position), *faces)
 
 
+def build(exe):
+    # Use the real Cell and its public nearest-image method. Ask Cargo where
+    # the library was written, including when a custom target dir is in use.
+    output = subprocess.check_output(
+        ["cargo", "build", "--locked", "--offline", "--release", "--lib",
+         "--message-format=json-render-diagnostics"], text=True)
+    [lib] = [path for event in map(json.loads, output.splitlines())
+             if event["reason"] == "compiler-artifact" and event["target"]["name"] == "rusty_md"
+             for path in event["filenames"] if path.endswith(".rlib")]
+    subprocess.run(["rustc", "--edition=2024", "-O", "-Dwarnings", "--extern",
+                    f"rusty_md={lib}", "tools/check_exact.rs", "-o", exe], check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cases", type=int, default=60000)
@@ -188,8 +202,7 @@ def main():
     signs = Counter()
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp, "check-exact")
-        subprocess.run(["rustc", "--edition=2024", "-O", "-Dwarnings",
-                        "tools/check_exact.rs", "-o", exe], check=True)
+        build(exe)
         with subprocess.Popen([exe], stdin=subprocess.PIPE) as check:
             with check.stdin as stream:
                 stream.write(struct.pack("<Q", total))

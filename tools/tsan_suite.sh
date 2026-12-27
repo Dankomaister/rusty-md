@@ -32,11 +32,24 @@ for crate in src/lib.rs tests/*.rs; do
     cat >>"$crate" <<'RS'
 
 #[cfg(test)]
-fn run_serially(tests: &[&dyn Fn()]) {
+trait SerialCase {
+    fn run_case(&self);
+}
+
+// Use the same success convention for () and Result as the test harness.
+#[cfg(test)]
+impl<R: std::process::Termination, F: Fn() -> R> SerialCase for F {
+    fn run_case(&self) {
+        assert_eq!(self().report(), std::process::ExitCode::SUCCESS);
+    }
+}
+
+#[cfg(test)]
+fn run_serially(tests: &[&dyn SerialCase]) {
     assert!(!tests.is_empty());
     eprintln!("running {} tests", tests.len());
     for test in tests {
-        test();
+        test.run_case();
     }
     eprintln!("passed {} tests", tests.len());
 }

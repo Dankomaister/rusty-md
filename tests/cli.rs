@@ -172,6 +172,7 @@ fn shipped_examples_run_unchanged_on_each_backend() {
     for file in [
         "examples/fixed.rmd",
         "examples/growth.rmd",
+        "examples/regions.rmd",
         "examples/argon-fcc.xyz",
         "tests/fixtures/synthetic/nep/FeC/nep.txt",
         "examples/iron.xyz",
@@ -203,13 +204,28 @@ fn shipped_examples_run_unchanged_on_each_backend() {
             assert_eq!(fields[..3], [50. * i as f64, 50. * i as f64, 108.]);
             assert_eq!(fields[4] + fields[5], fields[6]);
         }
+        let regions = example("regions.rmd");
+        let mut observed = regions.lines().skip(1);
+        for prefix in ["4 4 1 ", "8 4 2 ", "12 4 4 "] {
+            let line = observed.next().unwrap();
+            assert!(line.starts_with(prefix), "{line}");
+            assert!(
+                line.split_whitespace()
+                    .last()
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+                    > 0.
+            );
+        }
+        assert!(observed.next().is_none());
         let log = example("growth.rmd");
         let mut rows = log.lines().skip(1);
         let trajectory = fs::read_to_string(dir.0.join("target/growth.xyz")).unwrap();
         let growth = fs::read_to_string(dir.0.join("examples/growth.rmd")).unwrap();
         fs::write(
             dir.0.join("examples/verbose.rmd"),
-            growth.replace("run 3 fs", "output print pressure every 1 step\nrun 3 fs"),
+            growth.replace("run 60 fs", "output print pressure every 1 step\nrun 60 fs"),
         )
         .unwrap();
         assert_eq!(example("verbose.rmd").lines().count(), 85);
@@ -229,7 +245,8 @@ fn shipped_examples_run_unchanged_on_each_backend() {
             Settings {
                 backend,
                 workers: 4,
-                dt: 0.1,
+                dt: 2.,
+                skin: 1.,
                 ensemble: Ensemble::Svr {
                     temperature: 300.,
                     tau: 100.,
@@ -255,7 +272,7 @@ fn shipped_examples_run_unchanged_on_each_backend() {
             assert_eq!(system.ids[4..], carbons[..]);
             assert!(system.species[4..].iter().all(|s| s == "C"));
             let step = i * 20;
-            let time = i * 2;
+            let time = step * 2;
             assert!(text.contains(&format!("Step={step} Time={time}")));
             if i > 0 {
                 md.advance(20).unwrap();
@@ -412,6 +429,10 @@ fn recurring_delete_rejected_before_output_with_location_and_no_truncation() {
     fs::write(&output, "still here").unwrap();
     let prefix = "system unit.xyz repeat 3 3 3\npotential lj epsilon 0.01032 eV sigma 3.405 A cutoff 8.5 A\ntimestep 1 fs\noutput print 5 to saved.txt\n";
     for body in [
+        "modify delete id 1 every dt fs\nrun 2 steps",
+        "modify delete id 1 every (dt / 1000) ps\nrun dt fs\nrun dt fs",
+        "modify delete id 1 every (max(dt, sqrt(dt * dt))) fs\nrun (2 * dt) fs",
+        "modify delete id 1 every (skin / skin) steps\nrun (2 * volume / volume) steps",
         "modify delete id 1 every 1 step\nrun 2 steps",
         "modify delete id 1 every 1 step\nrun 1 step\nrun 0 steps\nensemble nve\nrun 1 step",
         "modify delete id 1 every 0.5 fs\nrun 1 step",

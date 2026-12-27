@@ -1,7 +1,10 @@
 //! Share a sufficiently wide force list, or search at the independent
 //! analysis radius without touching the force evaluator's list or buffers.
 use super::*;
-use crate::neighbors::{Builder, Neighbors, Point, Range};
+use crate::{simulation::Cpu, spatial::SpatialState};
+#[cfg(target_arch = "x86_64")]
+mod wide;
+use crate::neighbors::{Builder, ID_MASK, Neighbors, Point, Range};
 use crate::team::{Team, partition};
 
 pub(crate) struct Histogram {
@@ -34,14 +37,48 @@ struct Grid {
     list: Neighbors,
 }
 
-struct Radius(f64);
-impl Range for Radius {
-    const HALF: bool = true;
+struct Radius<const HALF: bool> {
+    cutoff: f64,
+    #[cfg(target_arch = "x86_64")]
+    cpu: Cpu,
+}
+impl<const HALF: bool> Range for Radius<HALF> {
+    const HALF: bool = HALF;
+    #[cfg(target_arch = "x86_64")]
+    fn uniform_avx(&self) -> Option<crate::avx512::Avx512> {
+        match self.cpu {
+            Cpu::Wide(token) => Some(token),
+            Cpu::Portable => None,
+        }
+    }
     fn maximum(&self) -> f64 {
-        self.0
+        self.cutoff
     }
     fn cutoff(&self, _: usize, _: usize) -> f64 {
-        self.0
+        self.cutoff
+    }
+}
+
+impl Grid {
+    fn build<const HALF: bool>(
+        &mut self,
+        state: SpatialState<'_>,
+        team: &mut Team,
+        cutoff: f64,
+    ) -> Result<bool> {
+        self.list.rebuild(
+            &mut self.builder,
+            team,
+            &state.system.cell,
+            &state.system.positions,
+            &Radius::<HALF> {
+                cutoff,
+                #[cfg(target_arch = "x86_64")]
+                cpu: state.cpu,
+            },
+            0.,
+        )?;
+        Ok(HALF)
     }
 }
 
@@ -104,12 +141,14 @@ impl Histogram {
 
     pub fn sample(
         &mut self,
-        system: &System,
+        state: SpatialState<'_>,
         team: &mut Team,
         force: &Neighbors,
         half: bool,
         minimum: f64,
+        mask: Option<&[u8]>,
     ) -> Result<()> {
+        let system = state.system;
         let n = system.ids.len();
         if n < 2 {
             return invalid("RDF needs at least two atoms");
@@ -124,56 +163,47 @@ impl Histogram {
             // when the cutoff is comparable to the cell heights. Stream
             // the candidate slabs instead of materializing dense images.
             if 27. * extent.iter().product::<f64>() >= 1. || extent.iter().any(|&r| r > 1.) {
-                return self.slabs(system, team, extent);
+                return self.slabs(state, team, extent, mask);
             }
             let grid = self.grid.get_or_insert_with(Box::default);
-            if grid
-                .list
-                .rebuild(
-                    &mut grid.builder,
-                    team,
-                    &system.cell,
-                    &system.positions,
-                    &Radius(cutoff),
-                    0.,
-                )
-                .is_err()
-            {
+            // The portable grid stores half lists. The vector stencil
+            // writes full rows, just like the AVX-512 pair force kernel.
+            let built = match state.cpu {
+                Cpu::Portable => grid.build::<true>(state, team, cutoff),
+                #[cfg(target_arch = "x86_64")]
+                Cpu::Wide(_) => grid.build::<false>(state, team, cutoff),
+            };
+            let Ok(half) = built else {
                 // Very large translations can exceed the packing limit at
                 // this radius even though the original force list fits.
-                return self.slabs(system, team, extent);
-            }
-            (&grid.list, true)
+                return self.slabs(state, team, extent, mask);
+            };
+            (&grid.list, half)
         };
         let coords = list.analysis_points(&system.positions, &mut self.points);
         let shells = Shells::new(bins, cutoff, list.distance_guard);
+        let rows = Rows {
+            system,
+            list,
+            coords,
+            half,
+            mask,
+            shells,
+            bins,
+        };
+        let cpu = state.cpu;
         Self::accumulate(
             &mut self.parts,
             bins,
             team,
             n,
             |i| list.offsets[i] as u64,
-            |part| {
-                let counts = &mut part.counts;
-                for i in part.rows.clone() {
-                    let [x, y, z, _] = coords[i].0;
-                    for j in list.destinations(i) {
-                        let owner = list.owners[j];
-                        if owner == i || (!half && owner < i) {
-                            continue;
-                        }
-                        let [a, b, c, _] = coords[j].0;
-                        shells.add(counts, [a - x, b - y, c - z], || {
-                            crate::exact::shell(
-                                system.positions[i],
-                                system.positions[owner],
-                                list.image_difference(i, j),
-                                &system.cell.vectors(),
-                                shells.cutoff,
-                                bins,
-                            )
-                        });
-                    }
+            |part| match cpu {
+                Cpu::Portable => rows.portable(part),
+                #[cfg(target_arch = "x86_64")]
+                Cpu::Wide(token) => {
+                    // SAFETY: the trajectory carries the checked ISA capability.
+                    unsafe { wide::histogram(token, &rows, part) }
                 }
             },
         );
@@ -208,6 +238,53 @@ impl Histogram {
     }
 }
 
+struct Rows<'a> {
+    system: &'a System,
+    list: &'a Neighbors,
+    coords: &'a [Point],
+    half: bool,
+    mask: Option<&'a [u8]>,
+    shells: Shells,
+    bins: usize,
+}
+
+impl Rows<'_> {
+    #[cold]
+    fn exact(&self, i: usize, j: usize) -> usize {
+        crate::exact::shell(
+            self.system.positions[i],
+            self.system.positions[self.list.owners[j]],
+            self.list.image_difference(i, j),
+            &self.system.cell.vectors(),
+            self.shells.cutoff,
+            self.bins,
+        )
+    }
+
+    #[inline]
+    fn scalar(&self, counts: &mut [u64], i: usize, row: &[u32]) {
+        let [x, y, z, _] = self.coords[i].0;
+        for &edge in row {
+            let j = (edge & ID_MASK) as usize;
+            let owner = self.list.owners[j];
+            if owner == i || (!self.half && owner < i) || self.mask.is_some_and(|m| m[owner] == 0) {
+                continue;
+            }
+            let [a, b, c, _] = self.coords[j].0;
+            self.shells
+                .add(counts, [a - x, b - y, c - z], || self.exact(i, j));
+        }
+    }
+
+    fn portable(&self, part: &mut Part) {
+        for i in part.rows.clone() {
+            if self.mask.is_none_or(|m| m[i] != 0) {
+                self.scalar(&mut part.counts, i, self.list.tagged_row(i));
+            }
+        }
+    }
+}
+
 struct Site {
     position: Vec3,
     fraction: Vec3,
@@ -218,8 +295,15 @@ impl Histogram {
     // At large radii a linked-cell list could take quadratic space. For
     // d = q - p, any admissible lattice offset k satisfies
     // |fraction(d)[a] + k[a]| <= cutoff * |reciprocal[a]|.
-    fn slabs(&mut self, s: &System, team: &mut Team, extent: Vec3) -> Result<()> {
-        use crate::geometry::{INVERSE_PAD, mul};
+    fn slabs(
+        &mut self,
+        state: SpatialState<'_>,
+        team: &mut Team,
+        extent: Vec3,
+        mask: Option<&[u8]>,
+    ) -> Result<()> {
+        use crate::geometry::INVERSE_PAD;
+        let s = state.system;
         let h = s.cell.vectors();
         let cutoff = self.cutoff;
         let bins = self.bins;
@@ -251,53 +335,91 @@ impl Histogram {
         let span = h.iter().flatten().map(|x| x.abs()).sum::<f64>();
         let error = 32. * f64::EPSILON * (primary + span * halo + cutoff);
         let shells = Shells::new(bins, cutoff, (2. * cutoff + error) * error);
-        let sites = &self.sites;
+        let search = Slabs {
+            s,
+            sites: &self.sites,
+            mask,
+            width,
+            shells,
+            bins,
+        };
+        let cpu = state.cpu;
         Self::accumulate(
             &mut self.parts,
             bins,
             team,
-            sites.len(),
+            search.sites.len(),
             |i| i as u64 * i.saturating_sub(1) as u64 / 2,
-            |part| {
-                for i in part.rows.clone() {
-                    let p = &sites[i];
-                    for (j, q) in sites[..i].iter().enumerate() {
-                        let d = sub(q.position, p.position);
-                        let f = sub(q.fraction, p.fraction);
-                        // f lies in [-1,1]. Translating both nonnegative
-                        // endpoints by one lets truncation implement floor.
-                        let range = |a: usize| {
-                            let lo = 1 - ((1. + width[a] + f[a]) as i32);
-                            let end = (1. + width[a] - f[a]) as i32;
-                            lo..end
-                        };
-                        for a in range(0) {
-                            let da = add(d, mul(h[0], a as f64));
-                            for b in range(1) {
-                                let db = add(da, mul(h[1], b as f64));
-                                for c in range(2) {
-                                    let delta = add(db, mul(h[2], c as f64));
-                                    shells.add(&mut part.counts, delta, || {
-                                        let image = add(
-                                            sub(q.image, p.image),
-                                            [a as f64, b as f64, c as f64],
-                                        );
-                                        crate::exact::shell(
-                                            s.positions[i],
-                                            s.positions[j],
-                                            image,
-                                            &h,
-                                            cutoff,
-                                            bins,
-                                        )
-                                    });
-                                }
-                            }
-                        }
-                    }
+            |part| match cpu {
+                #[cfg(target_arch = "x86_64")]
+                Cpu::Wide(token) if search.sites.len() >= 8 => {
+                    // SAFETY: token was checked at simulation setup.
+                    unsafe { wide::slabs(token, &search, part) }
                 }
+                _ => search.scalar(part),
             },
         );
         Ok(())
+    }
+}
+
+struct Slabs<'a> {
+    s: &'a System,
+    sites: &'a [Site],
+    mask: Option<&'a [u8]>,
+    width: Vec3,
+    shells: Shells,
+    bins: usize,
+}
+
+impl Slabs<'_> {
+    #[cold]
+    fn exact(&self, i: usize, j: usize, offset: Vec3) -> usize {
+        let image = add(sub(self.sites[j].image, self.sites[i].image), offset);
+        crate::exact::shell(
+            self.s.positions[i],
+            self.s.positions[j],
+            image,
+            &self.s.cell.vectors(),
+            self.shells.cutoff,
+            self.bins,
+        )
+    }
+
+    fn scalar(&self, part: &mut Part) {
+        use crate::geometry::mul;
+        let h = self.s.cell.vectors();
+        for i in part.rows.clone() {
+            if self.mask.is_some_and(|m| m[i] == 0) {
+                continue;
+            }
+            let p = &self.sites[i];
+            for (j, q) in self.sites[..i].iter().enumerate() {
+                if self.mask.is_some_and(|m| m[j] == 0) {
+                    continue;
+                }
+                let d = sub(q.position, p.position);
+                let f = sub(q.fraction, p.fraction);
+                // f lies in [-1,1]. Translating both nonnegative
+                // endpoints by one lets truncation implement floor.
+                let range = |a: usize| {
+                    let lo = 1 - ((1. + self.width[a] + f[a]) as i32);
+                    let end = (1. + self.width[a] - f[a]) as i32;
+                    lo..end
+                };
+                for a in range(0) {
+                    let da = add(d, mul(h[0], a as f64));
+                    for b in range(1) {
+                        let db = add(da, mul(h[1], b as f64));
+                        for c in range(2) {
+                            let delta = add(db, mul(h[2], c as f64));
+                            self.shells.add(&mut part.counts, delta, || {
+                                self.exact(i, j, [a as f64, b as f64, c as f64])
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
 }

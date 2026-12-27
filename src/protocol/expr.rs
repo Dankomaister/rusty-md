@@ -1,12 +1,12 @@
 //! Numeric expressions. Names become slots or direct reads. The MD loop
 //! never sees the expression tree, symbol table or parser.
 mod target;
-use super::{Binding, Context, Reading, Symbols};
-use crate::{Error, KB, Result, Sample, System, Vec3, invalid, simulation::Need};
+use super::{Binding, Context, Environment, Handle, Reading, Symbols, space::GroupField};
+use crate::{Error, KB, Result, System, Vec3, invalid, simulation::Need};
 use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
-pub(super) use target::Watches;
+pub(super) use target::Value;
 
 /// Integer literals, step numbers and IDs never pass through a double.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -82,19 +82,18 @@ impl Number {
     }
 }
 
-struct Inputs<'a> {
-    dt: f64,
-    step: u64,
-    system: &'a System,
-    sample: Option<Sample>,
-    target: Option<f64>,
-}
+use super::SpatialState;
 
 #[derive(Clone, Copy)]
 enum Field {
     Step,
     Time,
     Timestep,
+    Skin,
+    Builds,
+    Evaluations,
+    Edits,
+    MaxForce,
     Atoms,
     Volume,
     LastId,
@@ -112,6 +111,11 @@ impl Field {
             "step" => Self::Step,
             "time" => Self::Time,
             "dt" => Self::Timestep,
+            "skin" => Self::Skin,
+            "neighbor_builds" => Self::Builds,
+            "force_evaluations" => Self::Evaluations,
+            "particle_edits" => Self::Edits,
+            "max_force" => Self::MaxForce,
             "atoms" | "count" => Self::Atoms,
             "volume" => Self::Volume,
             "last_id" => Self::LastId,
@@ -134,7 +138,11 @@ impl Field {
         }
     }
 
-    fn read(self, md: Inputs<'_>) -> Result<Number> {
+    fn read(
+        self,
+        md: &SpatialState<'_>,
+        scope: Option<&crate::simulation::Subset>,
+    ) -> Result<Number> {
         let s = md.system;
         let missing = || Error("requested observable missing at this step".into());
         let sample = || md.sample.ok_or_else(missing);
@@ -142,8 +150,26 @@ impl Field {
             Self::Step => return Ok(Number::Int(md.step as i128)),
             Self::Time => md.step as f64 * md.dt,
             Self::Timestep => md.dt,
-            Self::Atoms => return Ok(Number::Int(s.ids.len() as i128)),
-            Self::LastId => return Ok(Number::Int(*s.ids.last().unwrap() as i128)),
+            Self::Skin => md.skin,
+            Self::Builds => return Ok(Number::Int(md.builds as i128)),
+            Self::Evaluations => return Ok(Number::Int(md.evaluations as i128)),
+            Self::Edits => return Ok(Number::Int(md.revision.edits as i128)),
+            Self::MaxForce => md
+                .cpu
+                .max_force(md.forces, scope.map(|x| x.mask.as_slice())),
+            Self::Atoms => return Ok(Number::Int(scope.map_or(s.ids.len(), |x| x.count) as i128)),
+            Self::LastId => {
+                let id = match scope {
+                    None => s.ids.last(),
+                    Some(x) => x
+                        .mask
+                        .iter()
+                        .rposition(|&keep| keep != 0)
+                        .map(|i| &s.ids[i]),
+                }
+                .ok_or_else(|| Error("last_id of empty selection".into()))?;
+                return Ok(Number::Int(*id as i128));
+            }
             Self::Volume => s.cell.volume(),
             Self::Temperature => sample()?.temperature,
             Self::TargetTemperature => md.target.unwrap_or(0.),
@@ -289,6 +315,8 @@ enum Function {
     Force(usize),
 }
 
+type AtomView<'a> = (&'a System, &'a [Vec3], Option<&'a [u8]>);
+
 impl Function {
     fn parse(name: &str) -> Result<Self> {
         use Function::*;
@@ -333,7 +361,14 @@ impl Function {
         })
     }
 
-    fn apply(self, x: Number, y: Option<Number>, md: Option<(&System, &[Vec3])>) -> Result<Number> {
+    fn pure(self) -> bool {
+        matches!(
+            self,
+            Self::One(_) | Self::Two(_) | Self::Abs | Self::Round(_) | Self::Min | Self::Max
+        )
+    }
+
+    fn apply(self, x: Number, y: Option<Number>, md: Option<AtomView<'_>>) -> Result<Number> {
         use Function::*;
         match self {
             One(f) => Number::real(f(x.float())),
@@ -359,13 +394,19 @@ impl Function {
                 Ok(if take_y { y } else { x })
             }
             _ => {
-                let (s, forces) = md.unwrap();
+                let (s, forces, mask) = md.unwrap();
                 if matches!(self, Id) {
                     let i: usize = x.integer("atom index")?;
-                    let id = s
-                        .ids
-                        .get(i)
-                        .ok_or_else(|| Error(format!("atom index {i} out of bounds")))?;
+                    let id = match mask {
+                        None => s.ids.get(i),
+                        Some(m) => s
+                            .ids
+                            .iter()
+                            .zip(m)
+                            .filter_map(|(id, &keep)| (keep != 0).then_some(id))
+                            .nth(i),
+                    }
+                    .ok_or_else(|| Error(format!("atom index {i} out of bounds")))?;
                     return Ok(Number::Int(*id as i128));
                 }
                 let id: i64 = x.integer("atom ID")?;
@@ -373,6 +414,7 @@ impl Function {
                     .ids
                     .iter()
                     .position(|&n| n == id)
+                    .filter(|&i| mask.is_none_or(|m| m[i] != 0))
                     .ok_or_else(|| Error(format!("no atom with ID {id}")))?;
                 Ok(Number::Real(match self {
                     Mass => s.masses[i],
@@ -429,34 +471,61 @@ enum Node {
     Literal(Number),
     Slot(usize),
     Live(Field),
+    Group(Handle, GroupField),
     Read(usize, Selector),
     Not(Expr),
     Binary(Binary, Expr, Expr),
     Call(Function, Expr, Option<Expr>),
 }
 
+// An explicit group read uses the full trajectory, even within selected
+// output. Only unqualified fields refer to the current subset.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Inputs {
+    pub fields: Need,
+    pub groups: Need,
+}
+
+impl Inputs {
+    pub fn merge(self, other: Self) -> Self {
+        Self {
+            fields: self.fields.max(other.fields),
+            groups: self.groups.max(other.groups),
+        }
+    }
+
+    pub fn trajectory(self, selection: Option<Handle>) -> Need {
+        self.groups.max(selection.map_or(self.fields, |h| h.need))
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Expr {
     node: Arc<Node>,
-    pub need: Need,
+    pub inputs: Inputs,
     depth: u8,
     visits: u32,
 }
 
 impl Expr {
+    pub fn need(&self) -> Need {
+        self.inputs.trajectory(None)
+    }
+
     // Parser nesting alone misses long left-associated operators and
     // chains of aliases. Bound the evaluated tree as it is assembled.
     fn make(node: Node) -> Result<Self> {
         let (mut depth, mut visits) = (1, 1);
-        let mut need = Need::Forces;
+        let mut inputs = Inputs::default();
         let mut child = |x: &Self| {
             depth = depth.max(x.depth + 1);
             visits += x.visits;
-            need = need.max(x.need);
+            inputs = inputs.merge(x.inputs);
         };
         match &node {
             Node::Literal(_) | Node::Slot(_) => {}
-            Node::Live(field) => need = field.need(),
+            Node::Live(field) => inputs.fields = field.need(),
+            Node::Group(h, _) => inputs.groups = h.need,
             Node::Read(_, Selector::Bin(x)) | Node::Not(x) => child(x),
             Node::Read(_, _) => {}
             Node::Binary(_, x, y) => {
@@ -477,7 +546,7 @@ impl Expr {
         }
         Ok(Self {
             node: Arc::new(node),
-            need,
+            inputs,
             depth,
             visits,
         })
@@ -485,7 +554,7 @@ impl Expr {
     pub fn literal(x: Number) -> Self {
         Self {
             node: Arc::new(Node::Literal(x)),
-            need: Need::Forces,
+            inputs: Inputs::default(),
             depth: 1,
             visits: 1,
         }
@@ -509,23 +578,60 @@ impl Expr {
     // once. State lookups and named measurements can change at each tick.
     pub fn fixed_when_captured(&self) -> bool {
         match &*self.node {
-            Node::Literal(_) | Node::Slot(_) | Node::Live(Field::Timestep | Field::Volume) => true,
-            Node::Live(_) | Node::Read(..) => false,
+            Node::Literal(_)
+            | Node::Slot(_)
+            | Node::Live(Field::Timestep | Field::Volume | Field::Skin) => true,
+            Node::Live(_) | Node::Read(..) | Node::Group(..) => false,
             Node::Not(x) => x.fixed_when_captured(),
             Node::Binary(_, x, y) => x.fixed_when_captured() && y.fixed_when_captured(),
             Node::Call(op, x, y) => {
-                matches!(
-                    op,
-                    Function::One(_)
-                        | Function::Two(_)
-                        | Function::Abs
-                        | Function::Round(_)
-                        | Function::Min
-                        | Function::Max
-                ) && x.fixed_when_captured()
+                op.pure()
+                    && x.fixed_when_captured()
                     && y.as_ref().is_none_or(Self::fixed_when_captured)
             }
         }
+    }
+
+    // Schedule periods and run lengths can use setup invariants even
+    // through ordinary assignments. Never fold a lookup into the atom array.
+    // Unknown inputs require runtime evaluation. Invalid arithmetic on
+    // known inputs is a compile error, respecting logical short circuits.
+    pub fn known(
+        &self,
+        spec: &crate::SimulationSpec,
+        slots: &[Option<Number>],
+    ) -> Result<Option<Number>> {
+        let eval = |x: &Self| x.known(spec, slots);
+        Ok(match &*self.node {
+            Node::Literal(n) => Some(*n),
+            Node::Slot(i) => slots[*i],
+            Node::Live(Field::Timestep) => Some(Number::Real(spec.dt)),
+            Node::Live(Field::Volume) => Some(Number::Real(spec.system.cell.volume())),
+            Node::Live(Field::Skin) => Some(Number::Real(spec.skin)),
+            Node::Not(x) => eval(x)?.map(|n| Number::boolean(!n.truth())),
+            Node::Binary(op, x, y) => {
+                let Some(left) = eval(x)? else {
+                    return Ok(None);
+                };
+                if let Some(n) = op.shortcut(left) {
+                    Some(n)
+                } else {
+                    eval(y)?.map(|right| op.apply(left, right)).transpose()?
+                }
+            }
+            Node::Call(op, x, y) if op.pure() => {
+                let Some(left) = eval(x)? else {
+                    return Ok(None);
+                };
+                match y {
+                    Some(y) => eval(y)?
+                        .map(|right| op.apply(left, Some(right), None))
+                        .transpose()?,
+                    None => Some(op.apply(left, None, None)?),
+                }
+            }
+            _ => None,
+        })
     }
 
     fn binary(op: Binary, x: Self, y: Self) -> Result<Self> {
@@ -552,6 +658,28 @@ impl Expr {
             return invalid(format!("unexpected expression suffix {:?}", p.input));
         }
         Ok(expr)
+    }
+
+    // Scheduled actions capture both sides of a short circuit, since the
+    // branch can change between ticks. Bin indices may themselves read results.
+    pub fn capture(&self, from: &Environment, to: &mut Environment) {
+        let mut visit = |x: &Self| x.capture(from, to);
+        match &*self.node {
+            Node::Read(slot, selector) => {
+                if let Selector::Bin(index) = selector {
+                    visit(index);
+                }
+                to.results[*slot] = from.results[*slot].clone();
+            }
+            Node::Group(h, _) => to.groups[h.slot] = from.groups[h.slot].clone(),
+            Node::Not(x) => visit(x),
+            Node::Binary(_, x, y) | Node::Call(_, x, Some(y)) => {
+                visit(x);
+                visit(y);
+            }
+            Node::Call(_, x, None) => visit(x),
+            Node::Literal(_) | Node::Slot(_) | Node::Live(_) => (),
+        }
     }
 
     /// Validate only operands that will definitely be evaluated.
@@ -612,19 +740,22 @@ impl Expr {
         Ok(match &*self.node {
             Node::Literal(x) => *x,
             Node::Slot(i) => ctx.env.vars[*i],
-            Node::Live(field) => field.read(Inputs {
-                dt: ctx.md.settings().dt,
-                step: ctx.md.step(),
-                system: ctx.md.system(),
-                sample: ctx.md.sample(),
-                target: ctx.md.target_temperature(),
-            })?,
-            Node::Read(slot, selector) => selector.get(ctx.reading(*slot), || {
-                let Selector::Bin(x) = selector else {
-                    unreachable!()
-                };
-                x.eval(ctx)
-            })?,
+            Node::Group(h, field) => field.read(ctx.env.group(*h), ctx.md.spatial()?)?,
+            Node::Live(field) => field.read(
+                &SpatialState {
+                    sample: ctx.sample(),
+                    ..ctx.md.spatial()?
+                },
+                ctx.subset,
+            )?,
+            Node::Read(slot, selector) => {
+                selector.get(ctx.env.result(*slot).track.borrow().reading(), || {
+                    let Selector::Bin(x) = selector else {
+                        unreachable!()
+                    };
+                    x.eval(ctx)
+                })?
+            }
             Node::Not(x) => Number::boolean(!x.eval(ctx)?.truth()),
             Node::Binary(op, x, y) => {
                 let a = x.eval(ctx)?;
@@ -637,7 +768,7 @@ impl Expr {
             Node::Call(op, x, y) => op.apply(
                 x.eval(ctx)?,
                 y.as_ref().map(|arg| arg.eval(ctx)).transpose()?,
-                Some((ctx.md.system(), ctx.md.forces())),
+                Some((ctx.md.system(), ctx.md.forces(), ctx.mask())),
             )?,
         })
     }
@@ -809,6 +940,7 @@ impl<'a> Parser<'a> {
                 Expr::make(Node::Slot(*i))
             }
             Some(Binding::Alias(x)) if member.is_empty() => Ok(x.clone()),
+            Some(&Binding::Group(h)) => Expr::make(Node::Group(h, GroupField::parse(member)?)),
             Some(&Binding::Result { slot, bins, .. }) => {
                 let select = match member {
                     "samples" => Selector::Samples,
@@ -831,7 +963,9 @@ impl<'a> Parser<'a> {
                 };
                 Expr::make(Node::Read(slot, select))
             }
-            _ => invalid(format!("unknown name {name:?}")),
+            _ => invalid(format!(
+                "unknown name {name:?} (use prior declarations, forward and circular references are forbidden)"
+            )),
         }
     }
 }

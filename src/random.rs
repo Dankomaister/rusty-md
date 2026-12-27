@@ -11,7 +11,7 @@ impl Stream {
     pub fn new(seed: u64, step: u64) -> Self {
         Self(mix(seed ^ mix(step)))
     }
-    fn uniform(&mut self) -> f64 {
+    pub(crate) fn uniform(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         // Midpoints of 2^52 equal intervals in (0, 1).
         ((mix(self.0) >> 12) as f64 + 0.5) * (1.0 / (1u64 << 52) as f64)

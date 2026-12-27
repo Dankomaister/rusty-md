@@ -14,10 +14,24 @@ pub enum TargetInputs {
     Full,
 }
 
-pub(super) struct Target {
-    pub need: Need,
+// None is the ordinary constant-temperature integrator. Only feedback
+// owns a function. The ramp is a small, entirely inline value.
+pub(super) enum Target {
+    Ramp(Ramp),
+    Function(Function),
+}
+
+pub(super) struct Ramp {
+    start: f64,
+    end: f64,
+    origin: u64,
+    duration: f64,
+}
+
+pub(super) struct Function {
+    need: Need,
     location: Option<String>,
-    evaluate: Box<dyn Fn(Frame<'_>) -> Result<f64> + Send>,
+    evaluate: Box<dyn Fn(SpatialState<'_>) -> Result<f64> + Send>,
 }
 
 impl Simulation {
@@ -54,21 +68,14 @@ impl Simulation {
         } else {
             duration
         };
-        // Compute elapsed time from the integer offset. Subtracting two
-        // rounded absolute times loses precision late in a trajectory.
-        self.program_temperature(Need::Kinetic, None, move |frame| {
-            let elapsed = (frame.sample.step - origin) as f64 * dt;
-            Ok(if elapsed >= duration {
-                end
-            } else {
-                let t = elapsed / duration;
-                if t <= 0.5 {
-                    start + (end - start) * t
-                } else {
-                    end + (start - end) * (1. - t)
-                }
-            })
-        })
+        self.require_valid()?;
+        self.temperature = Some(Target::Ramp(Ramp {
+            start,
+            end,
+            origin,
+            duration,
+        }));
+        Ok(())
     }
 
     /// Prescribe a temperature in K from the current completed state.
@@ -83,44 +90,114 @@ impl Simulation {
         inputs: TargetInputs,
         function: impl Fn(Frame<'_>) -> f64 + Send + 'static,
     ) -> Result<()> {
+        self.set_spatial_temperature_function(inputs, move |state| {
+            Ok(function(Frame {
+                sample: state.sample.unwrap(),
+                system: state.system,
+                forces: state.forces,
+            }))
+        })
+    }
+
+    /// Prescribe a temperature in K using live groups or regions.
+    /// The callback sees the same start-of-step state and requested
+    /// observables as [Self::set_temperature_function]. Resolve all group
+    /// dependencies against this view. A callback error stops the segment
+    /// before the next integration step.
+    pub fn set_spatial_temperature_function(
+        &mut self,
+        inputs: TargetInputs,
+        function: impl Fn(SpatialState<'_>) -> Result<f64> + Send + 'static,
+    ) -> Result<()> {
         let need = match inputs {
             TargetInputs::Kinetic => Need::Kinetic,
             TargetInputs::Energy => Need::Energy,
             TargetInputs::Full => Need::Full,
         };
-        self.program_temperature(need, None, move |frame| Ok(function(frame)))
+        self.program_temperature(need, None, function)
     }
 
     pub(crate) fn program_temperature(
         &mut self,
         need: Need,
         location: Option<String>,
-        function: impl Fn(Frame<'_>) -> Result<f64> + Send + 'static,
+        function: impl Fn(SpatialState<'_>) -> Result<f64> + Send + 'static,
     ) -> Result<()> {
-        if self.failed {
-            return invalid("simulation stopped after a numerical error");
-        }
+        self.require_valid()?;
         if self.target_temperature().is_none() {
             return invalid("temperature program requires NVT");
         }
-        let available = match self.sample() {
-            Some(s) if s.virial.is_some() => Need::Full,
-            Some(s) if s.potential.is_some() => Need::Energy,
-            _ => Need::Kinetic,
-        };
+        let available = self.sample().as_ref().map_or(Need::Kinetic, Sample::level);
         if need > available.max(self.target_need()) {
             return invalid("sample the required energy or virial before installing this target");
         }
-        self.temperature = Some(Target {
+        self.temperature = Some(Target::Function(Function {
             need,
             location,
             evaluate: Box::new(function),
-        });
+        }));
         Ok(())
     }
 
     pub(super) fn target_need(&self) -> Need {
-        self.temperature.as_ref().map_or(Need::Forces, |x| x.need)
+        match &self.temperature {
+            None => Need::Forces,
+            Some(Target::Ramp(_)) => Need::Kinetic,
+            Some(Target::Function(f)) => f.need,
+        }
+    }
+}
+
+// The prescription is chosen once per segment. In particular a ramp
+// constructs no sample or callback frame, even when output is disabled.
+trait Prescription {
+    fn value<T: Thermostat>(&self, state: &State, control: &T, workers: Workers<'_>)
+    -> Result<f64>;
+    fn need(&self) -> Need;
+    fn location(&self) -> &str {
+        ""
+    }
+}
+
+impl Prescription for Ramp {
+    #[inline(always)]
+    fn value<T: Thermostat>(&self, s: &State, _: &T, _: Workers<'_>) -> Result<f64> {
+        // Integer offsets keep late origins accurate. Interpolate from the
+        // nearer endpoint, preserving small positive targets on cooling.
+        let elapsed = (s.step - self.origin) as f64 * s.options.dt;
+        Ok(if elapsed >= self.duration {
+            self.end
+        } else {
+            let t = elapsed / self.duration;
+            if t <= 0.5 {
+                self.start + (self.end - self.start) * t
+            } else {
+                self.end + (self.start - self.end) * (1. - t)
+            }
+        })
+    }
+
+    fn need(&self) -> Need {
+        Need::Kinetic
+    }
+}
+
+impl Prescription for Function {
+    fn value<T: Thermostat>(&self, s: &State, control: &T, workers: Workers<'_>) -> Result<f64> {
+        let sample = match self.need {
+            Need::Full => s.record::<3>(control.bath_energy())?,
+            Need::Energy => s.record::<2>(control.bath_energy())?,
+            _ => s.record::<1>(control.bath_energy())?,
+        };
+        (self.evaluate)(s.spatial(Some(sample), workers))
+    }
+
+    fn need(&self) -> Need {
+        self.need
+    }
+
+    fn location(&self) -> &str {
+        self.location.as_deref().unwrap_or_default()
     }
 }
 
@@ -134,32 +211,45 @@ impl<K: Kernel> Evaluator<K> {
         observe: &mut Callback<'_>,
         program: &Target,
     ) -> Result<()> {
+        match program {
+            Target::Ramp(p) => self.prescribed(control, s, target, sampling, observe, p),
+            Target::Function(p) => self.prescribed(control, s, target, sampling, observe, p),
+        }
+    }
+
+    fn prescribed<T: Thermostat, P: Prescription>(
+        &mut self,
+        control: &mut T,
+        s: &mut State,
+        target: u64,
+        sampling: Sampling,
+        observe: &mut Callback<'_>,
+        program: &P,
+    ) -> Result<()> {
         // Feedback and output share the force evaluation. Only a sampling
         // deadline can require extra reductions beyond those for feedback.
         let mut current = s.options.ensemble.temperature().unwrap();
         let tau = s.options.ensemble.tau().unwrap();
         while s.step < target {
             let step = s.step + 1;
-            let sample = match program.need {
-                Need::Full => s.record::<3>(control.bath_energy())?,
-                Need::Energy => s.record::<2>(control.bath_energy())?,
-                _ => s.record::<1>(control.bath_energy())?,
-            };
-            let next = (program.evaluate)(s.frame(sample)).and_then(|next| {
-                if next != current {
-                    s.options.ensemble = control.retarget(next, tau, s.options.dt, s.kinetic)?;
-                }
-                Ok(next)
-            });
+            let next = program
+                .value(s, control, Workers::Feedback(&self.team))
+                .and_then(|next| {
+                    if next != current {
+                        s.options.ensemble =
+                            control.retarget(next, tau, s.options.dt, s.kinetic)?;
+                    }
+                    Ok(next)
+                });
             current = next.map_err(|e| {
                 Error(format!(
                     "{}{e} at step {} before integrating step {step}",
-                    program.location.as_deref().unwrap_or_default(),
+                    program.location(),
                     s.step
                 ))
             })?;
             let requested = sampling.at(step);
-            match requested.max(program.need) {
+            match requested.max(program.need()) {
                 Need::Full => self.verlet::<T, 3>(control, s, step, true)?,
                 Need::Energy => self.verlet::<T, 2>(control, s, step, true)?,
                 _ => self.verlet::<T, 0>(control, s, step, false)?,

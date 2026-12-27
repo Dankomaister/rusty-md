@@ -39,6 +39,11 @@ pub enum Edit {
     Delete(AtomId),
 }
 
+enum Proposal<'a> {
+    One(Edit),
+    Remove(&'a [u8]),
+}
+
 pub(super) type Decision<'a> = dyn FnMut(Frame<'_>) -> bool + 'a;
 
 impl Simulation {
@@ -86,15 +91,41 @@ impl Simulation {
         need: Need,
         decide: Option<&mut Decision<'_>>,
     ) -> Result<Option<AtomId>> {
-        if self.failed {
-            return invalid("simulation stopped after a numerical error");
+        self.apply(Proposal::One(edit), need, decide)
+    }
+
+    /// Remove all current members atomically. An empty group is a no-op.
+    /// The count is returned, and removing the final atom is forbidden.
+    pub fn delete_group(&mut self, group: &crate::spatial::Group) -> Result<usize> {
+        self.remove_group(group, self.settings().sampling.at(self.step()))
+    }
+
+    pub(crate) fn remove_group(
+        &mut self,
+        group: &crate::spatial::Group,
+        need: Need,
+    ) -> Result<usize> {
+        let mask = group.mask(self.spatial()?)?;
+        let n = mask.iter().map(|&m| m as usize).sum();
+        if n != 0 {
+            self.apply(Proposal::Remove(&mask), need, None)?;
         }
+        Ok(n)
+    }
+
+    fn apply(
+        &mut self,
+        edit: Proposal<'_>,
+        need: Need,
+        decide: Option<&mut Decision<'_>>,
+    ) -> Result<Option<AtomId>> {
+        self.require_valid()?;
         let evaluation = need.max(self.target_need());
         let current = &self.state;
         let s = &current.system;
         let candidate = self
             .candidate
-            .get_or_insert_with(|| Box::new(State::new(s.clone(), current.options)));
+            .get_or_insert_with(|| Box::new(State::new(s.clone(), current.options, current.cpu)));
         let atoms = &mut candidate.system;
         atoms.positions.clone_from(&s.positions);
         atoms.velocities.clone_from(&s.velocities);
@@ -102,7 +133,7 @@ impl Simulation {
         atoms.masses.clone_from(&s.masses);
         atoms.ids.clone_from(&s.ids);
         let id = match edit {
-            Edit::Insert(atom) => {
+            Proposal::One(Edit::Insert(atom)) => {
                 if atom.species.is_empty() || atom.species.contains(char::is_whitespace) {
                     return invalid("atom species must be a nonempty word");
                 }
@@ -114,7 +145,15 @@ impl Simulation {
                 atoms.masses.push(atom.mass);
                 id
             }
-            Edit::Delete(id) => {
+            Proposal::Remove(mask) => {
+                let first = atoms.ids[mask.iter().position(|&x| x != 0).unwrap()];
+                atoms.retain_mask(mask, 0);
+                if atoms.ids.is_empty() {
+                    return invalid("cannot delete the last atom");
+                }
+                first
+            }
+            Proposal::One(Edit::Delete(id)) => {
                 let i = atoms
                     .ids
                     .iter()
@@ -134,12 +173,14 @@ impl Simulation {
         // A reusable candidate may predate a change of ensemble.
         candidate.options = current.options;
         candidate.prepare()?;
+        candidate.trajectory = current.trajectory;
+        candidate.results = current.results;
         candidate.step = current.step;
         candidate.stats = current.stats;
         candidate.stats.particle_edits += 1;
         // The previous per-site cost estimates describe unrelated rows.
         candidate.stats.active_workers = 0;
-        if !self.program.edit(candidate, evaluation, decide)? {
+        if !self.program.get_mut().edit(candidate, evaluation, decide)? {
             return Ok(None);
         }
         // Feedback may have needed more reductions than the public sample.
@@ -157,6 +198,8 @@ impl Simulation {
             self.ids.consume();
         }
         std::mem::swap(&mut self.state, candidate);
+        #[cfg(feature = "profile-workers")]
+        self.update_profiles();
         Ok(Some(id))
     }
 }

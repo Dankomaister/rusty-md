@@ -2,13 +2,21 @@
 //! This target is built directly by check_exact.py, outside Cargo.
 use std::io::{self, Read};
 
-type Vec3 = [f64; 3];
-type Tensor = [Vec3; 3];
+use rusty_md::{Cell, Tensor, Vec3};
 
-#[path = "../src/exact.rs"]
-mod exact;
+// Include the private predicates with their usual submodule paths. The
+// standalone oracle exercises only part of the production arithmetic.
+#[path = "../src"]
+mod predicates {
+    #[allow(dead_code)]
+    pub(super) mod exact;
+}
+use predicates::exact;
 
 fn main() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--nearest") {
+        return nearest();
+    }
     let mut input = io::stdin().lock();
     let mut count = [0; 8];
     input.read_exact(&mut count)?;
@@ -25,6 +33,11 @@ fn main() -> io::Result<()> {
         let (cmp, delta) = exact::distance(a, b, images, &[u, v, w], x[18], x[19]);
         assert_eq!(cmp, x[20].total_cmp(&0.), "sphere {trial} {x:?}");
         assert_eq!(delta, vectors[7], "displacement {trial} {x:?}");
+        assert_eq!(
+            exact::displacement(a, b, images, &[u, v, w]).map(f64::to_bits),
+            vectors[7].map(f64::to_bits),
+            "displacement without squared norm {trial} {x:?}"
+        );
         assert_eq!(
             exact::exceeds(a, b, x[19]),
             x[24] == 1.,
@@ -51,5 +64,21 @@ fn main() -> io::Result<()> {
     }
     assert_eq!(input.read(&mut count)?, 0);
     println!("{hits} lattice grid translations.");
+    Ok(())
+}
+
+// Each line of the optional public API check has three basis vectors and
+// two Cartesian points. Print one round-trippable displacement per line.
+fn nearest() -> io::Result<()> {
+    for line in io::stdin().lines() {
+        let line = line?;
+        let mut words = line.split_whitespace().map(|x| x.parse::<f64>().unwrap());
+        let [u, v, w, a, b] =
+            std::array::from_fn(|_| std::array::from_fn(|_| words.next().unwrap()));
+        assert!(words.next().is_none());
+        let cell = Cell::new([u, v, w]).unwrap();
+        let [x, y, z] = cell.nearest_displacement(a, b).unwrap();
+        println!("{x} {y} {z}");
+    }
     Ok(())
 }

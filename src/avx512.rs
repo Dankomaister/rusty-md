@@ -217,6 +217,24 @@ pub(crate) fn cutoff(t: V) -> (V, V) {
         _mm512_mul_pd(v(-FRAC_PI_2), c),
     )
 }
+/// Load eight contiguous triples and return one register per axis.
+#[inline]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
+pub(crate) fn xyz8(points: &[crate::Vec3; 8]) -> [V; 3] {
+    let chunks = points.as_flattened().as_chunks::<8>().0;
+    xyz([vector(chunks[0]), vector(chunks[1]), vector(chunks[2])])
+}
+
+/// Pack eight membership bytes (each 0 or 1) into a predicate mask.
+/// Each bit lands at a distinct position of the high byte without carries.
+#[inline]
+pub(crate) fn mask8(mask: Option<&[u8]>, chunk: usize) -> u8 {
+    mask.map_or(0xff, |m| {
+        let bits = u64::from_le_bytes(m.as_chunks::<8>().0[chunk]);
+        (bits.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

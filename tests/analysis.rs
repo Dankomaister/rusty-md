@@ -183,3 +183,233 @@ fn oblique_dimer_shear_includes_configurational_stress() {
     let expected = 0.5 * first * (first + stress(&md)) / (3. * 8000. * KB * 25.) * 1.602_176_634e-4;
     close(eta.sample(&md).unwrap().values[0], expected, 1e-22, 1e-12);
 }
+
+#[test]
+fn no_measurement_can_observe_a_failed_verlet_step() {
+    for backend in backends() {
+        let mut s = System::new(
+            Cell::orthorhombic([40.; 3]).unwrap(),
+            ["Ar"; 2],
+            vec![[0.; 3], [10., 0., 0.]],
+        )
+        .unwrap();
+        s.velocities[1][0] = -10.;
+        let mut md = Simulation::new(
+            s,
+            Potential::LennardJones {
+                epsilon: 0.01032,
+                sigma: 3.405,
+                cutoff: 8.5,
+            },
+            Settings {
+                backend,
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+        let types = [
+            Analysis::Msd,
+            Analysis::Rdf {
+                bins: 64,
+                cutoff: 8.5,
+            },
+            Analysis::Diffusion,
+            Analysis::Viscosity { temperature: 35. },
+        ];
+        let mut measurements = types.map(|a| Measurement::new(a, &md).unwrap());
+        for measurement in &mut measurements {
+            measurement.sample(&md).unwrap();
+        }
+
+        // Rejected trials and errors before the step starts are recoverable.
+        assert!(md.advance(u64::MAX).is_err());
+        assert!(md.delete(42).is_err());
+        assert!(md.set_temperature_ramp(100., 1.).is_err());
+        assert!(md.insert(Atom::new("Ar", [0.; 3]).unwrap()).is_err());
+        assert_eq!(
+            md.trial(rusty_md::Edit::Delete(1), |_| false).unwrap(),
+            None
+        );
+        for measurement in &mut measurements {
+            assert_eq!(measurement.sample(&md).unwrap().samples, 2);
+            Measurement::new(measurement.analysis(), &md).unwrap();
+        }
+
+        let mut unsampled = types.map(|a| Measurement::new(a, &md).unwrap());
+        assert!(md.advance(1).is_err());
+        assert_eq!(md.step(), 0);
+        assert!(md.sample().is_none());
+        for measurement in measurements.iter_mut().chain(&mut unsampled) {
+            let previous = measurement.reading().cloned();
+            let kind = measurement.analysis();
+            assert!(measurement.sample(&md).is_err(), "{backend:?} {kind:?}");
+            assert_eq!(measurement.reading(), previous.as_ref());
+            assert!(Measurement::new(kind, &md).is_err());
+        }
+    }
+}
+
+#[test]
+fn masked_rdf_packets_match_direct_images_on_reused_independent_and_dense_lists() {
+    use rusty_md::spatial::{Group, Selection};
+    // A dense cluster forces repeated shell hits, an incomplete packet and
+    // selected/unselected owners in the same vector, even in the large cell.
+    let points: Vec<_> = (0..35)
+        .map(|i| {
+            [
+                0.75 * (i % 5) as f64,
+                0.5 * (i / 5 % 4) as f64,
+                0.25 * (i / 20) as f64,
+            ]
+        })
+        .collect();
+    let selected = |i: usize| i % 4 != 1;
+    for side in [6., 48.] {
+        let cell = Cell::new([[side, 0., 0.], [1.5, side, 0.], [-0.75, 1., -side]]).unwrap();
+        let subsystem: Vec<_> = points
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| selected(*i))
+            .map(|(_, p)| *p)
+            .collect();
+        let expected = rdf_reference(
+            &System::new(cell, vec!["Ar"; subsystem.len()], subsystem).unwrap(),
+            0.25,
+            28,
+        );
+        for backend in backends() {
+            for cutoff in [1., 7.] {
+                let species = (0..points.len()).map(|i| if selected(i) { "Ar" } else { "C" });
+                let md = Simulation::new(
+                    System::new(cell, species, points.clone()).unwrap(),
+                    Potential::LennardJones {
+                        epsilon: 0.,
+                        sigma: 1.,
+                        cutoff,
+                    },
+                    Settings {
+                        backend,
+                        workers: 4,
+                        ..Settings::default()
+                    },
+                )
+                .unwrap();
+                let mut rdf = Measurement::for_group(
+                    Analysis::Rdf {
+                        bins: 28,
+                        cutoff: 7.,
+                    },
+                    &md,
+                    Group::dynamic(Selection::Element("Ar".into())),
+                )
+                .unwrap();
+                for (&a, &b) in rdf.sample(&md).unwrap().values.iter().zip(&expected) {
+                    close(a, b, 1e-13, 1e-12);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn masked_reductions_follow_reordered_signed_ids_and_reentering_members() {
+    use rusty_md::spatial::{Group, Selection};
+    for backend in backends() {
+        let n = 39;
+        let mut s = System::new(
+            Cell::orthorhombic([200.; 3]).unwrap(),
+            vec!["Ar"; n],
+            (0..n).map(|i| [3. * i as f64, 0., 0.]).collect(),
+        )
+        .unwrap();
+        for i in 0..n {
+            s.ids[i] = (i * 13 % 41) as i64 - 28;
+            s.masses[i] = 4. + i as f64;
+            s.velocities[i] = [(i as f64 - 7.) * 0.001, 0.007, -0.003];
+        }
+        let origin = s.clone();
+        let mut md = gas(s, backend);
+        let selected = Group::live(|state| {
+            Ok(Selection::Ids(
+                state
+                    .system()
+                    .ids
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        id.rem_euclid(5) != 0 && (state.step().is_multiple_of(2) || id % 2 == 0)
+                    })
+                    .collect(),
+            ))
+        });
+        let mut msd = Measurement::for_group(Analysis::Msd, &md, selected.clone()).unwrap();
+        let mut diffusion =
+            Measurement::for_group(Analysis::Diffusion, &md, selected.clone()).unwrap();
+        let mut viscosity =
+            Measurement::new(Analysis::Viscosity { temperature: 75. }, &md).unwrap();
+        for step in 1..=6 {
+            md.advance(1).unwrap();
+            if step == 3 {
+                md.delete(-15).unwrap();
+                md.delete(-2).unwrap();
+                md.insert(Atom::new("Ar", [150., 1., 0.]).unwrap()).unwrap();
+            }
+            let ids = selected.ids(md.spatial().unwrap()).unwrap();
+            let speed2 = |v: &[f64; 3]| v.iter().map(|u| u * u).sum::<f64>();
+            let members: Vec<_> = origin
+                .ids
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| ids.contains(id))
+                .collect();
+            let expected = members
+                .iter()
+                .map(|&(i, _)| speed2(&origin.velocities[i]))
+                .sum::<f64>()
+                / members.len() as f64
+                * md.time().powi(2);
+            let value = msd.sample(&md).unwrap();
+            assert_eq!(value.atoms, members.len());
+            close(value.values[0], expected, 1e-14, 1e-12);
+            close(
+                diffusion.sample(&md).unwrap().values[0],
+                expected / (6. * md.time()),
+                1e-14,
+                1e-12,
+            );
+            let kinetic = members
+                .iter()
+                .map(|&(i, _)| origin.masses[i] * speed2(&origin.velocities[i]))
+                .sum::<f64>()
+                * 0.5
+                * MASS_VELOCITY_TO_EV;
+            close(
+                selected.kinetic(md.spatial().unwrap()).unwrap(),
+                kinetic,
+                1e-14,
+                1e-12,
+            );
+
+            let s = md.system();
+            let stress2 = [(0, 1), (0, 2), (1, 2)]
+                .into_iter()
+                .map(|(i, j)| {
+                    (s.masses
+                        .iter()
+                        .zip(&s.velocities)
+                        .map(|(&m, v)| m * v[i] * v[j])
+                        .sum::<f64>()
+                        * MASS_VELOCITY_TO_EV)
+                        .powi(2)
+                })
+                .sum::<f64>();
+            let r = viscosity.sample(&md).unwrap();
+            close(
+                r.values[0],
+                r.lag * 1.602_176_634e-4 * stress2 / (3. * s.cell.volume() * KB * 75.),
+                1e-20,
+                1e-12,
+            );
+        }
+    }
+}

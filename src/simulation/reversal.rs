@@ -47,7 +47,7 @@ fn round_trip(md: &mut Simulation, steps: u64) -> [f64; 6] {
     for v in &mut md.state.system.velocities {
         *v = v.map(|x| -x);
     }
-    md.program.reverse_chain();
+    md.program.get_mut().reverse_chain();
     let mut peak = [0.0_f64; 6];
     let mut check = |i: usize, delta: f64| {
         assert!(delta.is_finite());
@@ -70,7 +70,7 @@ fn round_trip(md: &mut Simulation, steps: u64) -> [f64; 6] {
         check(4, current.bath_energy.unwrap() - frame.bath_energy.unwrap());
     }
     // Both the chain coordinates and their scaled rates started at zero.
-    for x in md.program.reverse_chain().into_iter().flatten() {
+    for x in md.program.get_mut().reverse_chain().into_iter().flatten() {
         check(5, x);
     }
     assert_eq!(md.statistics().force_evaluations, 2 * steps + 1);

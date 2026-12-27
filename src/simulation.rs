@@ -4,9 +4,13 @@ pub use spec::SimulationSpec;
 mod edit;
 mod temperature;
 use crate::analysis::Histogram;
+use crate::spatial::{Revision, SpatialState};
 use crate::system::IdSource;
+use crate::team::Team;
 use edit::Decision;
 pub use edit::{Atom, Edit};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use temperature::Target;
 pub use temperature::TargetInputs;
 #[cfg(test)]
@@ -40,6 +44,37 @@ impl Backend {
             Self::Avx512 => crate::avx512::Avx512::detect().is_some(),
             #[cfg(not(target_arch = "x86_64"))]
             Self::Avx512 => false,
+        }
+    }
+}
+
+/// The capability chosen for a trajectory, also carried into observation
+/// and edit boundaries. Never probe the host again while running a protocol.
+#[derive(Clone, Copy)]
+pub(crate) enum Cpu {
+    Portable,
+    #[cfg(target_arch = "x86_64")]
+    Wide(crate::avx512::Avx512),
+}
+
+impl Cpu {
+    fn new(backend: Backend) -> Result<Self> {
+        match backend {
+            Backend::Portable => Ok(Self::Portable),
+            #[cfg(target_arch = "x86_64")]
+            Backend::Avx512 => crate::avx512::Avx512::detect()
+                .map(Self::Wide)
+                .ok_or_else(|| Error("AVX-512 unavailable on this CPU or OS".into())),
+            #[cfg(not(target_arch = "x86_64"))]
+            Backend::Avx512 => invalid("AVX-512 requires x86-64"),
+        }
+    }
+
+    pub(crate) fn backend(self) -> Backend {
+        match self {
+            Self::Portable => Backend::Portable,
+            #[cfg(target_arch = "x86_64")]
+            Self::Wide(_) => Backend::Avx512,
         }
     }
 }
@@ -145,6 +180,16 @@ pub struct Sample {
     pub bath_energy: Option<f64>,
 }
 impl Sample {
+    fn level(&self) -> Need {
+        if self.virial.is_some() {
+            Need::Full
+        } else if self.potential.is_some() {
+            Need::Energy
+        } else {
+            Need::Kinetic
+        }
+    }
+
     /// Physical kinetic plus potential energy, excluding any thermostat.
     pub fn total_energy(&self) -> Option<f64> {
         self.potential.map(|u| u + self.kinetic)
@@ -185,6 +230,9 @@ pub struct Statistics {
 }
 
 struct State {
+    cpu: Cpu,
+    trajectory: u64,
+    results: u64,
     system: System,
     options: Settings,
     stats: Statistics,
@@ -195,9 +243,40 @@ struct State {
     half_kick: Vec<f64>,
 }
 
+pub(crate) struct Subset {
+    pub mask: std::sync::Arc<Vec<u8>>,
+    pub count: usize,
+    pub sample: Option<Sample>,
+}
+
 type Callback<'a> = dyn FnMut(Frame<'_>) + 'a;
+// A spatial query may run at a public observation boundary, or while
+// a prepared feedback program owns the evaluator. Both borrow the same
+// persistent team, and only for the duration of a parallel query.
+#[derive(Clone, Copy)]
+pub(crate) enum Workers<'a> {
+    Boundary(&'a Simulation),
+    Feedback(&'a RefCell<Team>),
+}
+
+impl Workers<'_> {
+    pub fn with<R>(self, f: impl FnOnce(&mut Team) -> R) -> R {
+        match self {
+            Self::Boundary(md) => f(&mut md.program.borrow().team().borrow_mut()),
+            Self::Feedback(team) => f(&mut team.borrow_mut()),
+        }
+    }
+}
+
 trait Program: Send {
-    fn rdf(&self, system: &System, histogram: &mut Histogram) -> Result<()>;
+    fn team(&self) -> &RefCell<Team>;
+    fn rdf(
+        &self,
+        state: SpatialState<'_>,
+        histogram: &mut Histogram,
+        mask: Option<&[u8]>,
+    ) -> Result<()>;
+    fn subsystem(&mut self, system: &System, need: Need) -> Result<Output>;
     fn switch(&mut self, s: &mut State, ensemble: Ensemble) -> Result<()>;
     fn edit(
         &mut self,
@@ -223,7 +302,11 @@ trait Program: Send {
 /// The worker team ends when the simulation is dropped.
 pub struct Simulation {
     state: State,
-    program: Box<dyn Program>,
+    // An isolated-group energy measurement borrows the regular trial
+    // buffers through an immutable boundary. MD always has exclusive access.
+    program: RefCell<Box<dyn Program>>,
+    #[cfg(feature = "profile-workers")]
+    profiles: Vec<crate::WorkerProfile>,
     temperature: Option<Target>,
     ids: IdSource,
     candidate: Option<Box<State>>,
@@ -254,25 +337,14 @@ impl Simulation {
         ) {
             return invalid("sampling interval must be nonzero");
         }
-        let mut state = State::new(system, options);
+        let cpu = Cpu::new(options.backend)?;
+        let mut state = State::new(system, options, cpu);
         state.prepare()?;
-        #[cfg(target_arch = "x86_64")]
-        let wide = match options.backend {
-            Backend::Portable => None,
-            Backend::Avx512 => Some(
-                crate::avx512::Avx512::detect()
-                    .ok_or_else(|| Error("AVX-512 unavailable on this CPU or OS".into()))?,
-            ),
-        };
-        #[cfg(not(target_arch = "x86_64"))]
-        if options.backend == Backend::Avx512 {
-            return invalid("AVX-512 requires x86-64");
-        }
         macro_rules! pair_program {
             ($law:expr) => {{
                 let law = $law;
                 #[cfg(target_arch = "x86_64")]
-                if let Some(cpu) = wide {
+                if let Cpu::Wide(cpu) = cpu {
                     compile(&mut state, crate::pair_avx512::Wide(law, cpu))
                 } else {
                     compile(&mut state, Pair(law))
@@ -285,7 +357,7 @@ impl Simulation {
             Potential::Nep4(model) => {
                 let compiled = crate::nep::Prepared::new(&model, &state.system)?;
                 #[cfg(target_arch = "x86_64")]
-                if let Some(cpu) = wide {
+                if let Cpu::Wide(cpu) = cpu {
                     compile(&mut state, crate::nep::Wide::new(compiled, cpu))
                 } else {
                     compile(&mut state, compiled.portable())
@@ -313,9 +385,20 @@ impl Simulation {
             candidate: None,
             temperature: None,
             state,
-            program,
+            #[cfg(feature = "profile-workers")]
+            profiles: program.worker_profiles().to_vec(),
+            program: RefCell::new(program),
             failed: false,
         })
+    }
+
+    // A numerical error may occur after an in-place drift. Only completed
+    // states may be used for measurements or additional physical work.
+    pub(crate) fn require_valid(&self) -> Result<()> {
+        if self.failed {
+            return invalid("simulation stopped after a numerical error");
+        }
+        Ok(())
     }
 
     /// Select the ensemble for subsequent steps. No time passes and the
@@ -325,11 +408,12 @@ impl Simulation {
     /// SVR draws are keyed by seed and absolute step, including on re-entry.
     /// This also cancels any previous ramp or temperature function.
     pub fn set_ensemble(&mut self, ensemble: Ensemble) -> Result<()> {
-        if self.failed {
-            return invalid("simulation stopped after a numerical error");
-        }
+        self.require_valid()?;
         if ensemble != self.state.options.ensemble {
-            self.program.switch(&mut self.state, ensemble)?;
+            self.program.get_mut().switch(&mut self.state, ensemble)?;
+            // A live Rust resolver can read the sample's bath energy even
+            // when switching thermostats leaves the target unchanged.
+            self.published();
         }
         self.temperature = None;
         Ok(())
@@ -347,9 +431,7 @@ impl Simulation {
         end: Option<Need>,
         observe: &mut Callback<'_>,
     ) -> Result<()> {
-        if self.failed {
-            return invalid("simulation stopped after a numerical error");
-        }
+        self.require_valid()?;
         let target = self
             .state
             .step
@@ -368,13 +450,15 @@ impl Simulation {
             Some(Need::Energy) => Sampling::Energy(target),
             Some(Need::Full) => Sampling::Full(target),
         };
-        let result = self.program.run(
+        let result = self.program.get_mut().run(
             &mut self.state,
             target,
             sampling,
             observe,
             self.temperature.as_ref(),
         );
+        #[cfg(feature = "profile-workers")]
+        self.update_profiles();
         self.failed = result.is_err();
         if self.failed {
             self.state.sample = None;
@@ -393,7 +477,33 @@ impl Simulation {
     pub fn time(&self) -> f64 {
         self.step() as f64 * self.state.options.dt
     }
-    /// Current unwrapped system.
+    /// Borrow the completed state for resolving geometry and groups. No
+    /// observations or geometry are evaluated until explicitly requested.
+    pub fn spatial(&self) -> Result<SpatialState<'_>> {
+        self.require_valid()?;
+        Ok(self
+            .state
+            .spatial(self.state.sample, Workers::Boundary(self)))
+    }
+
+    pub(crate) fn cpu(&self) -> Cpu {
+        self.state.cpu
+    }
+
+    // Displacement origins follow IDs across edits. Reading this key does
+    // not require constructing a spatial view or a thermodynamic sample.
+    pub(crate) fn population_revision(&self) -> (u64, u64) {
+        (self.state.trajectory, self.state.stats.particle_edits)
+    }
+
+    // A change in observables can drive a live region even at unchanged
+    // step and population. No cache invalidation loop or work in Verlet.
+    pub(crate) fn published(&mut self) {
+        self.state.results += 1;
+    }
+
+    /// Current unwrapped system. After a numerical failure these arrays
+    /// are available for diagnosis only and may contain a partial step.
     pub fn system(&self) -> &System {
         &self.state.system
     }
@@ -405,8 +515,74 @@ impl Simulation {
     pub fn sample(&self) -> Option<Sample> {
         self.state.sample
     }
-    pub(crate) fn rdf(&self, histogram: &mut Histogram) -> Result<()> {
-        self.program.rdf(self.system(), histogram)
+    pub(crate) fn rdf(&self, histogram: &mut Histogram, mask: Option<&[u8]>) -> Result<()> {
+        self.program.borrow().rdf(self.spatial()?, histogram, mask)
+    }
+
+    /// Thermodynamic observables of the selected atoms in isolation in
+    /// the original cell. Includes interactions only among selected atoms,
+    /// using the same fitted model, worker team and trial buffers.
+    pub fn group_sample(&self, group: &crate::spatial::Group) -> Result<Sample> {
+        Ok(self.subset(group, Need::Full)?.sample.unwrap())
+    }
+
+    /// Write one extended XYZ frame of the matching rows, including the
+    /// current clock and stable IDs. An empty group writes a zero-row frame.
+    pub fn write_group_xyz(
+        &self,
+        group: &crate::spatial::Group,
+        out: impl std::io::Write,
+    ) -> Result<()> {
+        let mask = group.mask(self.spatial()?)?;
+        self.system()
+            .write_frame(out, Some((self.step(), self.time())), Some(&mask))
+    }
+
+    pub(crate) fn subset(&self, group: &crate::spatial::Group, need: Need) -> Result<Subset> {
+        let view = self.spatial()?;
+        let mask = group.mask(view)?;
+        let n = group.count(view)?;
+        let sample = if need == Need::Forces {
+            None
+        } else {
+            if n == 0 {
+                return invalid("thermodynamic sample of an empty group");
+            }
+            let kinetic = group.kinetic(view)?;
+            let mut sample = Sample {
+                step: self.step(),
+                time: self.time(),
+                kinetic,
+                temperature: kinetic / (1.5 * KB * n as f64),
+                target_temperature: self.target_temperature(),
+                potential: None,
+                virial: None,
+                bath_energy: None,
+            };
+            if need >= Need::Energy {
+                if let Some(full) = self.sample().filter(|x| {
+                    n == mask.len()
+                        && x.potential.is_some()
+                        && (need < Need::Full || x.virial.is_some())
+                }) {
+                    sample.potential = full.potential;
+                    sample.virial = full.virial;
+                } else {
+                    // Only isolated interactions require a compact system.
+                    // Ordinary scalar, kinetic and XYZ reads use the mask.
+                    let system = view.system.selected(&mask, n);
+                    let result = self.program.borrow_mut().subsystem(&system, need)?;
+                    sample.potential = Some(result.energy);
+                    sample.virial = (need == Need::Full).then_some(result.virial);
+                }
+            }
+            Some(sample)
+        };
+        Ok(Subset {
+            mask,
+            count: n,
+            sample,
+        })
     }
 
     /// Work counters covering all segments.
@@ -416,7 +592,13 @@ impl Simulation {
     /// Force work by active worker for the most recent evaluation.
     #[cfg(feature = "profile-workers")]
     pub fn worker_profiles(&self) -> &[crate::WorkerProfile] {
-        self.program.worker_profiles()
+        &self.profiles
+    }
+    #[cfg(feature = "profile-workers")]
+    fn update_profiles(&mut self) {
+        self.profiles.clear();
+        self.profiles
+            .extend_from_slice(self.program.get_mut().worker_profiles());
     }
     /// Effective run settings.
     pub fn settings(&self) -> Settings {
@@ -457,14 +639,47 @@ impl<K: Kernel> Evaluator<K> {
 }
 
 impl<K: Kernel> Program for Verlet<K> {
-    fn rdf(&self, system: &System, histogram: &mut Histogram) -> Result<()> {
+    fn team(&self) -> &RefCell<Team> {
+        &self.evaluator.team
+    }
+
+    fn subsystem(&mut self, system: &System, need: Need) -> Result<Output> {
+        let trial = self.evaluator.trial(system)?;
+        let e = &mut *trial.evaluator;
+        let mut stats = Statistics::default();
+        e.rebuild(system, &mut stats)?;
+        if e.list.has_contacts() {
+            e.list.check_contacts(&system.positions)?;
+        }
+        let mut out = Output {
+            force: vec![[0.; 3]; system.ids.len()],
+            ..Output::default()
+        };
+        if need == Need::Full {
+            e.evaluate::<true, true>(&system.positions, &mut out, &mut stats);
+        } else {
+            e.evaluate::<true, false>(&system.positions, &mut out, &mut stats);
+        }
+        if !out.energy.is_finite() || !out.virial.iter().flatten().all(|v| v.is_finite()) {
+            return invalid("non-finite isolated subgroup observation");
+        }
+        Ok(out)
+    }
+
+    fn rdf(
+        &self,
+        state: SpatialState<'_>,
+        histogram: &mut Histogram,
+        mask: Option<&[u8]>,
+    ) -> Result<()> {
         let e = &self.evaluator;
         histogram.sample(
-            system,
+            state,
             &mut e.team.borrow_mut(),
             &e.list,
             K::HALF,
             e.kernel.minimum(),
+            mask,
         )
     }
 
@@ -660,8 +875,12 @@ fn check_displacements(positions: &[Vec3], reference: &[Vec3], skin: f64, lower:
 }
 
 impl State {
-    fn new(system: System, options: Settings) -> Self {
+    fn new(system: System, options: Settings, cpu: Cpu) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
+            cpu,
+            trajectory: NEXT.fetch_add(1, Ordering::Relaxed),
+            results: 0,
             system,
             options,
             stats: Statistics::default(),
@@ -808,6 +1027,31 @@ impl State {
         }
         for u in v {
             *u *= scale;
+        }
+    }
+
+    fn spatial<'a>(&'a self, sample: Option<Sample>, workers: Workers<'a>) -> SpatialState<'a> {
+        let target = self.options.ensemble.temperature();
+        SpatialState {
+            workers,
+            system: &self.system,
+            forces: &self.output.force,
+            skin: self.options.skin,
+            builds: self.stats.neighbor_builds,
+            evaluations: self.stats.force_evaluations,
+            cpu: self.cpu,
+            dt: self.options.dt,
+            step: self.step,
+            sample,
+            target,
+            revision: Revision {
+                trajectory: self.trajectory,
+                step: self.step,
+                edits: self.stats.particle_edits,
+                results: self.results,
+                observed: sample.as_ref().map_or(Need::Forces, Sample::level),
+                target: target.unwrap_or_default().to_bits(),
+            },
         }
     }
 

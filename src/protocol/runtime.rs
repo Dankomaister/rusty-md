@@ -9,15 +9,16 @@ fn prepare<'a>(
 ) -> (Engine<'a>, Environment) {
     let engine = Engine {
         md,
-        tracks: Vec::new(),
-        watches: BTreeMap::new(),
+        insertions: BTreeMap::new(),
         paths: &protocol.files,
         files: BTreeMap::new(),
         out,
     };
     let env = Environment {
         vars: vec![Number::Int(0); protocol.variables],
-        results: vec![usize::MAX; protocol.results],
+        groups: vec![None; protocol.groups],
+        regions: vec![None; protocol.regions],
+        results: vec![None; protocol.results],
     };
     (engine, env)
 }
@@ -31,7 +32,10 @@ pub(super) fn check_initial(protocol: &Protocol, md: Simulation) -> Result<()> {
     for stmt in &protocol.code {
         if !matches!(
             stmt.instruction,
-            Instruction::Store(..) | Instruction::Switch(_)
+            Instruction::Store(..)
+                | Instruction::Switch(_)
+                | Instruction::Group(..)
+                | Instruction::Region(..)
         ) {
             break;
         }
@@ -54,8 +58,8 @@ pub(super) fn execute(protocol: &Protocol, md: Simulation, out: &mut dyn Write) 
         .exports
         .iter()
         .filter_map(|(name, &slot)| {
-            let reading = engine.tracks.get(env.results[slot])?.reading()?;
-            Some((name.clone(), reading.clone()))
+            let result = env.results[slot].as_ref()?.track.borrow();
+            Some((name.clone(), result.reading()?.clone()))
         })
         .collect();
     Ok(Run {
@@ -66,8 +70,7 @@ pub(super) fn execute(protocol: &Protocol, md: Simulation, out: &mut dyn Write) 
 
 struct Engine<'a> {
     md: Simulation,
-    tracks: Vec<Track>,
-    watches: expr::Watches,
+    insertions: BTreeMap<u64, u64>,
     paths: &'a files::Files,
     files: files::Writers,
     out: &'a mut dyn Write,
@@ -83,9 +86,9 @@ enum Flow {
 impl Engine<'_> {
     fn context<'a>(&'a self, env: &'a Environment) -> Context<'a> {
         Context {
+            subset: None,
             env,
             md: &self.md,
-            tracks: &self.tracks,
         }
     }
 
@@ -106,6 +109,26 @@ impl Engine<'_> {
         Ok(Flow::Next)
     }
 
+    fn local(
+        &mut self,
+        body: &Block,
+        env: &mut Environment,
+        schedule: &mut Schedule,
+    ) -> Result<Flow> {
+        let flow = self.block(body, env, schedule)?;
+        // These declarations have unique lexical slots. Drop their local
+        // handles on break and continue too. Scheduled captures own theirs.
+        for stmt in body {
+            match stmt.instruction {
+                Instruction::Define(slot, ..) => env.results[slot] = None,
+                Instruction::Region(slot, ..) => env.regions[slot] = None,
+                Instruction::Group(slot, ..) => env.groups[slot] = None,
+                _ => (),
+            }
+        }
+        Ok(flow)
+    }
+
     fn execute(
         &mut self,
         stmt: &Statement,
@@ -113,10 +136,24 @@ impl Engine<'_> {
         schedule: &mut Schedule,
     ) -> Result<Flow> {
         use Instruction::*;
-        let ctx = self.context(env);
+        let ctx = Context {
+            env,
+            md: &self.md,
+            subset: None,
+        };
         match &stmt.instruction {
+            Region(slot, def) => {
+                env.regions[*slot] = Some(def.bind(&ctx)?);
+            }
+            Group(slot, predicate, dynamic) => {
+                let group = predicate.bind(&ctx)?;
+                env.groups[*slot] = Some(if *dynamic {
+                    group
+                } else {
+                    group.capture(self.md.spatial()?)?
+                });
+            }
             Switch(bath) => {
-                let mut watches = expr::Watches::new();
                 match bath {
                     Bath::Fixed(ensemble) => self.md.set_ensemble(*ensemble)?,
                     Bath::Ramp {
@@ -132,22 +169,20 @@ impl Engine<'_> {
                         // Ordinary values, including loop indices, are
                         // captured once. Only live dependencies need the
                         // driven integrator or a compiled callback.
-                        let target = (!value.fixed_when_captured())
-                            .then(|| value.target(&ctx, &mut watches));
+                        let target = (!value.fixed_when_captured()).then(|| value.target(&ctx));
                         let init = value.eval(&ctx).map(|x| thermostat.at(x.float()));
                         init.and_then(|ensemble| self.md.set_ensemble(ensemble))
                             .map_err(|e| Error(format!("{e} at step {step}")))?;
                         if let Some(target) = target {
                             let at = stmt.at;
                             self.md.program_temperature(
-                                value.need,
+                                value.need(),
                                 Some(format!("{}:{}: ", at.line, at.column)),
                                 move |frame| target(&frame).map(Number::float),
                             )?;
                         }
                     }
                 }
-                self.watches = watches;
             }
             Store(slot, expr) => env.vars[*slot] = expr.eval(&ctx)?,
             Run(duration) => {
@@ -168,29 +203,25 @@ impl Engine<'_> {
                     }
                 }
             }
-            Define(slot, calc, period) => {
+            Define(slot, calc, selection, period) => {
+                let group = selection.map(|h| env.group(h).clone());
                 let track = match calc {
-                    Calculation::Scientific(a) => {
-                        Track::Measurement(Measurement::new(*a, &self.md)?)
-                    }
+                    Calculation::Scientific(a) => Track::Measurement(if let Some(g) = group {
+                        Measurement::for_group(*a, &self.md, g)?
+                    } else {
+                        Measurement::new(*a, &self.md)?
+                    }),
                     Calculation::Value(x) => Track::Value {
                         expr: x.clone(),
+                        group,
                         last: None,
                     },
                 };
-                // Repeated immediate declarations in a loop should retain
-                // only one accumulator, unless an event captured the old one.
-                let prev = env.results[*slot];
-                if prev < self.tracks.len()
-                    && !self.watches.contains_key(&prev)
-                    && !schedule.events.iter().any(|e| e.env.results[*slot] == prev)
-                {
-                    self.tracks[prev] = track;
-                } else {
-                    env.results[*slot] = self.tracks.len();
-                    self.tracks.push(track);
-                }
-                let action = Action::Sample(*slot, calc.need());
+                env.results[*slot] = Some(Rc::new(Computation {
+                    track: RefCell::new(track),
+                    watch: RefCell::default(),
+                }));
+                let action = Action::Sample(*slot, calc.need(*selection));
                 self.dispatch(&action, period, stmt, env, schedule)?;
             }
             Act(action, period) => self.dispatch(action, period, stmt, env, schedule)?,
@@ -200,11 +231,11 @@ impl Engine<'_> {
                 } else {
                     no
                 };
-                return self.block(body, env, schedule);
+                return self.local(body, env, schedule);
             }
             While(condition, body) => {
                 while condition.eval(&self.context(env))?.truth() {
-                    if self.block(body, env, schedule)? == Flow::Break {
+                    if self.local(body, env, schedule)? == Flow::Break {
                         break;
                     }
                 }
@@ -225,7 +256,7 @@ impl Engine<'_> {
                 }
                 while (if by > 0 { i < end } else { i > end }) || (*inclusive && i == end) {
                     env.vars[*index] = Number::Int(i);
-                    if self.block(body, env, schedule)? == Flow::Break {
+                    if self.local(body, env, schedule)? == Flow::Break {
                         break;
                     }
                     let Some(next) = i.checked_add(by) else { break };
@@ -257,20 +288,27 @@ impl Engine<'_> {
 
     fn perform(&mut self, action: &Action, env: &Environment, at: At, after: Need) -> Result<()> {
         let ctx = Context {
+            subset: None,
             env,
             md: &self.md,
-            tracks: &self.tracks,
         };
         match action {
             Action::Sample(slot, _) => {
-                let index = env.results[*slot];
-                match &self.tracks[index] {
-                    Track::Value { expr, last } => {
-                        let value = expr.eval(&ctx)?;
-                        let samples = last.as_ref().map_or(1, |r| r.samples + 1);
-                        let Track::Value { last, .. } = &mut self.tracks[index] else {
-                            unreachable!()
+                let result = env.result(*slot);
+                let mut track = result.track.borrow_mut();
+                match &mut *track {
+                    Track::Value { expr, group, last } => {
+                        let subset = group
+                            .as_ref()
+                            .map(|g| self.md.subset(g, expr.inputs.fields))
+                            .transpose()?;
+                        let scoped = Context {
+                            subset: subset.as_ref(),
+                            ..ctx
                         };
+                        let value = expr.eval(&scoped)?;
+                        let population = scoped.count();
+                        let samples = last.as_ref().map_or(1, |r| r.samples + 1);
                         let r = last.get_or_insert_with(|| Reading {
                             samples: 0,
                             time: 0.,
@@ -286,35 +324,40 @@ impl Engine<'_> {
                         r.values[0] = value.float();
                         r.samples = samples;
                         r.time = self.md.time();
-                        r.atoms = self.md.system().ids.len();
+                        r.atoms = population;
                     }
-                    Track::Measurement(_) => {
-                        let Track::Measurement(m) = &mut self.tracks[index] else {
-                            unreachable!()
-                        };
+                    Track::Measurement(m) => {
                         m.sample(&self.md)?;
                     }
                 }
-                if let Some(watch) = self.watches.get(&index) {
+                if let Some(watch) = result.watch.borrow().upgrade() {
+                    self.md.published();
                     let mut reading = watch.lock().unwrap();
-                    let latest = self.tracks[index].reading().unwrap();
+                    let latest = track.reading().unwrap();
                     match reading.as_mut() {
                         Some(r) => r.clone_from(latest),
                         None => *reading = Some(latest.clone()),
                     }
                 }
             }
-            Action::Write(format, path) => {
-                let writer: &mut dyn Write = if let Some(path) = path {
-                    if !self.files.contains_key(path) {
-                        let file = self.paths.open(path, &self.files)?;
-                        self.files.insert(path.clone(), (at, BufWriter::new(file)));
-                    }
-                    &mut self.files.get_mut(path).unwrap().1
+            Action::Write(format, dest) => {
+                let subset = dest
+                    .group
+                    .map(|h| self.md.subset(env.group(h), format.inputs().fields))
+                    .transpose()?;
+                let scoped = Context {
+                    subset: subset.as_ref(),
+                    ..ctx
+                };
+                let writer: &mut dyn Write = if let Some(path) = &dest.path {
+                    writer(self.paths, &mut self.files, path, at)?
                 } else {
                     self.out
                 };
-                write(format, writer, &ctx)?;
+                write(format, writer, &scoped)?;
+                if dest.flush {
+                    writer.flush()?;
+                }
             }
             Action::Modify(change) => {
                 let vector = |v: &[Expr; 3]| -> Result<[f64; 3]> {
@@ -325,6 +368,55 @@ impl Engine<'_> {
                     ])
                 };
                 let edit = match change {
+                    Change::DeleteGroup(h) => {
+                        self.md.remove_group(env.group(*h), after)?;
+                        return Ok(());
+                    }
+                    Change::Random(ins) => {
+                        let placement = ins.resolve(&ctx)?;
+                        let event = self.insertions.entry(placement.seed).or_default();
+                        let next = event
+                            .checked_add(1)
+                            .ok_or_else(|| Error("insertion counter overflow".into()))?;
+                        if let Some(path) = &ins.log {
+                            let log = writer(self.paths, &mut self.files, path, at)?;
+                            let before = self.md.sample().and_then(|s| s.potential).unwrap();
+                            let result = self.md.place(&placement, next, after.max(Need::Energy));
+                            let md = &self.md;
+                            let (step, time) = (md.step(), md.time());
+                            match &result {
+                                Ok(p) => {
+                                    let after = md.sample().and_then(|s| s.potential).unwrap();
+                                    let peak = md.cpu().max_force(md.forces(), None);
+                                    write!(log, "accepted {step} {time} {} {}", p.id, p.attempts)?;
+                                    if let Some(([x, y, z], r)) = p.sphere {
+                                        write!(log, " {x} {y} {z} {r}")?;
+                                    } else {
+                                        write!(log, " - - - -")?;
+                                    }
+                                    for v in p.position.into_iter().chain(p.velocity) {
+                                        write!(log, " {v}")?;
+                                    }
+                                    write!(log, " {before} {after} {peak}")?;
+                                    for d in &p.closest {
+                                        if let Some(v) = d {
+                                            write!(log, " {v}")?;
+                                        } else {
+                                            write!(log, " -")?;
+                                        }
+                                    }
+                                    writeln!(log)?;
+                                }
+                                Err(e) => writeln!(log, "failed {step} {time} {e}")?,
+                            }
+                            log.flush()?;
+                            result?;
+                        } else {
+                            self.md.place(&placement, next, after)?;
+                        }
+                        *event = next;
+                        return Ok(());
+                    }
                     Change::Delete(id) => Edit::Delete(id.eval(&ctx)?.integer("atom ID")?),
                     Change::Insert {
                         species,
@@ -345,12 +437,27 @@ impl Engine<'_> {
     }
 }
 
+fn writer<'a>(
+    paths: &files::Files,
+    files: &'a mut files::Writers,
+    path: &PathBuf,
+    at: At,
+) -> Result<&'a mut dyn Write> {
+    if !files.contains_key(path) {
+        let file = paths.open(path, files)?;
+        files.insert(path.clone(), (at, BufWriter::new(file)));
+    }
+    Ok(&mut files.get_mut(path).unwrap().1)
+}
+
 fn write(format: &Format, out: &mut dyn Write, ctx: &Context<'_>) -> Result<()> {
     let md = ctx.md;
     match format {
-        Format::Xyz => md.system().write_frame(out, Some((md.step(), md.time())))?,
+        Format::Xyz => md
+            .system()
+            .write_frame(out, Some((md.step(), md.time())), ctx.mask())?,
         Format::Thermo => {
-            let s = md
+            let s = ctx
                 .sample()
                 .ok_or_else(|| Error("missing thermodynamic sample".into()))?;
             let u = s
@@ -361,7 +468,7 @@ fn write(format: &Format, out: &mut dyn Write, ctx: &Context<'_>) -> Result<()> 
                 "{} {} {} {} {} {} {}",
                 s.step,
                 s.time,
-                md.system().ids.len(),
+                ctx.count(),
                 s.temperature,
                 s.kinetic,
                 u,
@@ -369,7 +476,7 @@ fn write(format: &Format, out: &mut dyn Write, ctx: &Context<'_>) -> Result<()> 
             )?;
         }
         Format::Result(slot, name) => {
-            let data = &ctx.tracks[ctx.env.results[*slot]];
+            let data = ctx.env.result(*slot).track.borrow();
             let r = data
                 .reading()
                 .ok_or_else(|| Error(format!("{name} has no sample yet")))?;
@@ -385,7 +492,7 @@ fn write(format: &Format, out: &mut dyn Write, ctx: &Context<'_>) -> Result<()> 
                     r.atoms
                 )
             };
-            if let Track::Measurement(m) = data
+            if let Track::Measurement(m) = &*data
                 && let Analysis::Rdf { bins, cutoff } = m.analysis()
             {
                 for (i, g) in r.values.iter().enumerate() {

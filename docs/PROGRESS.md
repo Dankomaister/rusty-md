@@ -1,8 +1,12 @@
 # Project progress
 
+## Design 0.8
+
+The package remains at 0.1.0. [Design 0.8](../DESIGN.md) adds [groups, selections and regions](PROTOCOL.md#regions-groups-and-selections). Both CPU backends support the same spatial operations and specialize fixed, ramped and expression-driven thermostat targets. See the [CPU execution paths](NATIVE.md) and [validation guide](VALIDATION.md#spatial-and-measurement-checks-for-design-08).
+
 ## Development version 0.1.0
 
-Work resumed on a clean main branch at `16d101870fe41d4ec155eb244ae760fe6e9272c1`. The [design](../DESIGN.md) remains at 0.3. Commit `5ee05d3` sets the package version and offline lockfile. The existing tag is historical.
+Work resumed on a clean main branch at `16d101870fe41d4ec155eb244ae760fe6e9272c1`. The design was at 0.3 at that point. Commit `5ee05d3` sets the package version and offline lockfile. The existing tag is historical.
 
 Find the [initial plan and reserved workloads](EXPERIMENTS.md#development-version-010), [experiment log](EXPERIMENTS.md) and [original project record](EXPERIMENTS.md#historical-record-through-16d1018) in one place. The [validation report](VALIDATION.md) and [timing study](RESULTS.md) identify their measured revisions. For the three-way comparisons, build each revision with the same driver and interleave their trajectories.
 

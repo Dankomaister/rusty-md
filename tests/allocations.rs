@@ -26,6 +26,7 @@ unsafe impl GlobalAlloc for Counting {
 
 #[test]
 fn no_allocations_between_rebuilds() {
+    spatial_feedback();
     post_edit_steps();
     idle_helpers();
     let [lj, morse] = common::laws();
@@ -71,6 +72,10 @@ fn no_allocations_between_rebuilds() {
                         assert_eq!(stats.force_evaluations, 8);
                         assert_eq!(stats.energy_evaluations, energy);
                         assert_eq!(stats.virial_evaluations, virial);
+                        let before = ALLOCATIONS.load(SeqCst);
+                        sim.set_temperature_ramp(65., 0.16).unwrap();
+                        sim.advance(3).unwrap();
+                        assert_eq!(ALLOCATIONS.load(SeqCst), before);
                         sim.set_temperature_function(rusty_md::TargetInputs::Kinetic, |f| {
                             50. + f.sample.time.sin()
                         })
@@ -284,5 +289,45 @@ fn post_edit_steps() {
                 assert_eq!(md.statistics().neighbor_builds, builds);
             }
         }
+    }
+}
+
+fn spatial_feedback() {
+    let source = "
+    system argon-fcc.xyz repeat 4 4 4 temperature 35 K seed 4815
+    potential lj epsilon 0.01032 eV sigma 3.405 A cutoff 8.5 A
+    timestep 0.1 fs
+    region a sphere center (0.01 * step) 0 0 A radius 2 A
+    region b block lo -3 -3 -3 A hi 3 3 3 A
+    region exterior complement a
+    region left intersect b exterior
+    region right difference b exterior
+    region first union left right
+    region middle complement first
+    region left2 intersect b middle
+    region right2 difference b middle
+    region second union left2 right2
+    region outer complement second
+    region left3 intersect b outer
+    region right3 difference b outer
+    region shell union left3 right3 periodic
+    region x0 plane point 0 0 0 A normal 1 0 0
+    region y0 plane point 0 0 0 A normal 0 1 0
+    region z0 plane point 0 0 0 A normal 0 0 1
+    region end plane point (1 + 0.1 * step) 0 0 A normal -1 -1 -1
+    region xy intersect x0 y0
+    region xyz intersect xy z0
+    region simplex intersect xyz end periodic
+    group dynamic g (inside shell and element Ar) or speed > 1 A/fs or inside simplex
+    group dynamic adjacent within 1.5 A of element Ar
+    ensemble nhc temperature (35 + g.count / 100 + adjacent.count / 200) K tau 100 fs
+    run 1 step";
+    let p = rusty_md::Protocol::compile(source, "examples/feedback.rmd").unwrap();
+    for backend in common::backends() {
+        let mut md = p.execute(backend, 2, std::io::sink()).unwrap().simulation;
+        let before = ALLOCATIONS.load(SeqCst);
+        md.advance(9).unwrap();
+        assert_eq!(ALLOCATIONS.load(SeqCst), before);
+        assert_eq!(md.statistics().neighbor_builds, 1);
     }
 }

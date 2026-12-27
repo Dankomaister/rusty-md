@@ -8,7 +8,9 @@ use std::time::Instant;
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [backend, workers, xyz, model, cutoff, bins, samples, mode] = &args[..] else {
-        panic!("expected portable|avx512 WORKERS XYZ MODEL|lj CUTOFF BINS SAMPLES fixed|edit")
+        panic!(
+            "expected portable|avx512 WORKERS XYZ MODEL|lj CUTOFF BINS SAMPLES fixed|edit|warm-edit"
+        )
     };
     let backend = match &**backend {
         "portable" => Backend::Portable,
@@ -58,7 +60,7 @@ fn main() {
             }
             start.elapsed()
         }
-        "edit" => {
+        "edit" | "warm-edit" => {
             // Measure just the histogram, after each membership change.
             let s = md.system();
             let i = s.ids.len() - 1;
@@ -76,13 +78,18 @@ fn main() {
                 } else {
                     id = md.insert(atom.clone()).unwrap();
                 }
+                // Compare the first and second histogram at identical edited
+                // positions. Neither the edit nor an extra read is timed.
+                if mode == "warm-edit" {
+                    black_box(rdf.sample(&md).unwrap());
+                }
                 let start = Instant::now();
                 black_box(rdf.sample(&md).unwrap());
                 elapsed += start.elapsed();
             }
             elapsed
         }
-        _ => panic!("expected fixed or edit"),
+        _ => panic!("expected fixed, edit or warm-edit"),
     };
     let us = elapsed.as_secs_f64() * 1e6 / samples as f64;
     let checksum: f64 = rdf

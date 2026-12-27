@@ -71,7 +71,7 @@ pub(crate) enum Need {
 }
 
 impl Sampling {
-    pub(super) fn at(self, step: u64) -> Need {
+    pub(crate) fn at(self, step: u64) -> Need {
         match self {
             Self::Kinetic(n) if step.is_multiple_of(n) => Need::Kinetic,
             Self::Energy(n) if step.is_multiple_of(n) => Need::Energy,

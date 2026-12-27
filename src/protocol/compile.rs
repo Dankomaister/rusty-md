@@ -6,6 +6,7 @@ use super::{
 use std::collections::BTreeSet;
 mod actions;
 mod setup;
+mod spatial;
 use setup::Setup;
 
 struct Compiler<'a> {
@@ -22,6 +23,9 @@ struct Compiler<'a> {
     declarations: BTreeMap<String, usize>,
     variables: usize,
     results: usize,
+    groups: usize,
+    regions: usize,
+    anonymous: Vec<Instruction>,
 }
 
 pub(super) fn protocol(
@@ -58,11 +62,15 @@ pub(super) fn protocol(
         declarations,
         variables: 0,
         results: 0,
+        groups: 0,
+        regions: 0,
+        anonymous: Vec::new(),
     };
     let mut code = compiler.block(0, 0)?;
     let setup = compiler.setup.at;
     let spec = compiler.setup.finish()?;
     compiler.files.check()?;
+    preflight::resolve(&mut code, &spec, &mut vec![None; compiler.variables])?;
     preflight::check(&code, &spec, compiler.results)?;
     let exports = compiler
         .symbols
@@ -84,6 +92,8 @@ pub(super) fn protocol(
         code,
         variables: compiler.variables,
         results: compiler.results,
+        groups: compiler.groups,
+        regions: compiler.regions,
         exports,
         initial,
     })
@@ -169,6 +179,13 @@ impl<'a> Compiler<'a> {
                 .statement(line, depth, loops)
                 .map_err(|e| line.at.annotate(e))?
             {
+                for definition in self.anonymous.drain(..) {
+                    code.push(Statement {
+                        at: line.at,
+                        instruction: definition,
+                        after: Need::Forces,
+                    });
+                }
                 code.push(Statement {
                     at: line.at,
                     instruction,
@@ -312,7 +329,7 @@ impl<'a> Compiler<'a> {
             "let" => return self.declaration(&mut args),
             "break" | "continue" if loops == 0 => return invalid(format!("{key} outside a loop")),
             "if" | "for" | "while" | "break" | "continue" | "compute" | "output" | "modify"
-            | "run" => (),
+            | "run" | "group" | "region" => (),
             _ => {
                 return invalid(format!(
                     "unknown or misplaced command {:?}",
@@ -323,10 +340,12 @@ impl<'a> Compiler<'a> {
         self.setup.ready()?;
         self.active = true;
         let instruction = match key {
+            "group" => self.group(&mut args)?,
+            "region" => self.region(&mut args)?,
             "run" => Instruction::Run(self.duration(&mut args, false)?),
             "compute" => self.compute(&mut args)?,
             "output" => self.output(&mut args, line.at)?,
-            "modify" => self.modify(&mut args)?,
+            "modify" => self.modify(&mut args, line.at)?,
             "if" => self.conditional(&mut args, depth, loops)?,
             "for" => self.for_loop(&mut args, depth, loops)?,
             "while" => {

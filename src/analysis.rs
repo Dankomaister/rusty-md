@@ -1,13 +1,15 @@
 //! Measurements taken at completed steps, independently of output.
 //! See docs/PROTOCOL.md for definitions and membership conventions.
+mod cohort;
 mod rdf;
 use crate::geometry::{add, dot, sub};
+use crate::spatial::Group;
 use crate::{
     AtomId, Cell, Error, KB, MASS_VELOCITY_TO_EV, Result, Simulation, System, Vec3, invalid,
     positive,
 };
+use cohort::Cohort;
 pub(crate) use rdf::Histogram;
-use std::collections::BTreeMap;
 
 /// A scientific measurement and its fixed parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,11 +76,12 @@ pub struct Reading {
 #[derive(Debug)]
 enum Accumulator {
     Rdf(Box<Histogram>),
-    Displacements(BTreeMap<AtomId, Vec3>),
+    Displacements(Cohort),
     Stress {
         initial: Vec3,
         previous: Vec3,
         edits: u64,
+        members: Vec<AtomId>,
     },
 }
 
@@ -87,17 +90,10 @@ enum Accumulator {
 #[derive(Debug)]
 pub struct Measurement {
     kind: Analysis,
+    group: Option<Group>,
     start: f64,
     data: Accumulator,
     last: Reading,
-}
-
-fn reference(s: &System) -> BTreeMap<AtomId, Vec3> {
-    s.ids
-        .iter()
-        .copied()
-        .zip(s.positions.iter().copied())
-        .collect()
 }
 
 impl Measurement {
@@ -105,20 +101,43 @@ impl Measurement {
     /// shear stress. Viscosity requires full observations at the origin and
     /// at each sample. Other analyses need only the atomic state.
     pub fn new(kind: Analysis, md: &Simulation) -> Result<Self> {
+        Self::create(kind, md, None)
+    }
+
+    /// Restrict both RDF endpoints and the displacement cohort to a group.
+    /// For viscosity use the selected subsystem in isolation in the same
+    /// cell, restarting its origin after edits or a change of sampled IDs.
+    pub fn for_group(kind: Analysis, md: &Simulation, group: Group) -> Result<Self> {
+        Self::create(kind, md, Some(group))
+    }
+
+    fn create(kind: Analysis, md: &Simulation, group: Option<Group>) -> Result<Self> {
+        md.require_valid()?;
         kind.validate(&md.system().cell)?;
         let data = match kind {
             Analysis::Rdf { bins, cutoff } => {
                 Accumulator::Rdf(Box::new(Histogram::new(bins, cutoff)))
             }
             Analysis::Msd | Analysis::Diffusion => {
-                Accumulator::Displacements(reference(md.system()))
+                let mask = group.as_ref().map(|g| g.mask(md.spatial()?)).transpose()?;
+                Accumulator::Displacements(Cohort::new(md, mask.as_deref().map(Vec::as_slice)))
             }
             Analysis::Viscosity { .. } => {
-                let initial = shear(md)?;
+                let members = group
+                    .as_ref()
+                    .map(|g| g.ids(md.spatial()?))
+                    .transpose()?
+                    .unwrap_or_default();
+                let initial = if members.is_empty() && group.is_some() {
+                    [0.; 3]
+                } else {
+                    shear(md, group.as_ref())?
+                };
                 Accumulator::Stress {
                     initial,
                     previous: initial,
                     edits: md.statistics().particle_edits,
+                    members,
                 }
             }
         };
@@ -129,6 +148,7 @@ impl Measurement {
         };
         Ok(Self {
             kind,
+            group,
             start: md.time(),
             data,
             last: Reading {
@@ -153,20 +173,34 @@ impl Measurement {
     }
 
     /// Add one sample at the current completed step of the same trajectory.
+    /// A failed integration leaves the last reading and accumulator intact.
     pub fn sample(&mut self, md: &Simulation) -> Result<&Reading> {
+        md.require_valid()?;
         let s = md.system();
         let now = md.time();
         let last = &mut self.last;
         if now < last.time {
             return invalid("measurement time moved backwards");
         }
-        let mut atoms = s.ids.len();
+        let selected = self
+            .group
+            .as_ref()
+            .map(|g| g.mask(md.spatial()?))
+            .transpose()?;
+        let mask = selected.as_deref().map(Vec::as_slice);
+        let mut atoms = mask.map_or(s.ids.len(), |m| m.iter().map(|&v| v as usize).sum());
+        if atoms == 0 {
+            return invalid("cannot sample an empty group");
+        }
         match &mut self.data {
             Accumulator::Rdf(histogram) => {
                 let Analysis::Rdf { cutoff, .. } = self.kind else {
                     unreachable!()
                 };
-                md.rdf(histogram)?;
+                if atoms < 2 {
+                    return invalid("RDF needs at least two atoms");
+                }
+                md.rdf(histogram, mask)?;
                 let counts = histogram.counts();
                 let width = cutoff / counts.len() as f64;
                 let pairs = atoms as f64 * (atoms - 1) as f64 * 0.5;
@@ -179,21 +213,15 @@ impl Measurement {
                 }
             }
             Accumulator::Displacements(origin) => {
-                let mut sum = 0.;
-                atoms = 0;
-                for (id, &p) in s.ids.iter().zip(&s.positions) {
-                    if let Some(&initial) = origin.get(id) {
-                        let d = sub(p, initial);
-                        sum += dot(d, d);
-                        atoms += 1;
-                    }
-                }
+                let population = atoms;
+                let (survivors, sum) = origin.displacement(md, mask);
+                atoms = survivors;
                 // Follow the original cohort. A wholly replaced population
                 // starts a new cohort at the first sample with no survivors.
                 if atoms == 0 {
                     self.start = now;
-                    *origin = reference(s);
-                    atoms = s.ids.len();
+                    *origin = Cohort::new(md, mask);
+                    atoms = population;
                 }
                 let msd = sum / atoms as f64;
                 last.values[0] = if self.kind == Analysis::Diffusion {
@@ -210,12 +238,26 @@ impl Measurement {
                 initial,
                 previous,
                 edits,
+                members,
             } => {
-                let current = shear(md)?;
+                let current = shear(md, self.group.as_ref())?;
+                let changed = mask.is_some_and(|m| {
+                    let ids = s
+                        .ids
+                        .iter()
+                        .zip(m)
+                        .filter_map(|(&id, &v)| (v != 0).then_some(id));
+                    if ids.clone().eq(members.iter().copied()) {
+                        return false;
+                    }
+                    members.clear();
+                    members.extend(ids);
+                    true
+                });
                 let Analysis::Viscosity { temperature } = self.kind else {
                     unreachable!()
                 };
-                if *edits != md.statistics().particle_edits {
+                if changed || *edits != md.statistics().particle_edits {
                     // A change of membership breaks the stress correlation,
                     // including insert/delete pairs between two samples.
                     *edits = md.statistics().particle_edits;
@@ -244,20 +286,20 @@ impl Measurement {
     }
 }
 
-fn shear(md: &Simulation) -> Result<Vec3> {
-    let w = md
-        .sample()
+fn shear(md: &Simulation, group: Option<&Group>) -> Result<Vec3> {
+    let subset = group
+        .map(|g| md.subset(g, crate::simulation::Need::Full))
+        .transpose()?;
+    let sample = subset.as_ref().map_or_else(|| md.sample(), |v| v.sample);
+    let w = sample
         .and_then(|s| s.virial)
         .ok_or_else(|| Error("viscosity requires a current virial (full sampling)".into()))?;
-    let s = md.system();
-    Ok([(0, 1), (0, 2), (1, 2)].map(|(a, b)| {
-        let kinetic = s
-            .velocities
-            .iter()
-            .zip(&s.masses)
-            .map(|(v, m)| m * v[a] * v[b])
-            .sum::<f64>();
-        0.5 * (w[a][b] + w[b][a]) + MASS_VELOCITY_TO_EV * kinetic
+    let kinetic = md
+        .cpu()
+        .shear(md.system(), subset.as_ref().map(|v| v.mask.as_slice()));
+    Ok(std::array::from_fn(|k| {
+        let (a, b) = [(0, 1), (0, 2), (1, 2)][k];
+        0.5 * (w[a][b] + w[b][a]) + MASS_VELOCITY_TO_EV * kinetic[k]
     }))
 }
 

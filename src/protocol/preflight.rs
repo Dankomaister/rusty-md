@@ -66,7 +66,7 @@ impl<'a> Facts<'a> {
         use Instruction::*;
         match &stmt.instruction {
             Switch(Bath::Function { value, .. }) => self.read(value)?,
-            Switch(_) => (),
+            Switch(_) | Region(..) | Group(..) => (),
             Store(_, x) => self.read(x)?,
             Run(duration) => {
                 self.read(&duration.value)?;
@@ -94,8 +94,8 @@ impl<'a> Facts<'a> {
                     }
                 }
             }
-            Define(_, _, period) | Act(_, period) => {
-                if let Define(slot, calc, _) = &stmt.instruction {
+            Define(_, _, _, period) | Act(_, period) => {
+                if let Define(slot, calc, _, _) = &stmt.instruction {
                     self.calculations[*slot] = Some(calc);
                     self.available[*slot] = false;
                 }
@@ -144,7 +144,7 @@ impl<'a> Facts<'a> {
     fn perform(&mut self, stmt: &Statement) -> Result<()> {
         use Instruction::{Act, Define};
         match &stmt.instruction {
-            Define(slot, _, _) | Act(Action::Sample(slot, _), _) => {
+            Define(slot, _, _, _) | Act(Action::Sample(slot, _), _) => {
                 match self.calculations[*slot].unwrap() {
                     Calculation::Value(x) => self.read(x)?,
                     Calculation::Scientific(Analysis::Rdf { .. })
@@ -166,6 +166,16 @@ impl<'a> Facts<'a> {
                 _,
             ) => {
                 for x in position.iter().chain(velocity).chain([mass]) {
+                    self.read(x)?;
+                }
+                if let Some(ids) = &mut self.ids {
+                    ids.insert(self.fresh.peek()?);
+                    self.fresh.consume();
+                }
+            }
+            Act(Action::Modify(Change::DeleteGroup(_)), _) => self.ids = None,
+            Act(Action::Modify(Change::Random(ins)), _) => {
+                for x in ins.parameters() {
                     self.read(x)?;
                 }
                 if let Some(ids) = &mut self.ids {
@@ -288,4 +298,94 @@ impl Timeline {
         }
         Some(path)
     }
+}
+
+// Propagate setup invariants before both first-deadline validation and the
+// timeline lower bound. Keep the resolved periods for execution so all
+// three use the same units, integer rounding and fractional event clock.
+pub(super) fn resolve(
+    code: &mut Block,
+    spec: &SimulationSpec,
+    slots: &mut [Option<Number>],
+) -> Result<()> {
+    use Instruction::*;
+
+    fn invalidate(body: &Block, slots: &mut [Option<Number>]) {
+        for stmt in body {
+            match &stmt.instruction {
+                Store(i, _) => slots[*i] = None,
+                If(_, a, b) => {
+                    invalidate(a, slots);
+                    invalidate(b, slots);
+                }
+                For { body, .. } | While(_, body) => invalidate(body, slots),
+                _ => (),
+            }
+        }
+    }
+
+    for stmt in code {
+        let known = |x: &Expr| x.known(spec, slots).map_err(|e| stmt.at.annotate(e));
+        let fold = |x: &mut Expr| -> Result<()> {
+            if x.constant().is_none()
+                && let Some(n) = known(x)?
+            {
+                *x = Expr::literal(n);
+            }
+            Ok(())
+        };
+        let period = |len: &mut Length, every| -> Result<()> {
+            if len.fixed.is_none()
+                && let Some(n) = known(&len.value)?
+            {
+                *len = Length::new(Expr::literal(n), len.unit, spec.dt, every)
+                    .map_err(|e| stmt.at.annotate(e))?;
+            }
+            Ok(())
+        };
+        match &mut stmt.instruction {
+            Store(slot, x) => slots[*slot] = known(x)?,
+            Run(len) => period(len, false)?,
+            Define(_, _, _, Some(len)) | Act(_, Some(len)) => period(len, true)?,
+            If(cond, yes, no) => {
+                fold(cond)?;
+                if let Some(c) = cond.constant() {
+                    resolve(if c.truth() { yes } else { no }, spec, slots)?;
+                } else {
+                    let mut other = slots.to_vec();
+                    resolve(yes, spec, slots)?;
+                    resolve(no, spec, &mut other)?;
+                    for (left, right) in slots.iter_mut().zip(other) {
+                        if *left != right
+                            || left.map(|n| n.float().to_bits())
+                                != right.map(|n| n.float().to_bits())
+                        {
+                            *left = None;
+                        }
+                    }
+                }
+            }
+            For {
+                start,
+                stop,
+                stride,
+                body,
+                ..
+            } => {
+                for arg in [start, stop, stride] {
+                    fold(arg)?;
+                }
+                invalidate(body, slots);
+                resolve(body, spec, &mut slots.to_vec())?;
+            }
+            While(_, body) => {
+                // A loop may skip the body or execute it many times. Its
+                // assignments cannot be assumed invariant at the loop head.
+                invalidate(body, slots);
+                resolve(body, spec, &mut slots.to_vec())?;
+            }
+            _ => (),
+        }
+    }
+    Ok(())
 }

@@ -3,20 +3,33 @@
 //! run may expose the incoming state to later expressions.
 use super::*;
 
+impl Format {
+    pub fn inputs(&self) -> expr::Inputs {
+        match self {
+            Self::Thermo => expr::Inputs {
+                fields: Need::Energy,
+                ..Default::default()
+            },
+            Self::Print(columns) => {
+                columns
+                    .iter()
+                    .fold(expr::Inputs::default(), |inputs, c| match c {
+                        Column::Text(_) => inputs,
+                        Column::Numeric(x) => inputs.merge(x.inputs),
+                    })
+            }
+            _ => expr::Inputs::default(),
+        }
+    }
+}
+
 impl Action {
     pub fn need(&self) -> Need {
         match self {
             Self::Sample(_, need) => *need,
-            Self::Write(Format::Thermo, _) => Need::Energy,
-            Self::Write(Format::Print(columns), _) => columns
-                .iter()
-                .map(|c| match c {
-                    Column::Text(_) => Need::Forces,
-                    Column::Numeric(x) => x.need,
-                })
-                .max()
-                .unwrap_or_default(),
-            Self::Write(_, _) => Need::Forces,
+            Self::Write(format, dest) => format.inputs().trajectory(dest.group),
+            Self::Modify(Change::DeleteGroup(h)) => h.need,
+            Self::Modify(Change::Random(ins)) => ins.need(),
             Self::Modify(Change::Insert {
                 position,
                 velocity,
@@ -25,13 +38,16 @@ impl Action {
             }) => position
                 .iter()
                 .chain(velocity)
-                .fold(mass.need, |n, x| n.max(x.need)),
-            Self::Modify(Change::Delete(x)) => x.need,
+                .fold(mass.need(), |n, x| n.max(x.need())),
+            Self::Modify(Change::Delete(x)) => x.need(),
         }
     }
 
     pub fn before(&self, after: Need) -> Need {
-        if matches!(self, Self::Modify(_)) {
+        if matches!(
+            self,
+            Self::Modify(Change::Insert { .. } | Change::Delete(_) | Change::Random(_))
+        ) {
             self.need()
         } else {
             self.need().max(after)
@@ -49,35 +65,41 @@ fn block(code: &mut Block, mut next: Need, exit: Need, repeat: Need) -> Need {
         stmt.after = next;
         next = match &mut stmt.instruction {
             Switch(Bath::Fixed(Ensemble::Nve)) => next,
-            Switch(Bath::Function { value, .. }) => next.max(Need::Kinetic).max(value.need),
+            Switch(Bath::Function { value, .. }) => next.max(Need::Kinetic).max(value.need()),
             Switch(_) => next.max(Need::Kinetic),
-            Store(_, x) => next.max(x.need),
+            Store(_, x) => next.max(x.need()),
             Run(len) => {
-                let read = len.value.need;
+                let read = len.value.need();
                 if len.value.constant().is_some_and(|n| n.truth()) {
                     read
                 } else {
                     read.max(next)
                 }
             }
-            Define(_, calc, period) => {
-                let origin = match (calc, period) {
-                    (Calculation::Value(_), Some(p)) => p.value.need,
-                    (c, p) => c
-                        .need()
-                        .max(p.as_ref().map_or(Need::Forces, |p| p.value.need)),
+            Group(_, predicate, false) => next.max(predicate.need()),
+            Group(..) | Region(..) => next,
+            Define(_, calc, group, period) => {
+                // Scheduled values and histograms have no origin to read
+                // until the first sample. Displacement and stress do.
+                let origin = match (&*calc, &*period) {
+                    (
+                        Calculation::Value(_) | Calculation::Scientific(Analysis::Rdf { .. }),
+                        Some(_),
+                    ) => Need::Forces,
+                    _ => calc.need(*group),
                 };
                 next.max(origin)
+                    .max(period.as_ref().map_or(Need::Forces, |p| p.value.need()))
             }
             Act(action, None) => action.before(next),
-            Act(_, Some(period)) => next.max(period.value.need),
+            Act(_, Some(period)) => next.max(period.value.need()),
             If(condition, yes, no) => {
                 let a = block(yes, next, exit, repeat);
                 let b = block(no, next, exit, repeat);
                 match condition.constant() {
                     Some(x) if x.truth() => a,
                     Some(_) => b,
-                    None => condition.need.max(a).max(b),
+                    None => condition.need().max(a).max(b),
                 }
             }
             For {
@@ -87,10 +109,10 @@ fn block(code: &mut Block, mut next: Need, exit: Need, repeat: Need) -> Need {
                 body,
                 ..
             } => loop_head(body, next, Need::Forces)
-                .max(start.need)
-                .max(stop.need)
-                .max(stride.need),
-            While(cond, body) => loop_head(body, next, cond.need),
+                .max(start.need())
+                .max(stop.need())
+                .max(stride.need()),
+            While(cond, body) => loop_head(body, next, cond.need()),
             Break => exit,
             Continue => repeat,
         };

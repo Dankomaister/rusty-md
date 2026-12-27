@@ -1,8 +1,8 @@
 # This synthetic NEP demonstrates the schedule and has no physical validity.
 # Deposit carbon above four Fe atoms. The Fe/C potential first sees C at step 20.
-system xyz iron.xyz temperature 300 K seed 4815
+system xyz iron.xyz skin 1.0 A temperature 300 K seed 4815
 potential nep4 ../tests/fixtures/synthetic/nep/FeC/nep.txt
-timestep 0.1 fs
+timestep 2 fs
 ensemble nvt svr temperature 300 K tau 100 fs seed 7301
 
 output xyz ../target/growth.xyz
@@ -12,12 +12,12 @@ compute msd as displacement every 5 steps
 let dynamic site = step / 20 - 1
 let dynamic x_site = 8.75 + 2.5 * (site % 2)
 let dynamic y_site = 8.75 + 2.5 * floor(site / 2)
-modify insert C at x_site y_site 13 A velocity 0 0 -0.02 A/fs every 2 fs
+modify insert C at x_site y_site 13 A velocity 0 0 -0.02 A/fs every 40 fs
 # Row 4 (zero based) is the oldest remaining carbon after each insertion.
 modify delete id id(4) every 40 steps
 
 output print "step time_fs atoms newest_id iron_msd_A2"
 output print step time atoms last_id displacement every 20 steps
 output xyz ../target/growth.xyz every 20 steps
-run 3 fs
-run 5 fs
+run 60 fs
+run 100 fs

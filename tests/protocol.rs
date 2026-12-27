@@ -835,3 +835,73 @@ fn recurring_deletes_distinguish_captured_id_from_live_selection() {
         .to_string();
     assert!(e.contains("edits.rmd:1:1: no atom with ID -2"), "{e}");
 }
+
+#[test]
+fn setup_constants_propagate_to_deadlines_without_freezing_live_durations() {
+    let mut setup = spec();
+    setup.dt = 0.3;
+    setup.system = setup.system.replicate([3, 1, 1]).unwrap();
+    let check = |text| Protocol::from_spec(setup.clone(), text, "deadline.rmd");
+    for bad in [
+        "let d = dt\nlet dynamic p = d / 1000\nmodify delete id -3 every p ps\nrun d fs\nrun d fs",
+        "let d = dt\nmodify delete id -3 every d fs\nlet d = 2 * d\nrun d fs",
+        "let p = dt\nmodify delete id -3 every p fs\nfor i in 0..(2*dt/dt) {run dt fs}",
+        "let dynamic a = dt\nmodify delete id -3 every (a / 2) fs\nrun a fs",
+        "modify delete id -3 every dt fs\nif dt > 0 {run (2 * dt) fs}",
+    ] {
+        let error = check(bad).err().unwrap_or_else(|| panic!("accepted {bad}"));
+        assert!(error.to_string().contains("twice"), "{error} for {bad}");
+    }
+    for (source, count) in [
+        ("modify delete id -3 every dt fs\nrun dt fs", 1),
+        (
+            "modify delete id id(0) every dt fs\nrun dt fs\nrun dt fs",
+            2,
+        ),
+        (
+            "let n = 1\nmodify delete id -3 every dt fs\nfor i in 0..2 {run n steps\nlet n = 0}",
+            1,
+        ),
+        (
+            "let n = 2\nif atoms > 0 {let n = 1}\nmodify delete id -3 every dt fs\nrun n steps",
+            1,
+        ),
+    ] {
+        let run = check(source)
+            .unwrap()
+            .execute(Backend::Portable, 1, std::io::sink())
+            .unwrap();
+        assert_eq!(run.simulation.statistics().particle_edits, count);
+    }
+    let live = check("modify delete id -3 every dt fs\nrun atoms steps").unwrap();
+    live.check(Backend::Portable, 1).unwrap();
+    assert!(live.execute(Backend::Portable, 1, std::io::sink()).is_err());
+}
+
+#[test]
+fn invalid_setup_arithmetic_has_a_location_and_respects_short_circuiting() {
+    let check = |text: &str| Protocol::from_spec(spec(), text, "deadline.rmd");
+    for (line, message) in [
+        (
+            "modify delete id -3 every (d / (dt - d)) fs",
+            "division by zero",
+        ),
+        ("run max(0, sqrt(-dt)) fs", "non-finite"),
+        ("let n = 1 % (dt - d)", "division by zero"),
+    ] {
+        let error = check(&format!("let d = dt\n{line}"))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("deadline.rmd:2:"), "{error}");
+        assert!(error.contains(message), "{error}");
+    }
+    for lhs in ["dt > 0", "atoms > 0"] {
+        let text = format!("run (({lhs}) or (dt / (dt - dt))) steps");
+        let p = check(&text).unwrap();
+        for backend in backends() {
+            let run = p.execute(backend, 1, std::io::sink()).unwrap();
+            assert_eq!(run.simulation.step(), 1);
+        }
+    }
+}

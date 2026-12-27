@@ -722,3 +722,54 @@ fn ramped_svr_kinetic_response_follows_the_ideal_gas_distribution() {
         }
     }
 }
+
+#[test]
+fn ramp_origin_survives_population_changes_and_unsampled_splits() {
+    for backend in backends() {
+        for &bath in &ensembles()[1..] {
+            let mut md = start(backend, bath, Sampling::None);
+            let mut reference = start(backend, bath, Sampling::Full(1));
+            md.advance(9).unwrap();
+            reference.advance(9).unwrap();
+            // The interval is an exact power of two in steps. Compare against
+            // an independent sequence of boundary changes with no ramp object.
+            md.set_temperature_ramp(76., 9.6).unwrap();
+            for (base, count) in [(0, 7), (7, 9), (16, 16), (32, 1), (33, 25)] {
+                for sim in [&mut md, &mut reference] {
+                    match base {
+                        7 => sim.delete(1).unwrap(),
+                        16 => {
+                            sim.insert(rusty_md::Atom::new("Ar", argon().positions[0]).unwrap())
+                                .unwrap();
+                        }
+                        _ => (),
+                    }
+                }
+                md.advance(count).unwrap();
+                for index in base..base + count {
+                    let temperature = 44. + index.min(32) as f64;
+                    reference
+                        .set_ensemble(match bath {
+                            Ensemble::NoseHoover { tau, .. } => {
+                                Ensemble::NoseHoover { temperature, tau }
+                            }
+                            Ensemble::Svr { tau, seed, .. } => Ensemble::Svr {
+                                temperature,
+                                tau,
+                                seed,
+                            },
+                            _ => unreachable!(),
+                        })
+                        .unwrap();
+                    reference.advance(1).unwrap();
+                }
+                assert_eq!(md.target_temperature(), reference.target_temperature());
+                assert_eq!(md.system(), reference.system());
+                assert_eq!(
+                    md.statistics().neighbor_builds,
+                    reference.statistics().neighbor_builds
+                );
+            }
+        }
+    }
+}

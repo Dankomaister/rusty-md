@@ -8,6 +8,8 @@
 use crate::{Tensor, Vec3};
 use std::cmp::Ordering;
 
+pub(crate) mod regions;
+
 const N: usize = 34;
 type Square = [u64; 2 * N];
 
@@ -20,31 +22,15 @@ fn parts(x: f64) -> (u64, usize) {
     (significand, exp.saturating_sub(1))
 }
 
-struct Coordinate {
-    words: [u64; N],
+type Coordinate = Fixed<N>;
+
+struct Fixed<const W: usize> {
+    words: [u64; W],
     negative: bool,
 }
 
-impl Coordinate {
-    fn sum(terms: &[(f64, i64)]) -> Self {
-        Self::from_terms(terms.iter().copied())
-    }
-
-    fn from_terms(terms: impl Iterator<Item = (f64, i64)>) -> Self {
-        // Shift each 53-bit mantissa across two consecutive words first.
-        // Signed products and sums then need at most 121 bits per slot.
-        let mut slots = [0i128; N];
-        for (x, count) in terms {
-            if count == 0 || x == 0. {
-                continue;
-            }
-            debug_assert!(count.unsigned_abs() <= 1 << 53);
-            let (significand, shift) = parts(x);
-            let m = (significand as u128) << (shift % 64);
-            let factor = if x < 0. { -count } else { count } as i128;
-            slots[shift / 64] += factor * i128::from(m as u64);
-            slots[shift / 64 + 1] += factor * (m >> 64) as i128;
-        }
+impl<const W: usize> Fixed<W> {
+    fn normalize(slots: [i128; W]) -> Self {
         let mut carry = 0;
         let mut words = slots.map(|v| {
             let sum = v + carry;
@@ -62,7 +48,8 @@ impl Coordinate {
         Self { words, negative }
     }
 
-    fn add_square(&self, sum: &mut Square) {
+    fn add_square<const L: usize>(&self, sum: &mut [u64; L]) {
+        debug_assert_eq!(L, 2 * W);
         let w = &self.words;
         let Some(lo) = w.iter().position(|&x| x != 0) else {
             return;
@@ -87,6 +74,30 @@ impl Coordinate {
                 k += 1;
             }
         }
+    }
+}
+
+impl Coordinate {
+    fn sum(terms: &[(f64, i64)]) -> Self {
+        Self::from_terms(terms.iter().copied())
+    }
+
+    fn from_terms(terms: impl Iterator<Item = (f64, i64)>) -> Self {
+        // Shift each 53-bit mantissa across two consecutive words first.
+        // Signed products and sums then need at most 121 bits per slot.
+        let mut slots = [0i128; N];
+        for (x, count) in terms {
+            if count == 0 || x == 0. {
+                continue;
+            }
+            debug_assert!(count.unsigned_abs() <= 1 << 53);
+            let (significand, shift) = parts(x);
+            let m = (significand as u128) << (shift % 64);
+            let factor = if x < 0. { -count } else { count } as i128;
+            slots[shift / 64] += factor * i128::from(m as u64);
+            slots[shift / 64 + 1] += factor * (m >> 64) as i128;
+        }
+        Self::normalize(slots)
     }
 
     // Only the force law needs a rounded displacement. Never use this
@@ -130,14 +141,18 @@ fn compare(d2: &Square, radius: Coordinate) -> Ordering {
     d2.iter().rev().cmp(r2.iter().rev())
 }
 
-fn component(a: Vec3, b: Vec3, image: Vec3, h: &Tensor, k: usize) -> Coordinate {
-    Coordinate::sum(&[
+fn separation_terms(a: Vec3, b: Vec3, image: Vec3, h: &Tensor, k: usize) -> [(f64, i64); 5] {
+    [
         (b[k], 1),
         (a[k], -1),
         (h[0][k], image[0] as i64),
         (h[1][k], image[1] as i64),
         (h[2][k], image[2] as i64),
-    ])
+    ]
+}
+
+fn component(a: Vec3, b: Vec3, image: Vec3, h: &Tensor, k: usize) -> Coordinate {
+    Coordinate::sum(&separation_terms(a, b, image, h, k))
 }
 
 fn biased_exponent(x: f64) -> u32 {
@@ -150,11 +165,12 @@ fn signed_significand(x: f64) -> i64 {
     if x < 0. { -m } else { m }
 }
 
-// In a typical cell the four terms fit on a common fixed-point grid.
-// Require at most 124 magnitude bits per term, leaving room for both
-// carries and the sign. Otherwise fall back to the full binary64 range.
+// For one point or a displacement, at most five terms share a grid.
+// Magnitudes below 2^124 leave room for their sum and the sign in i128.
+// Otherwise fall back to the full binary64 range.
 #[inline]
-fn narrow_translation(terms: &[(f64, i64); 4]) -> Option<f64> {
+fn narrow_translation<const M: usize>(terms: &[(f64, i64); M]) -> Option<f64> {
+    const { assert!(M <= 5) };
     let low = terms
         .iter()
         .filter(|&&(x, n)| x != 0. && n != 0)
@@ -179,6 +195,15 @@ fn narrow_translation(terms: &[(f64, i64); 4]) -> Option<f64> {
     }
     // Nearest-even conversion followed by an exact power of two.
     Some(total as f64 * f64::from_bits(u64::from(low - 52) << 52))
+}
+
+/// Round b - a + image H only once. When no threshold is being tested,
+/// skip the exact squared norm and comparison performed by `distance`.
+pub(crate) fn displacement(a: Vec3, b: Vec3, image: Vec3, h: &Tensor) -> Vec3 {
+    std::array::from_fn(|k| {
+        let terms = separation_terms(a, b, image, h, k);
+        narrow_translation(&terms).unwrap_or_else(|| Coordinate::sum(&terms).rounded())
+    })
 }
 
 /// Align the nine fixed lattice coefficients once for a batch of translations.
@@ -256,7 +281,7 @@ pub(crate) fn translated(p: Vec3, image: Vec3, h: &Tensor) -> Vec3 {
 }
 
 // Signed volume in units of 2^-3222. An image count and three 53-bit
-// significands fit in four limbs. The twelve signed terms of the two
+// significands fit in four limbs. The signed terms of the three
 // determinants leave ample space to delay carries until the final sum.
 fn volume_term(sum: &mut [i128; 3 * N], count: i64, v: Vec3) {
     if count == 0 || v.contains(&0.) {
@@ -291,11 +316,21 @@ fn volume_term(sum: &mut [i128; 3 * N], count: i64, v: Vec3) {
 /// Translations along b and c leave this determinant unchanged.
 #[cold]
 pub(crate) fn face(p: Vec3, h: &Tensor, axis: usize, n: i64) -> Ordering {
+    face_sum([(p, 1)], h, axis, n)
+}
+
+#[cold]
+fn face_sum(
+    points: impl IntoIterator<Item = (Vec3, i64)>,
+    h: &Tensor,
+    axis: usize,
+    n: i64,
+) -> Ordering {
     let (b, c) = (h[(axis + 1) % 3], h[(axis + 2) % 3]);
     let mut sum = [0; 3 * N];
-    for i in 0..3 {
-        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
-        for (x, count) in [(p[i], 1), (h[axis][i], -n)] {
+    for (p, count) in points.into_iter().chain([(h[axis], -n)]) {
+        for (i, x) in p.into_iter().enumerate() {
+            let (j, k) = ((i + 1) % 3, (i + 2) % 3);
             volume_term(&mut sum, count, [x, b[j], c[k]]);
             volume_term(&mut sum, -count, [x, b[k], c[j]]);
         }
@@ -396,6 +431,17 @@ mod tests {
                 .as_ref()
                 .and_then(|grid| grid.translate(p, image))
                 .unwrap_or_else(|| translated(p, image, &h));
+            // A displacement includes another input point. Check the
+            // five-term translation against the full accumulator too.
+            for a in [h[0], p, p.map(|x| -x), [f64::from_bits(1); 3]] {
+                let expected = distance(a, p, image, &h, 0., 0.).1;
+                let d = displacement(a, p, image, &h);
+                assert_eq!(
+                    d.map(f64::to_bits),
+                    expected.map(f64::to_bits),
+                    "{h:?} {a:?} {p:?} {image:?}"
+                );
+            }
             for (k, &x) in q.iter().enumerate() {
                 let exact = component([0.; 3], p, image, &h, k).rounded();
                 assert_eq!(

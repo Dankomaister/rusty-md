@@ -8,15 +8,21 @@ mod plan;
 mod preflight;
 mod runtime;
 mod schedule;
+mod space;
+use crate::spatial::{Geometry, Group, Insertion, Region, SpatialState};
+use space::{Handle, Predicate, RandomInsert, RegionPlan};
 
 use crate::{
     Analysis, Atom, Backend, Edit, Ensemble, Error, Measurement, Reading, Result, Sampling,
     Simulation, SimulationSpec, invalid, positive, simulation::Need,
 };
 use expr::{Expr, Number};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Clone, Copy, Default, Debug)]
 struct At {
@@ -46,6 +52,8 @@ enum Binding {
     Slot(usize),
     Index(usize),
     Alias(Expr),
+    Group(Handle),
+    Region(Handle),
     Result {
         slot: usize,
         bins: Option<usize>,
@@ -54,17 +62,49 @@ enum Binding {
 }
 type Symbols = BTreeMap<String, Binding>;
 
-#[derive(Clone)]
 struct Environment {
     vars: Vec<Number>,
+    groups: Vec<Option<Group>>,
+    regions: Vec<Option<Geometry>>,
     // Each execution of a declaration can have its own accumulator, even
     // when several schedules were registered by the same loop body.
-    results: Vec<usize>,
+    results: Vec<Option<Rc<Computation>>>,
+}
+
+impl Environment {
+    fn result(&self, slot: usize) -> &Computation {
+        self.results[slot]
+            .as_deref()
+            .expect("computation declared before use")
+    }
+}
+
+// Boundary code owns accumulators. Only an expression's snapshot crosses
+// into the specialized integrator, where it must also be Send + Sync.
+struct Computation {
+    track: RefCell<Track>,
+    watch: RefCell<Weak<Mutex<Option<Reading>>>>,
+}
+
+impl Computation {
+    fn subscribe(&self) -> Arc<Mutex<Option<Reading>>> {
+        let mut watch = self.watch.borrow_mut();
+        if let Some(snapshot) = watch.upgrade() {
+            return snapshot;
+        }
+        let snapshot = Arc::new(Mutex::new(self.track.borrow().reading().cloned()));
+        *watch = Arc::downgrade(&snapshot);
+        snapshot
+    }
 }
 
 enum Track {
     Measurement(Measurement),
-    Value { expr: Expr, last: Option<Reading> },
+    Value {
+        expr: Expr,
+        group: Option<Group>,
+        last: Option<Reading>,
+    },
 }
 impl Track {
     fn reading(&self) -> Option<&Reading> {
@@ -82,14 +122,22 @@ impl Reading {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Context<'a> {
+    subset: Option<&'a crate::simulation::Subset>,
     env: &'a Environment,
     md: &'a Simulation,
-    tracks: &'a [Track],
 }
 impl Context<'_> {
-    fn reading(&self, slot: usize) -> Option<&Reading> {
-        self.tracks[self.env.results[slot]].reading()
+    fn count(&self) -> usize {
+        self.subset
+            .map_or_else(|| self.md.system().ids.len(), |s| s.count)
+    }
+    fn mask(&self) -> Option<&[u8]> {
+        self.subset.map(|s| s.mask.as_slice())
+    }
+    fn sample(&self) -> Option<crate::Sample> {
+        self.subset.map_or_else(|| self.md.sample(), |s| s.sample)
     }
 }
 
@@ -100,11 +148,11 @@ enum Calculation {
 }
 
 impl Calculation {
-    fn need(&self) -> Need {
+    fn need(&self, selection: Option<Handle>) -> Need {
         match self {
-            Self::Scientific(Analysis::Viscosity { .. }) => Need::Full,
-            Self::Scientific(_) => Need::Forces,
-            Self::Value(x) => x.need,
+            Self::Scientific(Analysis::Viscosity { .. }) if selection.is_none() => Need::Full,
+            Self::Scientific(_) => selection.map_or(Need::Forces, |h| h.need),
+            Self::Value(x) => x.inputs.trajectory(selection),
         }
     }
 }
@@ -131,13 +179,22 @@ enum Change {
         mass: Expr,
     },
     Delete(Expr),
+    DeleteGroup(Handle),
+    Random(Box<RandomInsert>),
 }
 
 #[derive(Clone)]
 enum Action {
     Sample(usize, Need),
-    Write(Format, Option<PathBuf>),
+    Write(Format, Destination),
     Modify(Change),
+}
+
+#[derive(Clone)]
+struct Destination {
+    path: Option<PathBuf>,
+    group: Option<Handle>,
+    flush: bool,
 }
 
 #[derive(Clone)]
@@ -183,7 +240,9 @@ enum Instruction {
     Switch(Bath),
     Store(usize, Expr),
     Run(Length),
-    Define(usize, Calculation, Option<Length>),
+    Define(usize, Calculation, Option<Handle>, Option<Length>),
+    Region(usize, RegionPlan),
+    Group(usize, Predicate, bool),
     Act(Action, Option<Length>),
     If(Expr, Block, Block),
     For {
@@ -216,6 +275,8 @@ pub struct Protocol {
     setup: At,
     code: Block,
     variables: usize,
+    groups: usize,
+    regions: usize,
     results: usize,
     exports: BTreeMap<String, usize>,
     initial: Need,

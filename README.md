@@ -1,6 +1,6 @@
 # rusty-md
 
-Run molecular dynamics for a single periodic system from a [script](docs/PROTOCOL.md) or the Rust API. Equilibrate under NVT, start NVE production in place, change the target temperature, schedule measurements, or add and remove atoms. The force evaluator and CPU worker team stay resident across runs.
+Run molecular dynamics for a single periodic system from a [script](docs/PROTOCOL.md) or the Rust API. Equilibrate under NVT, start NVE production in place, change the target temperature, schedule measurements, follow atom groups, or insert and remove atoms in moving regions. The force evaluator and CPU worker team stay resident across runs.
 
 Development version **0.1.0** targets a few hundred to a few thousand atoms. It supports Lennard-Jones, Morse, NEP4 and NEP4 with universal ZBL. The [design](DESIGN.md) and [implementation notes](docs/ARCHITECTURE.md) describe the specialized velocity Verlet integrators.
 
@@ -25,6 +25,7 @@ target/release/rusty-md --backend portable --workers 4 examples/production.rmd
 target/release/rusty-md --backend portable --workers 4 examples/ramp.rmd
 target/release/rusty-md --backend portable --workers 4 examples/sinusoid.rmd
 target/release/rusty-md --backend portable --workers 4 examples/growth.rmd
+target/release/rusty-md --backend portable --workers 4 examples/regions.rmd
 ```
 
 | Example | What to look for |
@@ -32,7 +33,8 @@ target/release/rusty-md --backend portable --workers 4 examples/growth.rmd
 | [Production](examples/production.rmd) | Equilibrate for 3 ps under stochastic velocity rescaling (SVR). Switch to NVE and measure displacement from the switch for 5 ps. |
 | [Ramp and hold](examples/ramp.rmd) | Heat dilute Ar from 300 K to 1,300 K in 10 ps, then hold for 2 ps. |
 | [Sinusoid](examples/sinusoid.rmd) | Drive a four-link Nosé–Hoover chain (NHC) through two 10 ps cycles. Compare prescribed and kinetic temperatures. |
-| [Growth](examples/growth.rmd) | Insert C into an Fe system every 2 fs. Delete the oldest carbon every 40 steps. Replace `target/growth.xyz` with five ID-bearing frames. The last contains IDs 0, 7, 31, 90, 93 and 94. |
+| [Moving region](examples/regions.rmd) | Follow the Fe center and size, insert every three steps, count nearby guests and measure the original atoms' displacement. |
+| [Growth](examples/growth.rmd) | Insert C into an Fe system every 40 fs. Delete the oldest carbon every 40 steps. Replace `target/growth.xyz` with five ID-bearing frames. The last contains IDs 0, 7, 31, 90, 93 and 94. |
 
 These short examples illustrate the commands. The growth network is a synthetic test fixture with no physical validity. Choose a suitable model, timestep, equilibration period and production length for your application.
 
@@ -61,6 +63,19 @@ run 20 ps
 Time is absolute in fs. A ramp starts at the command and holds its endpoint. The integrator uses one target from each step's starting state. After the step, `target_temperature` gives the applied value and `temperature` gives the measured response. Changing the output interval leaves the trajectory and random draws unchanged. See [the measured response of an ideal gas](docs/VALIDATION.md#prescribed-and-measured-temperature). The [language guide](docs/PROTOCOL.md) covers feedback, control flow, event ordering, input protection and equilibrium assumptions.
 
 An RDF averages normalized frames and counts every periodic image of distinct atoms inside its cutoff. MSD and the Einstein diffusion estimate follow surviving IDs. A membership change restarts the single-origin shear viscosity integral at the next sample. See [definitions, units and limitations](docs/PROTOCOL.md#definitions-and-changes-in-membership) before interpreting these quantities.
+
+## Groups and regions
+
+A static group captures IDs at declaration. A dynamic group matches the current atoms when read. Geometry can change with either membership policy. For example, the following commands define an Fe-only source in the [noninteracting example](examples/regions.rmd).
+
+```text
+group dynamic iron element Fe
+let dynamic size = 0.5 * sqrt(5 / 3) * iron.rg
+region feed sphere center iron.com_x iron.com_y iron.com_z A radius size A
+modify insert C in feed seed 73 temperature 1500 K avoid group iron 0.6 A avoid element C 0.35 A attempts 1000 every 3 steps
+```
+
+The example distances and zero-strength potential are for testing. The sphere resolves immediately before each insertion, once across all retries. Sampling is uniform by volume conditional on the requested minimum distances. The [spatial language and Rust API](docs/PROTOCOL.md#regions-groups-and-selections) also cover tilted cells, Boolean solids, scoped analyses, filtered XYZ and transactional bulk removal.
 
 ## Library examples and checks
 
@@ -163,7 +178,7 @@ Use Å, fs, amu, eV and K. Positions are unwrapped, velocities in Å/fs, forces 
 
 ## Measurement and validation
 
-The [script benchmarks](docs/SCRIPT_BENCHMARKS.md) separate bare MD, CLI execution, analysis and real file output and include the commands for reproducing the workloads. To time full MD steps with the public synthetic inputs, run
+The [CPU execution audit](docs/NATIVE.md) maps each simulation feature to the two backend paths. The [v0.8 validation guide](docs/VALIDATION.md#spatial-and-measurement-checks-for-design-08) covers temperature programs and regression tests. The [script benchmarks](docs/SCRIPT_BENCHMARKS.md) separate bare MD, CLI execution, analysis and real file output and include the commands for reproducing the workloads. To time full MD steps with the public synthetic inputs, run
 
 ```sh
 cargo run --release --locked --offline --bin rmd-bench -- --help

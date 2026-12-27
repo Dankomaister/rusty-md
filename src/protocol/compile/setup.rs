@@ -12,6 +12,7 @@ pub(super) enum Unit {
     Time,
     Temperature,
     Speed,
+    Force,
     Mass,
     Integer,
 }
@@ -26,6 +27,7 @@ impl Unit {
             | (Time, "fs")
             | (Temperature, "K")
             | (Speed, "A/fs" | "Å/fs")
+            | (Force, "eV/A" | "eV/Å")
             | (Mass, "amu") => 1.,
             (Distance, "nm") => 10.,
             (InverseDistance, "1/nm") => 0.1,
@@ -43,6 +45,7 @@ impl Unit {
                         Time => "fs, ps or ns",
                         Temperature => "K",
                         Speed => "A/fs, Å/fs, A/ps, Å/ps or nm/ps",
+                        Force => "eV/A or eV/Å",
                         Mass => "amu",
                         Integer => "an integer",
                     }

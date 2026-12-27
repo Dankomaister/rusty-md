@@ -62,6 +62,7 @@ mod pair_avx512;
 pub mod protocol;
 pub use protocol::Protocol;
 mod simulation;
+pub mod spatial;
 pub use simulation::{
     Atom, Backend, Edit, Frame, Potential, Sample, Sampling, Settings, Simulation, SimulationSpec,
     Statistics, TargetInputs,
@@ -70,6 +71,7 @@ mod neighbors;
 mod nep;
 pub use nep::{Dimensions, Nep4};
 mod random;
+mod reductions;
 mod system;
 mod team;
 mod thermostat;

@@ -8,6 +8,7 @@ cargo run --release --locked --offline -- --backend portable --workers 4 example
 target/release/rusty-md --backend portable --workers 4 examples/production.rmd
 target/release/rusty-md --backend portable --workers 4 examples/ramp.rmd
 target/release/rusty-md --backend portable --workers 4 examples/sinusoid.rmd
+target/release/rusty-md --backend portable --workers 4 examples/regions.rmd
 ```
 
 On a compatible machine, try `target/release/rusty-md --backend avx512 --workers 4 --check examples/growth.rmd`. Choose exactly one of `portable` and `avx512` on the command line. An unavailable or missing backend is an error. The team includes the caller and defaults to one worker. The allowed range is 1 through 1,024. The script contains only physical settings and protocol commands.
@@ -146,6 +147,7 @@ Names use ASCII letters, digits and underscores and cannot begin with a digit. U
 | --- | --- |
 | `step time dt` | Absolute step, elapsed fs and timestep in fs |
 | `atoms` or `count`, `volume` | Active count and cell volume in Å³ |
+| `skin`, `neighbor_builds`, `force_evaluations`, `particle_edits`, `max_force` | Skin in Å, cumulative builds, force calls, accepted edits and current largest force norm in eV/Å |
 | `target_temperature` | Applied bath target in K, zero in NVE |
 | `temperature kinetic potential total` | K, kinetic eV, potential eV and their energy sum excluding the thermostat |
 | `pressure` | (2 kinetic + trace of configurational virial) / (3 volume), in eV/Å³ |
@@ -154,6 +156,105 @@ Names use ASCII letters, digits and underscores and cannot begin with a digit. U
 | `vx(ID) vy(ID) vz(ID)`, `fx(ID) fy(ID) fz(ID)` | Velocity in Å/fs and force in eV/Å |
 
 Rows can move when atoms are removed. Save an atom's ID when you need to follow that atom.
+
+## Regions, groups and selections
+
+See [regions.rmd](../examples/regions.rmd) for a runnable artificial gas. Definitions use earlier names in lexical scope. This rule excludes forward references and cycles, including cycles through a dynamic variable. The compiler checks both branches. A Rust dependency that recurses through a live callback reports an error.
+
+### Geometry
+
+Coordinates are Cartesian and unwrapped. Each primitive includes its boundary. Distance parameters use A, Å or nm. A vector takes one unit. The normal of a plane is dimensionless. Named parameters may be reordered.
+
+```text
+region box block lo -5 -5 -5 A hi 5 5 5 A
+region taper cone from 0 0 0 A to 0 0 6 A radii 3 0 A
+region bore cylinder from 0 0 -3 A to 0 0 3 A radius 2 A
+region oval ellipsoid center 1 1 1 A axes 2 3 4 A
+region upper plane point 0 0 0 A normal 0 0 1
+region slant prism origin 0 0 0 A a 6 0 0 A b 1 6 0 A c 2 0 6 A
+region ball sphere center 1 2 3 A radius 2.5 A periodic
+region joined union box oval
+region top intersect joined upper
+region hollow difference top bore
+region outside complement slant
+```
+
+Blocks require strictly ordered corners. Cone radii belong to the two endpoints, at most one zero. The end disks of cones and cylinders are perpendicular to the line from `from` to `to`. Ellipsoid axes are Cartesian semiaxes. A plane selects (position − point) · normal ≥ 0. A prism uses the origin plus linear combinations of its three independent edge vectors with coefficients in [0,1].
+
+Binary operations take two existing regions. Difference removes the second operand including its boundary. Append `periodic` to any bounded definition, including a Boolean result, to test every lattice copy. Copies can overlap. Membership uses the union of the copies even for tilted cells. Applying repetition to a difference repeats the whole clipped shape. Repeating just one operand has a different meaning.
+
+Parameters capture ordinary variables and loop indices at the declaration. Direct state reads, named results and `let dynamic` expressions remain live. A composed region follows its operands. Only a use resolves the geometry. For example, a moving sphere can have a fixed radius by writing a literal in the radius field.
+
+### Membership and expressions
+
+```text
+group original element Fe
+group dynamic metal element Fe
+group dynamic carbon element C
+group dynamic adsorbed element C and within 2.4 A of group metal
+group dynamic surface group metal and (inside hollow or not inside box)
+group fast speed > 1 A/ps and id >= 10
+group dynamic changed not group original
+let dynamic center = metal.com_x
+let dynamic radius = 0.5 * sqrt(5 / 3) * metal.rg
+region feed sphere center center metal.com_y metal.com_z A radius radius A
+```
+
+`group NAME PREDICATE` freezes matching IDs immediately. They leave only on deletion. `group dynamic NAME PREDICATE` tests the current atoms at use, including earlier changes on this same step. An empty group is valid. Membership and moving geometry are independent. Clocks, edits, target changes and publication of captured results invalidate live inputs. Pure element, ID, static and mass membership is reusable until an edit.
+
+Use parentheses to group predicates. Precedence from highest to lowest is `not`, `and`, `or`. Use spaces around comparisons. Distances use inclusive closest-image tests in either cell shape. An atom never counts itself in `within`. At a threshold the comparison uses the stored binary64 coordinates and lattice terms before rounding the distance for display. At exactly R, `within R` matches and `avoid` with that minimum allows placement.
+
+| Predicate | Meaning |
+| --- | --- |
+| `all`, `element Fe`, `id -7` | All, element symbol, exact ID |
+| `id != last_id`, `mass >= 12 amu` | Signed ID comparison or mass |
+| `x < 3 A`, `vy > -2 A/ps`, `fz == 0 eV/A` | Cartesian components of position, velocity or force |
+| `speed > 1 A/ps`, `force > 2 eV/A`, `kinetic < 1 eV` | Speed, force magnitude, kinetic energy |
+| `group original`, `inside ball` | Named membership or spatial predicate |
+| `within 3 A of (element Fe or element Ni)` | At least one other matching atom within range |
+
+Thresholds may be expressions. Force units are eV/A or eV/Å. All numeric comparisons support `< <= == != >= >`. A group exposes `.count` (also `.atoms`), `.kinetic` in eV, `.temperature` with 3N degrees of freedom, `.com_x .com_y .com_z` and `.rg` in Å. Count and kinetic energy are zero for an empty group. Temperature and mass moments then report errors. Guard undefined reads using `if` or short-circuit logic.
+
+For a compact cluster the lowest ID anchors the unwrapped image. Express each offset relative to that atom in fractional coordinates, remove the nearest integer lattice translation, and require each resulting fractional span to be below 0.5 (within a 16 ε guard). Wider spans or ties are ambiguous under this convention. In Cartesian space use M = Σ mᵢ, R = Σ mᵢ rᵢ / M and Rg² = Σ mᵢ |rᵢ − R|² / M. Translating the anchor and cluster by a lattice vector translates R. Changing only excluded atoms leaves R and Rg unchanged. This assumes a compact group and does not detect detached atoms that still lie in that image.
+
+### Restricting commands
+
+Append `group NAME` or `select PREDICATE` before `as`, `to` and `every`. Inline selections are live. A measurement retains its selection through `compute sample` and `output result`. The latter reads the stored normalization and population.
+
+```text
+compute rdf bins 80 cutoff 8 A group metal as iron_rdf every 50 steps
+compute msd select element Fe and inside box as drift every 20 steps
+compute diffusion group original as D every 20 steps
+compute viscosity temperature 1500 K group metal as eta every 100 steps
+compute value atoms select element C and inside box as uptake every 20 steps
+output print step temperature group metal every 100 steps
+output xyz select element C or id 2 to selected.xyz every 100 steps
+output thermo group metal every 100 steps
+modify delete select element C and not inside box every 200 steps
+```
+
+- A group restricts **both** RDF endpoints and the current N in the normalization below. At least two members are required at each sample. MSD and diffusion intersect the origin IDs with current matching IDs. Re-entry counts while that origin survives. The first nonempty sample without a survivor creates a new origin. Empty displacement, viscosity and thermodynamic samples are errors. An initially empty group may acquire members before its first scheduled sample.
+- Group potential energy and configurational virial are evaluated in isolation in the original cell, excluding all atoms outside the selection and their interactions. The evaluator uses the selected backend's trial buffers without committing an edit. Selected viscosity uses this virial and selected kinetic flux with the full cell volume. It resets after any edit or change in IDs between samples. These are isolated-subsystem diagnostics. They are unsuitable as additive species decompositions of the interacting system.
+- In selected `compute value` and `output print`, counts, ordered rows, IDs, atom lookups and thermodynamic fields describe the selection. Forces on those rows remain the actual forces from the full simulation. Explicit named group reads always refer to the trajectory. An empty XYZ selection writes a zero-row frame, which cannot initialize a simulation.
+- `modify delete group NAME` or `modify delete select PREDICATE` removes the entire current set in one transaction. An empty match does nothing. Removing every atom fails.
+
+### Inserting in a region
+
+```text
+modify insert C in feed seed 73 temperature 1500 K avoid group metal 1.4 A avoid element C 1.3 A attempts 10000 log events.txt every 200 ps
+```
+
+The example distances illustrate syntax. Choose distances appropriate to the fit and environment. The required unsigned seed identifies a sequence of events, beginning at ordinal 1. Reusing the seed continues that sequence even at the same step. Changing output, splitting a run or using another seed cannot advance it. The optional mass and velocity use the same units as direct insertion. With `temperature`, add three independent zero-mean Maxwell components with variance kb T / mass (converted to Å²/fs²) to the supplied drift, default zero. No momentum is removed. Position retries use a separate stream from this draw, initial thermalization and SVR.
+
+Resolve the shape and exclusion groups once per event. Draw by volume, irrespective of how many atoms are inside. Spherical proposals use a uniform direction and the cube root of the radial uniform variate. Frusta use integrated disk area. For Boolean regions reject points outside the set after drawing in an enclosing box. Oblique plane intersections can require projecting half-space constraints.
+
+For a sparse union the sum of separate proposal volumes can be smaller than the joint bounding box. In that case select an operand in proportion to its proposal volume, using the true volume for directly sampled shapes and the box volume for clipped pieces. Accept points in an overlap only from the first containing piece. This gives the same density in the overlap as elsewhere. For a repeated region, thin by the reciprocal number of overlapping copies before wrapping into the primary cell. If the primary cell is smaller than the proposal volume, sample in the cell directly and test membership. For a Boolean combination of independently repeated regions, draw uniformly in fractional coordinates in the primary cell and test the combined predicate. A mix of repeated and unwrapped operands needs a finite unwrapped proposal box. Unbounded half-spaces alone are invalid sources.
+
+Repeat `avoid all R A`, `avoid element SYMBOL R A`, `avoid group NAME R A` or `avoid select (PREDICATE) R A` as needed. Reject positions closer than R to any matching periodic image. Exact coincidences are always rejected. Accepted positions are uniform **conditional on the remaining accessible volume**. The default 1,000 attempts include misses of the shape. Exhaustion stops the protocol explicitly, even for an empty or tiny accessible volume. No rejected proposal consumes an ID, changes physical state or modifies the force cache.
+
+A `log PATH` requests energies at both sides of this edit. Each flushed success row contains `accepted step time_fs id attempts cx cy cz radius x y z vx vy vz U_before U_after max_force`, then one closest distance in Å per exclusion in declaration order. A dash denotes no spherical parameters or an empty exclusion. Placement failure writes `failed`, the clock and a diagnostic. Tabular and XYZ output also accept `flush` immediately before `every` or at command end. Flushing hands bytes to the OS without a durable-storage guarantee.
+
+From Rust use `rusty_md::spatial::{Region, Geometry, Group, Selection, Insertion}`. Construct a dynamic group with `Group::dynamic(Selection::Element("Fe".into()))`, capture it with `group.capture(md.spatial()?)?` or read `group.moments(md.spatial()?)?`. `Geometry::live` takes a pure resolver of its supplied state. `md.insert_in(&spec, ordinal)?` returns the accepted placement, `md.delete_group(&g)?` the removal count. Use `Measurement::for_group(kind, &md, g.clone())?` to follow a selection. Use `md.group_sample(&g)?` for isolated thermodynamics and `md.write_group_xyz(&g, out)?` for an extended XYZ frame of just the selected rows, including a zero-row frame for an empty selection. The [spatial module example](../src/spatial/mod.rs) inserts argon at a periodic face and tracks just the original atoms. The [API equivalence test](../tests/spatial_protocol.rs) compares both thermostats with the input language.
 
 ## Event order
 
@@ -240,7 +341,7 @@ modify delete id visitor
 
 A recurring deletion with a fixed ID cannot succeed twice. The compiler rejects it if the known run lengths reach its second deadline, including split runs and two deadlines on a single step. Ordinary variables and loop indices are captured at registration. Use a live selection such as `modify delete id id(0) every 200 steps` to remove the first active row on each firing. Future membership and state-dependent selections are checked when the event runs.
 
-The [growth example](../examples/growth.rmd) uses an illustrative synthetic Fe/C network. It has no physical validity. Four Fe atoms start with IDs 0, 7, 31 and 90. A carbon atom arrives every 2 fs. At steps 40 and 80 the insertion precedes removal of the oldest carbon, then the XYZ writer sees the updated population. The run split at step 30 leaves the clocks and the original Fe displacement reference intact.
+The [growth example](../examples/growth.rmd) uses an illustrative synthetic Fe/C network. It has no physical validity. Four Fe atoms start with IDs 0, 7, 31 and 90. A carbon atom arrives every 40 fs. At steps 40 and 80 the insertion precedes removal of the oldest carbon, then the XYZ writer sees the updated population. The run split at step 30 leaves the clocks and the original Fe displacement reference intact.
 
 | Step | Active atoms | Carbon IDs in `target/growth.xyz` |
 | ---: | ---: | --- |
@@ -286,6 +387,8 @@ fn drive(md: &mut Simulation) -> rusty_md::Result<()> {
 ```
 
 `TargetInputs::Kinetic` includes the clock, system and forces. Select `Energy` or `Full` for potential energy or virial and make that quantity available at installation via the sampling schedule. The Rust callback first runs when the next integration step starts. Until then, `Simulation::target_temperature()` reports the existing bath setting. After each step it reports the applied value, also available as `Sample::target_temperature` during sampling. The program survives direct `advance` calls, including on a returned script simulation. Named results used by a script target retain their last values after script scheduling ends.
+
+For feedback that uses groups or live geometry, use `md.set_spatial_temperature_function(TargetInputs::Kinetic, move |s| Ok(1500. + fe.moments(s)?.radius))?`. Here `fe` is a group and the coefficient of its radius is 1 K/Å. The resolver receives a `SpatialState` with exactly the requested inputs, even if output collects additional quantities. An error in the resolver stops execution before entering that step.
 
 For direct sampling, create a `Measurement` with `Measurement::new(analysis, &simulation)` and call `sample(&simulation)` at the chosen completed steps. `reading()` returns the latest result. Viscosity needs a virial at its origin and at every sample, available with `Sampling::Full` at the corresponding steps.
 

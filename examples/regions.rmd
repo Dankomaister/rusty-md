@@ -1,0 +1,19 @@
+# A short synthetic ideal gas example. These parameters have no physical validity.
+system xyz iron.xyz skin 1.0 A temperature 1500 K seed 4815
+potential lj epsilon 0 eV sigma 1 A cutoff 2 A
+timestep 2 fs
+ensemble nvt nhc temperature 1500 K tau 100 fs
+
+group dynamic iron element Fe
+group initial element Fe
+group dynamic guests element C
+let dynamic size = 0.5 * sqrt(5 / 3) * iron.rg
+region feed sphere center iron.com_x iron.com_y iron.com_z A radius size A
+
+modify insert C in feed seed 73 temperature 1500 K avoid group iron 0.6 A avoid element C 0.35 A attempts 1000 every 3 steps
+compute msd group initial as ms every 2 steps
+compute value atoms select element C and within 3 A of group iron as nearby every 2 steps
+output print "step Fe C nearby_C Fe_MSD_A2 center_x_A radius_A"
+output print step iron.count guests.count nearby ms iron.com_x size every 4 steps
+run 7 steps
+run 5 steps

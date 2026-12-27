@@ -1,5 +1,6 @@
 """Measure the standalone RDF driver on matched, interleaved release builds."""
 import argparse
+from contextlib import nullcontext
 import csv
 from math import isclose, isfinite
 from pathlib import Path
@@ -25,17 +26,30 @@ def main():
     parser.add_argument("--workers", type=int, nargs="+", default=[1, 2, 4])
     parser.add_argument("--backend", required=True, nargs="+", choices=["portable", "avx512"])
     parser.add_argument("--repeats", type=int, default=7)
+    parser.add_argument("--raw", type=Path, help="save individual timings and RDF checksums")
+    parser.add_argument("--edit-control", action="store_true",
+                        help="compare fixed, first and repeated post-edit samples with the same shells")
     opt = parser.parse_args()
     cpus = opt.cpus.split(",")
     if min(opt.workers + [opt.repeats]) < 1 or max(opt.workers) > len(set(cpus)):
         parser.error("use positive worker counts and repeats and give every worker a CPU")
+    with opt.raw.open("x") if opt.raw else nullcontext() as output:
+        compare(opt, cpus, output)
+
+
+def compare(opt, cpus, output):
+    fields = ["model", "backend", "workers", "cutoff_A", "bins", "mode", "samples"]
+    raw = csv.writer(output, lineterminator="\n") if output else None
+    if raw:
+        raw.writerow([*fields, "trial", "build", "us", "checksum"])
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(["model", "backend", "workers", "cutoff_A", "bins", "mode", "samples",
-                     "build", "median_us", "mad_us", "paired_speedup"])
+    writer.writerow([*fields, "build", "median_us", "mad_us", "paired_speedup"])
+    cases = [(4, 80, "fixed"), (7, 68, "fixed"), (10, 240, "fixed"), (7, 128, "edit")]
+    if opt.edit_control:
+        cases = [(7, 128, mode) for mode in ("fixed", "edit", "warm-edit")]
     for model in ["C", "FeCH"]:
-        for radius, bins, mode in [(4, 80, "fixed"), (7, 68, "fixed"), (10, 240, "fixed"),
-                                   (7, 128, "edit")]:
-            samples = 12 if mode == "edit" or model == "FeCH" else 120
+        for radius, bins, mode in cases:
+            samples = 12 if opt.edit_control or mode == "edit" or model == "FeCH" else 120
             for backend in opt.backend:
                 for workers in opt.workers:
                     case = [model, backend, workers, radius, bins, mode, samples]
@@ -53,6 +67,8 @@ def main():
                                 raise ValueError(f"{case} checksum changed {reference} -> {value}")
                             if rep >= 0:
                                 times[i].append(us)
+                                if raw:
+                                    raw.writerow([*case, rep, i, us, value])
                     for i, series in enumerate(times):
                         med = median(series)
                         mad = median(abs(t - med) for t in series)

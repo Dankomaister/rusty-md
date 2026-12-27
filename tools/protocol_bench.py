@@ -6,7 +6,7 @@ import argparse
 import csv
 import hashlib
 from itertools import product
-from math import isfinite
+from math import isclose, isfinite
 import os
 from pathlib import Path
 from random import Random
@@ -46,7 +46,7 @@ class Protocol:
         folder = models / (iron if deposition else "FeCH" if name == "sparse" else "C")
         self.xyz = root / "slab.xyz" if deposition else folder / "model.xyz"
         self.fit = folder / "nep.txt"
-        self.dt = 0.25 if name == "sparse" else 0.5
+        self.dt = 2 if deposition else 0.25 if name == "sparse" else 0.5
         with self.xyz.open() as f:
             self.initial = int(f.readline())
         self.thermostat = "svr" if name in {"sparse", "svr", "sine", "flat-svr"} or deposition else "nhc"
@@ -59,8 +59,10 @@ class Protocol:
         def quote(p):
             return '"' + str(p).replace('\\', '\\\\').replace('"', '\\"') + '"'
 
-        temp = 700 if self.name in {"growth", "stress"} else 300
-        lines = [f"system xyz {quote(self.xyz)} temperature {temp} K seed 4815",
+        deposition = self.name in {"growth", "stress"}
+        temp = 700 if deposition else 300
+        skin = " skin 1.0 A" if deposition else ""
+        lines = [f"system xyz {quote(self.xyz)}{skin} temperature {temp} K seed 4815",
                  f"potential nep4 {quote(self.fit)}", f"timestep {self.dt} fs"]
         target = f"{temp} K"
         if self.name == "ramp":
@@ -105,14 +107,19 @@ class Protocol:
     def count(self, i):
         return self.initial + (i // 500 - i // 1000 if self.name == "growth" else 0)
 
-    def verify_files(self, root, state):
+    def verify_files(self, root, state, checks, key, build, compare_msd):
         digest, nbytes = hashlib.sha256(), 0
         tables = []
         for name in FILES:
             data = (root / name).read_bytes()
             nbytes += len(data)
-            digest.update(data)
-            tables.append(data.decode().splitlines())
+            lines = data.decode().splitlines()
+            if compare_msd and name == "msd.txt":
+                for i, line in enumerate(lines):
+                    check_displacement(checks, (*key, "msd", i), build, line)
+            else:
+                digest.update(data)
+            tables.append(lines)
         thermo, rdf, msd, xyz = tables
         assert len(thermo) == self.steps // 100
         for i, row in enumerate(thermo, 1):
@@ -153,7 +160,7 @@ class Protocol:
         assert next(rows, None) is None
         return nbytes, digest.digest()
 
-    def run(self, build, backend, workers, root, checks):
+    def run(self, build, backend, workers, root, checks, compare_msd=False):
         if self.mode == "api":
             cmd = [build / "protocol-api", backend, workers, self.xyz, self.fit, str(self.dt),
                    self.thermostat, str(self.steps)]
@@ -174,14 +181,25 @@ class Protocol:
         if self.mode in {"analysis", "io"}:
             g, d, shell, msd = map(float, lines[1].split())
             assert g == d == self.steps // 100 and isfinite(shell + msd)
-            assert checks.setdefault((*key, "analysis"), lines[1]) == lines[1]
+            if compare_msd:
+                check_displacement(checks, (*key, "analysis"), build, lines[1])
+            else:
+                assert checks.setdefault((*key, "analysis"), lines[1]) == lines[1]
         size = 0
         if self.mode == "io":
-            size, digest = self.verify_files(root, state)
+            size, digest = self.verify_files(root, state, checks, key, build, compare_msd)
             assert checks.setdefault((*key, "files"), digest) == digest, key
         bare = float(lines[1]) if self.mode == "api" else None
         assert bare is None or 0 < bare <= wall
         return wall, bare, size
+
+
+def check_displacement(checks, key, build, line):
+    """Same-build repeats are exact. Only the MSD sum order changed between builds."""
+    assert checks.setdefault((*key, build), line) == line
+    prefix, result = line.rsplit(" ", 1)
+    original, expected = checks.setdefault(key, (prefix, float(result)))
+    assert original == prefix and isclose(float(result), expected, rel_tol=5e-13), (key, line, expected)
 
 
 def report(writer, case, backend, workers, build, runs, base):
@@ -220,6 +238,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--emit", type=Path, help="only generate inputs in a new directory")
     parser.add_argument("--raw", type=Path, help="optional new file for individual measurements")
+    parser.add_argument("--compare-msd", action="store_true",
+                        help="allow 5e-13 relative roundoff for cross-build MSD values only")
     opt = parser.parse_args()
     if not __debug__:
         parser.error("output validation requires Python assertions")
@@ -278,7 +298,7 @@ def main():
                         if rep % 2:
                             order.reverse()
                         for k in order:
-                            row = case.run(builds[k], backend, workers, root, checks)
+                            row = case.run(builds[k], backend, workers, root, checks, opt.compare_msd)
                             if rep:
                                 trials[k].append(row)
                                 if raw:

@@ -129,6 +129,67 @@ impl Length {
     }
 }
 
+impl Environment {
+    // An event must keep only the accumulators and spatial bindings it
+    // actually reads. A full environment clone pins unrelated histograms.
+    fn capture(&self, action: &Action) -> Self {
+        let mut env = Self {
+            vars: self.vars.clone(),
+            results: vec![None; self.results.len()],
+            groups: vec![None; self.groups.len()],
+            regions: vec![None; self.regions.len()],
+        };
+        match action {
+            Action::Sample(slot, _) => {
+                env.results[*slot] = self.results[*slot].clone();
+                if let Track::Value { expr, .. } = &*self.result(*slot).track.borrow() {
+                    expr.capture(self, &mut env);
+                }
+            }
+            Action::Write(format, dest) => {
+                if let Some(h) = dest.group {
+                    env.groups[h.slot] = self.groups[h.slot].clone();
+                }
+                match format {
+                    Format::Result(slot, _) => env.results[*slot] = self.results[*slot].clone(),
+                    Format::Print(columns) => {
+                        for c in columns {
+                            if let Column::Numeric(x) = c {
+                                x.capture(self, &mut env);
+                            }
+                        }
+                    }
+                    Format::Xyz | Format::Thermo => (),
+                }
+            }
+            Action::Modify(change) => match change {
+                Change::Insert {
+                    position,
+                    velocity,
+                    mass,
+                    ..
+                } => {
+                    for x in position.iter().chain(velocity).chain([mass]) {
+                        x.capture(self, &mut env);
+                    }
+                }
+                Change::Delete(x) => x.capture(self, &mut env),
+                Change::DeleteGroup(h) => env.groups[h.slot] = self.groups[h.slot].clone(),
+                Change::Random(ins) => {
+                    env.regions[ins.region.slot] = self.regions[ins.region.slot].clone();
+                    for (h, _) in &ins.avoid {
+                        env.groups[h.slot] = self.groups[h.slot].clone();
+                    }
+                    for x in ins.parameters() {
+                        x.capture(self, &mut env);
+                    }
+                }
+            },
+        }
+        env
+    }
+}
+
 pub(super) struct Event {
     pub action: Action,
     pub env: Environment,
@@ -150,9 +211,9 @@ impl Schedule {
     pub fn register(&mut self, action: Action, at: At, period: Period, ctx: &Context<'_>) {
         let origin = ctx.md.step();
         self.events.push(Event {
+            env: ctx.env.capture(&action),
             action,
             at,
-            env: ctx.env.clone(),
             origin,
             period,
             tick: 1,

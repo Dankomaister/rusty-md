@@ -46,12 +46,17 @@ def reference(cell, points):
             yield n*volume/(pairs*shell)
 
 
-def inputs(directory, rng, size, tilt, hand, jump, side):
+def inputs(directory, rng, size, tilt, hand, jump, side, packets):
     cell = [[size+2, 0, 0], [tilt, size+1, 0], [tilt, -tilt, size*hand]]
-    shifts = [[0]*3] + [[rng.randint(-jump, jump) for _ in range(3)] for _ in range(5)]
     edge = nextafter(5.25, side*inf) if side else 5.25
     original = [[0, 0, 0], [edge, 0., 0.], [0, 2.1, 2.8],
                 [3.15, 4.2, size+1.], [2.25, 3., 0.], [.75, 1.25, 2.]]
+    if packets:
+        # Exercise SIMD lanes, repeated shell hits, an incomplete packet
+        # and a boundary at the end of the second group of eight.
+        original += [[0.125*i, 1.25, 1.75] for i in range(1, 11)]
+        original += [[0., edge, 0.]]
+    shifts = [[0]*3] + [[rng.randint(-jump, jump) for _ in range(3)] for _ in original[1:]]
     positions = [translate(cell, p, n) for p, n in zip(original, shifts)]
     with (directory / "cell.xyz").open("w") as file:
         lattice = " ".join(str(x) for row in cell for x in row)
@@ -70,6 +75,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--backend", required=True, nargs="+", choices=["portable", "avx512"])
+    parser.add_argument("--packets", action="store_true")
     args = parser.parse_args()
     rng = Random(8823)
     body = "".join(f"compute rdf bins {b} cutoff {r} A as g{k}\noutput result g{k}\n"
@@ -79,7 +85,7 @@ def main():
         path = Path(work) / "check.rmd"
         for size, (tilt, hand), jump in product([7, 15, 32, 85], [(0, 1), (3, -1), (2, 1)], [0, 2**20]):
             for side in (-1, 0, 1):
-                expected = inputs(path.parent, rng, size, tilt, hand, jump, side)
+                expected = inputs(path.parent, rng, size, tilt, hand, jump, side, args.packets)
                 for radius, backend in product([1, 7, 10], args.backend):
                     path.write_text("system cell.xyz\n"
                                     f"potential lj epsilon 0 eV sigma 1 A cutoff {radius} A\n" + body)

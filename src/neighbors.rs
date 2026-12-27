@@ -49,7 +49,7 @@ impl From<Vec3> for Point {
 // outer sphere and the rest of the buffer, in that order.
 // Contact and worker-local arrays always contain bare point IDs.
 const GROUP_SHIFT: u32 = 30;
-const ID_MASK: u32 = (1 << GROUP_SHIFT) - 1;
+pub(crate) const ID_MASK: u32 = (1 << GROUP_SHIFT) - 1;
 
 /// Real and ghost positions share a compact index. Padding the fourth
 /// slot permits a single 256-bit load for each neighbor's coordinates.
@@ -143,11 +143,10 @@ impl Neighbors {
                 .map(|&edge| (edge & ID_MASK, (edge >> GROUP_SHIFT) as usize))
         })
     }
-    /// Iterate packed destinations, stripping any NEP grouping bits.
-    pub fn destinations(&self, i: usize) -> impl Iterator<Item = usize> {
-        self.edges[self.offsets[i]..self.offsets[i + 1]]
-            .iter()
-            .map(|edge| (edge & ID_MASK) as usize)
+    /// Includes the optional NEP ordering bits. Mask with ID_MASK
+    /// before using any entry to index the packed point or owner array.
+    pub fn tagged_row(&self, i: usize) -> &[u32] {
+        &self.edges[self.offsets[i]..self.offsets[i + 1]]
     }
 
     pub fn image_difference(&self, i: usize, j: usize) -> Vec3 {

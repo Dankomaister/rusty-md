@@ -1,35 +1,24 @@
-//! Lower just the target to numeric functions at the ensemble command.
+//! Bind a live parameter or thermostat target to numeric functions once.
 //! Literal operands and lexical slots are bound once. A named computation
 //! publishes a snapshot only when sampled, independently of any output.
 use super::*;
-use crate::{Frame, Reading};
-use std::collections::BTreeMap;
-use std::sync::Mutex;
 
-type Value = Box<dyn Fn(&Frame<'_>) -> Result<Number> + Send>;
-pub(in crate::protocol) type Watches = BTreeMap<usize, Arc<Mutex<Option<Reading>>>>;
+pub(in crate::protocol) type Value = Box<dyn Fn(&SpatialState<'_>) -> Result<Number> + Send + Sync>;
 
 impl Expr {
-    pub(in crate::protocol) fn target(&self, ctx: &Context<'_>, watches: &mut Watches) -> Value {
-        let mut bind = |x: &Self| x.target(ctx, watches);
+    pub(in crate::protocol) fn target(&self, ctx: &Context<'_>) -> Value {
+        let bind = |x: &Self| x.target(ctx);
         match *self.node {
             Node::Literal(n) => Box::new(move |_| Ok(n)),
             Node::Slot(slot) => {
                 let n = ctx.env.vars[slot];
                 Box::new(move |_| Ok(n))
             }
-            Node::Live(field) => {
-                let dt = ctx.md.settings().dt;
-                Box::new(move |f| {
-                    field.read(Inputs {
-                        dt,
-                        step: f.sample.step,
-                        system: f.system,
-                        sample: Some(f.sample),
-                        target: f.sample.target_temperature,
-                    })
-                })
+            Node::Group(h, field) => {
+                let group = ctx.env.group(h).clone();
+                Box::new(move |f| field.read(&group, *f))
             }
+            Node::Live(field) => Box::new(move |f| field.read(f, None)),
             Node::Read(slot, ref selector) => {
                 // Evaluate an index before locking the result. It can
                 // itself refer to the same histogram.
@@ -38,10 +27,7 @@ impl Expr {
                     _ => None,
                 };
                 let selector = selector.clone();
-                let reading = watches
-                    .entry(ctx.env.results[slot])
-                    .or_insert_with(|| Arc::new(Mutex::new(ctx.reading(slot).cloned())))
-                    .clone();
+                let reading = ctx.env.result(slot).subscribe();
                 Box::new(move |f| {
                     let i = bin.as_ref().map(|x| x(f)).transpose()?;
                     selector.get(reading.lock().unwrap().as_ref(), || Ok(i.unwrap()))
@@ -69,7 +55,7 @@ impl Expr {
                     op.apply(
                         x(f)?,
                         y.as_ref().map(|v| v(f)).transpose()?,
-                        Some((f.system, f.forces)),
+                        Some((f.system, f.forces, None)),
                     )
                 })
             }
