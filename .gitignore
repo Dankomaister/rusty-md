@@ -1,5 +1,6 @@
 /target/
 /results/
+/studies/
 *.profraw
 *.perf.data
 __pycache__/
