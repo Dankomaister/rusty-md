@@ -2,7 +2,7 @@
 
 ## Design 0.8
 
-The package remains at 0.1.0. [Design 0.8](../DESIGN.md) adds [groups, selections and regions](PROTOCOL.md#regions-groups-and-selections). Both CPU backends support the same spatial operations and specialize fixed, ramped and expression-driven thermostat targets. See the [CPU execution paths](NATIVE.md) and [validation guide](VALIDATION.md#spatial-and-measurement-checks-for-design-08).
+The package version is 0.2.0. [Design 0.8](../DESIGN.md) adds [groups, selections and regions](PROTOCOL.md#regions-groups-and-selections). Both CPU backends support the same spatial operations and specialize fixed, ramped and expression-driven thermostat targets. See the [CPU execution paths](NATIVE.md) and [validation guide](VALIDATION.md#spatial-and-measurement-checks-for-design-08).
 
 ## Development version 0.1.0
 
@@ -91,5 +91,5 @@ Find the [initial plan and reserved workloads](EXPERIMENTS.md#development-versio
 ### Review
 
 * The revised reference tools reproduced the 21,316 earlier GaAs values exactly at binary64 precision, all 234 earlier timestep results and both fine-step comparisons. All 28,676 independent quantities across 17 contact frames passed on both backends with one and eight workers.
-* The [performance report](RESULTS.md) and [validation report](VALIDATION.md) cover the engine at `cdbec3b`. Subsequent changes affect standalone validation and documentation. No external Rust packages were added. Version 0.1.0 remains in development.
+* The [performance report](RESULTS.md) and [validation report](VALIDATION.md) cover the engine at `cdbec3b`. Subsequent changes affect standalone validation and documentation. No external Rust packages were added. Version 0.1.0 was still in development at that point.
 * The largest remaining cost is NEP evaluation. Gains depend on CPU, model and worker placement. Further work should compare the [measured alternatives](EXPERIMENTS.md) on other machines. For physical use, check timestep convergence and equilibration for the selected model and starting configuration.

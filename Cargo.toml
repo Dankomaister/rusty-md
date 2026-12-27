@@ -1,7 +1,7 @@
 [package]
 name = "rusty-md"
 default-run = "rusty-md"
-version = "0.1.0"
+version = "0.2.0"
 license = "MIT"
 edition = "2024"
 rust-version = "1.89"

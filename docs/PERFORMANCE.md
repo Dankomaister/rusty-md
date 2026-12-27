@@ -2,7 +2,7 @@
 
 For design 0.8 see the [CPU execution paths](NATIVE.md) and [numerical checks](VALIDATION.md#spatial-and-measurement-checks-for-design-08).
 
-This report records the historical comparison at `0c584ac`, reviewed at `16d1018`. The words “release” and “current” in this report and its two CSV files refer to that snapshot. The project is in development at 0.1.0.
+This report records the historical comparison at `0c584ac`, reviewed at `16d1018`. The words “release” and “current” in this report and its two CSV files refer to that snapshot. See the [README](../README.md) for the current development version.
 
 On eight cores of a Ryzen 9 9955HX, the 500-atom Lennard-Jones trajectory ran at **20.21 µs/day** with AVX-512 and **8.52 µs/day** with portable CPU code. The same eight cores delivered **1.81 µs/day** for a 217-atom Fe/C cluster and **1.00 µs/day** for 216-atom periodic carbon with AVX-512 NEP4. Each number includes maintenance of the neighbor list and the work of the integrator.
 
