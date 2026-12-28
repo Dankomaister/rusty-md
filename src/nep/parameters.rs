@@ -1,7 +1,10 @@
 //! Translate species and repack only the parts of a fit that can be used
 //! in this system. The file's coefficient order is n,k,center,neighbor.
 use super::{Dimensions, Nep4, model::Model};
-use crate::{Error, Result, System, atomic_number, neighbors::Range};
+use crate::{
+    Error, Result, System, atomic_number,
+    neighbors::{PairOrder, Range},
+};
 use std::f64::consts::PI;
 
 pub(crate) struct Prepared<N = Network> {
@@ -194,7 +197,7 @@ impl<N> Prepared<N> {
 }
 
 impl<N: Sync> Range for Prepared<N> {
-    const HALF: bool = false;
+    const ORDER: PairOrder = PairOrder::Directed;
     fn minimum(&self) -> f64 {
         self.pairs
             .iter()

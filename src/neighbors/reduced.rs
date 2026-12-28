@@ -23,15 +23,42 @@ fn shift(index: Index, axis: usize) -> i128 {
         .sum()
 }
 
-struct Shell<const HALF: bool> {
+struct Shell<const HALF: bool, const IMAGE: bool = false> {
     variable: bool,
     wide: bool,
+    #[cfg(target_arch = "x86_64")]
+    pairs: Option<(Vec<usize>, PairTable)>,
 }
 
-impl<const H: bool> Range for Shell<H> {
-    const HALF: bool = H;
+impl<const H: bool, const I: bool> Shell<H, I> {
+    fn new(variable: bool, wide: bool, _n: usize) -> Self {
+        Self {
+            variable,
+            wide,
+            #[cfg(target_arch = "x86_64")]
+            pairs: (variable && wide).then(|| {
+                let width = [3, 9, 18][_n % 3];
+                let table = PairTable::new(width, |k| {
+                    let smaller = (k / width + k % width) % 3 == 1;
+                    [(5. - f64::from(smaller)) * K - 0.5, 3. * K]
+                })
+                .unwrap();
+                ((0.._n).map(|i| i % width).collect(), table)
+            }),
+        }
+    }
+}
+
+impl<const H: bool, const I: bool> Range for Shell<H, I> {
+    const ORDER: PairOrder = if I {
+        PairOrder::ByImage
+    } else if H {
+        PairOrder::ByOwner
+    } else {
+        PairOrder::Directed
+    };
     fn maximum(&self) -> f64 {
-        debug_assert!(!(H && self.wide));
+        debug_assert!(!(H && self.wide && (!I || self.variable)));
         5. * K - 0.5
     }
     fn cutoff(&self, i: usize, j: usize) -> f64 {
@@ -39,7 +66,7 @@ impl<const H: bool> Range for Shell<H> {
         self.maximum() - f64::from(smaller) * K
     }
     #[cfg(target_arch = "x86_64")]
-    fn uniform_avx(&self) -> Option<crate::avx512::Avx512> {
+    fn search_cpu(&self) -> Option<crate::avx512::Avx512> {
         if self.wide {
             crate::avx512::Avx512::detect()
         } else {
@@ -47,8 +74,12 @@ impl<const H: bool> Range for Shell<H> {
         }
     }
     #[cfg(target_arch = "x86_64")]
-    fn grouping_cutoff(&self) -> Option<f64> {
-        Some(3. * K)
+    fn grouping(&self) -> Grouping<'_> {
+        match &self.pairs {
+            None if H => Grouping::None,
+            None => Grouping::Uniform(3. * K, &[]),
+            Some((types, table)) => Grouping::Pairs(types, table),
+        }
     }
 }
 
@@ -103,7 +134,68 @@ fn check(list: &Neighbors, expected: &Images, half: bool) {
             }
         }
     }
-    assert_eq!(&found, expected);
+    assert!(
+        &found == expected,
+        "first mismatched image: {:?}",
+        found.symmetric_difference(expected).next()
+    );
+}
+
+// Optional real model and controlled cutoff cases from check_cutoffs.py.
+// Compare the entire directed set, including self images and ghost owners.
+pub(super) fn check_model_images(root: &std::path::Path) {
+    let mut list = Neighbors::default();
+    let mut builder = Builder::default();
+    let models = std::fs::read_dir(root.join("nep")).unwrap();
+    let mut checked = 0;
+    for model in models {
+        let path = model.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let model = crate::Nep4::read(path.join("nep.txt")).unwrap();
+        let s = crate::System::read_xyz(path.join("model.xyz")).unwrap();
+        for workers in [1, 4] {
+            let file = root.join("images").join(format!("{name}-{workers}"));
+            let data = std::fs::read_to_string(file).unwrap();
+            let mut rows = data.lines();
+            let (skin, width) = rows.next().unwrap().split_once(' ').unwrap();
+            let skin = skin.parse().unwrap();
+            assert_eq!(width.parse::<usize>().unwrap(), workers);
+            let mut expected = Images::new();
+            for row in rows {
+                let mut fields = row.split_ascii_whitespace();
+                let mut owner = || fields.next().unwrap().parse::<usize>().unwrap();
+                let (i, j) = (owner(), owner());
+                let shift = std::array::from_fn(|_| fields.next().unwrap().parse().unwrap());
+                assert!(expected.insert((i, j, shift)));
+                assert!(fields.next().is_none());
+            }
+            let mut team = Team::new(workers).unwrap();
+            let prepared = crate::nep::Prepared::new(&model, &s).unwrap();
+            list.rebuild(
+                &mut builder,
+                &mut team,
+                &s.cell,
+                &s.positions,
+                &prepared,
+                skin,
+            )
+            .unwrap();
+            check(&list, &expected, false);
+            list.compact(&mut builder);
+            check(&list, &expected, false);
+            #[cfg(target_arch = "x86_64")]
+            if let Some(cpu) = crate::avx512::Avx512::detect() {
+                let wide = crate::nep::Wide::new(prepared, cpu);
+                list.rebuild(&mut builder, &mut team, &s.cell, &s.positions, &wide, skin)
+                    .unwrap();
+                check(&list, &expected, false);
+                list.compact(&mut builder);
+                check(&list, &expected, false);
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
 }
 
 #[test]
@@ -156,17 +248,29 @@ fn exact_image_sets_under_integer_shear() {
         let skin = [0.5_f64.next_down(), 0.5, 0.5_f64.next_up()][(t + t / 3) % 3];
         for (half, variable, wide) in [
             (true, false, false),
+            (true, false, true),
             (false, true, false),
             (false, false, true),
+            (false, true, true),
         ] {
             let expected = enumerate(&near, &offsets, shear, skin, variable);
-            if half {
+            if half && wide {
                 list.rebuild(
                     &mut builder,
                     &mut team,
                     &cell,
                     &points,
-                    &Shell::<true> { variable, wide },
+                    &Shell::<true, true>::new(variable, wide, points.len()),
+                    skin,
+                )
+                .unwrap();
+            } else if half {
+                list.rebuild(
+                    &mut builder,
+                    &mut team,
+                    &cell,
+                    &points,
+                    &Shell::<true>::new(variable, wide, points.len()),
                     skin,
                 )
                 .unwrap();
@@ -176,7 +280,7 @@ fn exact_image_sets_under_integer_shear() {
                     &mut team,
                     &cell,
                     &points,
-                    &Shell::<false> { variable, wide },
+                    &Shell::<false>::new(variable, wide, points.len()),
                     skin,
                 )
                 .unwrap();

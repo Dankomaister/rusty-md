@@ -53,9 +53,11 @@ class Protocol:
         self.identity = {"flat-svr": "svr", "flat-nhc": "carbon"}.get(name, name)
         self.insertions = steps // (500 if name == "growth" else 5) if deposition else 0
         self.deletions = steps // 1000 if name == "growth" else self.insertions
+        if name == "exchange":
+            self.insertions = self.deletions = steps // 10
         self.key = f"{name}.{mode}"
 
-    def script(self):
+    def setup(self):
         def quote(p):
             return '"' + str(p).replace('\\', '\\\\').replace('"', '\\"') + '"'
 
@@ -88,6 +90,10 @@ class Protocol:
         elif self.name == "stress":
             lines += ["modify insert C at 2 2 25 A every 5 steps",
                       "modify delete id last_id every 5 steps"]
+        return lines
+
+    def script(self):
+        lines = self.setup()
         if self.mode in {"thermo", "analysis"}:
             lines.append("compute value total as energy every 100 steps")
         if self.mode in {"analysis", "io"}:
@@ -105,6 +111,8 @@ class Protocol:
         return "\n".join(lines) + "\n"
 
     def count(self, i):
+        if self.name == "exchange":
+            return self.initial - (i // 5) % 2
         return self.initial + (i // 500 - i // 1000 if self.name == "growth" else 0)
 
     def verify_files(self, root, state, checks, key, build, compare_msd):

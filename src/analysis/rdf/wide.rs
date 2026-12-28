@@ -1,14 +1,43 @@
 //! AVX-512 classification with exact edge replay. Histogram increments
-//! stay scalar: distinct lanes often hit the same bin in a crystalline solid.
+//! stay scalar because several lanes can hit the same bin.
 use super::*;
 use crate::avx512::{Avx512, V, gather};
 use std::arch::x86_64::*;
 
+// Scatter cannot count repeated bins. Compact several packets into a
+// short stream, then increment in order without a variable trip count
+// or a scan of the active mask for every packet.
+struct Batch<'a> {
+    counts: &'a mut [u64],
+    // Eight cache lines of pending indices, independent of resolution.
+    bins: [u32; 128],
+    used: usize,
+}
+
+impl<'a> Batch<'a> {
+    fn new(counts: &'a mut [u64]) -> Self {
+        Self {
+            counts,
+            bins: [0; 128],
+            used: 0,
+        }
+    }
+
+    fn flush(&mut self) {
+        for &bin in &self.bins[..self.used] {
+            if let Some(n) = self.counts.get_mut(bin as usize) {
+                *n += 1;
+            }
+        }
+        self.used = 0;
+    }
+}
+
 #[inline]
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma,popcnt")]
 fn packet(
     shells: &Shells,
-    counts: &mut [u64],
+    batch: &mut Batch<'_>,
     [x, y, z]: [V; 3],
     mut active: u8,
     exact: impl Fn(usize) -> usize,
@@ -27,29 +56,38 @@ fn packet(
     let offset = _mm512_sub_pd(scaled, _mm512_cvtepu32_pd(bin));
     let distance = _mm512_abs_pd(_mm512_sub_pd(offset, v(0.5)));
     let certain = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(distance, v(shells.interior));
-    // SAFETY: eight u32 lanes have the same size and order as __m256i.
-    let bins = unsafe { std::mem::transmute::<__m256i, [u32; 8]>(bin) };
-    let mut interior = active & certain;
-    while interior != 0 {
-        let lane = interior.trailing_zeros() as usize;
-        interior &= interior - 1;
-        if let Some(n) = counts.get_mut(bins[lane] as usize) {
-            *n += 1;
-        }
+    let interior = active & certain;
+    debug_assert!(batch.used <= batch.bins.len() - 8);
+    // SAFETY: each call starts with room for at least eight lanes.
+    unsafe {
+        _mm256_mask_compressstoreu_epi32(
+            batch.bins.as_mut_ptr().add(batch.used).cast(),
+            interior,
+            bin,
+        );
+    }
+    batch.used += interior.count_ones() as usize;
+    if batch.used > batch.bins.len() - 8 {
+        batch.flush();
     }
     active &= !certain;
     while active != 0 {
         let lane = active.trailing_zeros() as usize;
         active &= active - 1;
-        if let Some(n) = counts.get_mut(exact(lane)) {
+        if let Some(n) = batch.counts.get_mut(exact(lane)) {
             *n += 1;
         }
     }
 }
 
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-pub(super) fn histogram(_: Avx512, rows: &Rows<'_>, part: &mut Part) {
-    for i in part.rows.clone() {
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma,popcnt")]
+pub(super) fn histogram<const REAL: bool, const BY_IMAGE: bool>(
+    _: Avx512,
+    rows: &Rows<'_>,
+    part: &mut Part,
+) {
+    let mut batch = Batch::new(&mut part.counts);
+    for i in part.rows.clone().chain(part.end_rows.clone()) {
         if rows.mask.is_some_and(|m| m[i] == 0) {
             continue;
         }
@@ -58,11 +96,11 @@ pub(super) fn histogram(_: Avx512, rows: &Rows<'_>, part: &mut Part) {
         let center = [x, y, z].map(|p| _mm512_set1_pd(p));
         for edges in packets {
             let ids = edges.map(|edge| edge & ID_MASK);
-            let owners = ids.map(|j| rows.list.owners[j as usize] as u64);
+            let owners = ids.map(|j| rows.owner::<REAL>(j as usize) as u64);
             // SAFETY: eight u64 lanes have the same size and order as __m512i.
             let packed = unsafe { std::mem::transmute::<[u64; 8], __m512i>(owners) };
             let current = _mm512_set1_epi64(i as i64);
-            let mut active = if rows.half {
+            let mut active = if BY_IMAGE {
                 _mm512_cmpneq_epi64_mask(packed, current)
             } else {
                 _mm512_cmpgt_epi64_mask(packed, current)
@@ -81,20 +119,36 @@ pub(super) fn histogram(_: Avx512, rows: &Rows<'_>, part: &mut Part) {
             // optional ordering tags removed. The caller checked the ISA.
             let q = unsafe { gather(rows.coords, &ids) };
             let d = std::array::from_fn(|a| _mm512_sub_pd(q[a], center[a]));
-            packet(&rows.shells, &mut part.counts, d, active, |lane| {
+            packet(&rows.shells, &mut batch, d, active, |lane| {
                 rows.exact(i, ids[lane] as usize)
             });
         }
-        rows.scalar(&mut part.counts, i, tail);
+        rows.scalar::<REAL, BY_IMAGE>(batch.counts, i, tail, |j| {
+            rows.mask.is_none_or(|m| m[j] != 0)
+        });
     }
+    batch.flush();
+}
+
+// Extract just the uncertain lane off the hot path. Passing the shift
+// vectors intact also keeps their stack slots aligned across codegen units.
+#[inline(never)]
+#[cold]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma,popcnt")]
+fn exact_image(search: &Slabs<'_>, first: usize, j: usize, lane: usize, shift: [V; 3]) -> usize {
+    search.exact(
+        first + lane,
+        j,
+        shift.map(|x| crate::avx512::lanes(x)[lane]),
+    )
 }
 
 // Walk eight centers at once. Each lane starts at its own first possible
 // periodic image. Offsets and upper bounds are exactly representable here.
 // This covers tilted and left-handed lattices without materializing images.
-#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma,popcnt")]
 pub(super) fn slabs(_: Avx512, search: &Slabs<'_>, part: &mut Part) {
-    use crate::avx512::{lanes, vector};
+    use crate::avx512::vector;
     let v = _mm512_set1_pd;
     let h = search.s.cell.vectors();
     let translate = |d: [V; 3], k: V, axis: usize| -> [V; 3] {
@@ -103,6 +157,7 @@ pub(super) fn slabs(_: Avx512, search: &Slabs<'_>, part: &mut Part) {
     let floor = |x| _mm512_roundscale_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(x);
     let lt = |x, y| _mm512_cmp_pd_mask::<_CMP_LT_OQ>(x, y);
     let inc = |x| _mm512_add_pd(x, v(1.));
+    let mut batch = Batch::new(&mut part.counts);
     for first in part.rows.clone().step_by(8) {
         let end = (first + 8).min(part.rows.end);
         let mut centers = 0u8;
@@ -155,8 +210,8 @@ pub(super) fn slabs(_: Avx512, search: &Slabs<'_>, part: &mut Part) {
                     while live_b & lt(c, stop_c) != 0 {
                         let active = live_b & lt(c, stop_c);
                         let delta = translate(db, c, 2);
-                        packet(&search.shells, &mut part.counts, delta, active, |lane| {
-                            search.exact(first + lane, j, [a, b, c].map(|x| lanes(x)[lane]))
+                        packet(&search.shells, &mut batch, delta, active, |lane| {
+                            exact_image(search, first, j, lane, [a, b, c])
                         });
                         c = inc(c);
                     }
@@ -166,4 +221,5 @@ pub(super) fn slabs(_: Avx512, search: &Slabs<'_>, part: &mut Part) {
             }
         }
     }
+    batch.flush();
 }

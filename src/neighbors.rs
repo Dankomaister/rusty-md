@@ -6,10 +6,26 @@ use crate::{Cell, Result, Vec3, invalid, team::Team};
 
 mod components;
 #[cfg(target_arch = "x86_64")]
+mod packets;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use packets::{Grouping, PairTable};
+#[cfg(target_arch = "x86_64")]
 mod wrapping;
+
+/// Which orientation of (i, j, n) and (j, i, -n) to store. The image
+/// index n is relative to the primary positions after wrapping.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PairOrder {
+    Directed,
+    /// Compare owners, then translations for an atom's own replicas.
+    ByOwner,
+    /// Compare translations, then owners inside the primary cell.
+    ByImage,
+}
+
 pub(crate) trait Range: Sync {
-    /// A half list retains exactly one representative of (i,j,n) ~ (j,i,-n).
-    const HALF: bool;
+    const ORDER: PairOrder;
+    const HALF: bool = !matches!(Self::ORDER, PairOrder::Directed);
     /// On sparse pair lists, batch edges across centers up to this
     /// mean number of edges per nonempty row. Zero keeps whole rows.
     const SHORT_ROW_LIMIT: usize = 0;
@@ -19,14 +35,13 @@ pub(crate) trait Range: Sync {
         0.
     }
     #[cfg(target_arch = "x86_64")]
-    fn uniform_avx(&self) -> Option<crate::avx512::Avx512> {
+    fn search_cpu(&self) -> Option<crate::avx512::Avx512> {
         None
     }
-    /// An optional second, uniform radius used only to order the list.
-    /// Returned only for kernels which consume grouped rows.
+    /// Only grouped kernels consume the two shell bits in a packed ID.
     #[cfg(target_arch = "x86_64")]
-    fn grouping_cutoff(&self) -> Option<f64> {
-        None
+    fn grouping(&self) -> Grouping<'_> {
+        Grouping::None
     }
     fn cutoff(&self, i: usize, j: usize) -> f64;
 }
@@ -44,17 +59,20 @@ impl From<Vec3> for Point {
     }
 }
 
-// Grid::new keeps packed indices below 2^27. The two high bits of a
-// grouped edge distinguish the angular sphere, its skin, any remaining
-// outer sphere and the rest of the buffer, in that order.
+// Grid::new keeps packed indices below 2^27. The next two bits distinguish
+// the angular sphere, its skin, any remaining outer sphere and the rest
+// of the buffer. Up to eight packed species fit in the top three bits.
 // Contact and worker-local arrays always contain bare point IDs.
-const GROUP_SHIFT: u32 = 30;
+const GROUP_SHIFT: u32 = 27;
 pub(crate) const ID_MASK: u32 = (1 << GROUP_SHIFT) - 1;
 
 /// Real and ghost positions share a compact index. Padding the fourth
 /// slot permits a single 256-bit load for each neighbor's coordinates.
 #[derive(Default)]
 pub(crate) struct Neighbors {
+    // Keep the diagnostic with the list so discarded trials cannot replace it.
+    #[cfg(feature = "profile-workers")]
+    pub wrapping: std::time::Duration,
     pub coords: Vec<Point>,
     pub owners: Vec<usize>,
     edges: Vec<u32>,
@@ -160,7 +178,14 @@ impl Neighbors {
         positions: &[Vec3],
         temp: &'a mut Vec<Point>,
     ) -> &'a [Point] {
-        if !self.local {
+        // Global points of a worker-local list remain at build positions.
+        // On an observation at those positions (including a fresh edit),
+        // borrow them directly. A moved system normally differs immediately.
+        fn bytes(v: &[Vec3]) -> &[u8] {
+            // SAFETY: Vec3 is an array of three initialized, unpadded f64s.
+            unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) }
+        }
+        if !self.local || bytes(positions) == bytes(&self.reference) {
             return &self.coords;
         }
         temp.resize(self.coords.len(), Point([0.; 4]));
@@ -272,13 +297,18 @@ impl Neighbors {
 
     #[cfg(target_arch = "x86_64")]
     #[cold]
-    fn borderline(&self, i: usize, ids: &[u32], mut near: u8, cutoff: f64, skin: f64) -> u8 {
+    fn borderline(&self, i: usize, ids: &[u32], mut near: u8, cutoff: [f64; 8], skin: f64) -> u8 {
         let mut mask = 0;
         while near != 0 {
             let lane = near.trailing_zeros() as usize;
             near &= near - 1;
-            let (order, _) =
-                self.exact_distance(&self.reference, i, ids[lane] as usize, cutoff, skin);
+            let (order, _) = self.exact_distance(
+                &self.reference,
+                i,
+                (ids[lane] & ID_MASK) as usize,
+                cutoff[lane],
+                skin,
+            );
             if !order.is_gt() {
                 mask |= 1 << lane;
             }
@@ -316,13 +346,14 @@ impl Neighbors {
         #[cfg(feature = "profile-workers")]
         {
             builder.profile = crate::Profile::default();
+            self.wrapping = std::time::Duration::ZERO;
         }
         start_clock!(binning);
         let radius = model.maximum() + skin;
         let n = positions.len();
         let grid = Grid::new(cell, radius, positions)?;
         #[cfg(target_arch = "x86_64")]
-        let wide = model.uniform_avx();
+        let wide = model.search_cpu();
         let mut rebase = false;
         self.live.clear();
         self.contacts.clear();
@@ -344,7 +375,7 @@ impl Neighbors {
         let local_extent = if let Some(lo) = grid.direct {
             self.images.fill([0.; 3]);
             self.shifts.fill(Point([0.; 4]));
-            if P::HALF {
+            if P::ORDER == PairOrder::ByOwner {
                 packed.positive.resize(n, false);
             }
             for (dst, &p) in self.coords.iter_mut().zip(positions) {
@@ -358,6 +389,7 @@ impl Neighbors {
             }
             0.
         } else {
+            start_clock!(wrapping);
             packed.wrapped.resize(n, [0.; 3]);
             #[cfg(not(target_arch = "x86_64"))]
             let first = 0;
@@ -401,6 +433,7 @@ impl Neighbors {
                 insert(grid.home(unit));
             }
 
+            charge!(self.wrapping, wrapping);
             // Resolve the large translations before creating any ghosts.
             // All replicas of an owner share that one rounded position.
             let local_extent = if rebase {
@@ -414,7 +447,7 @@ impl Neighbors {
             } else {
                 0.
             };
-            if P::HALF {
+            if P::ORDER == PairOrder::ByOwner {
                 packed.positive.resize(n, false);
             }
             // An image can contribute only inside all three reciprocal slabs
@@ -432,13 +465,24 @@ impl Neighbors {
                 // Both slab faces are inclusive. The grid bounds let the
                 // loops use one-past-the-end indices without overflow.
                 let primary = self.images[i];
-                for x in low[0]..high[0] + 1 {
+                // In image order keep only lexicographically positive
+                // translations. The opposite pair is seen when the other
+                // atom is the center. Skip whole planes and lines.
+                let one_side = P::ORDER == PairOrder::ByImage;
+                let x0 = if one_side { 0 } else { low[0] };
+                for x in x0..high[0] + 1 {
                     let bx = grid.ghost(0, unit[0] + x as f64);
-                    for y in low[1]..high[1] + 1 {
+                    let y0 = if one_side && x == 0 { 0 } else { low[1] };
+                    for y in y0..high[1] + 1 {
                         let by = grid.ghost(1, unit[1] + y as f64);
                         let base = grid.index([bx, by, 0]);
-                        for z in low[2]..high[2] + 1 {
-                            if [x, y, z] == [0; 3] {
+                        let z0 = if one_side && x == 0 && y == 0 {
+                            1
+                        } else {
+                            low[2]
+                        };
+                        for z in z0..high[2] + 1 {
+                            if !one_side && [x, y, z] == [0; 3] {
                                 continue;
                             }
                             let shift = [x as f64, y as f64, z as f64];
@@ -457,7 +501,7 @@ impl Neighbors {
                             } else {
                                 self.push(cell, i, image, p);
                             }
-                            if P::HALF {
+                            if P::ORDER == PairOrder::ByOwner {
                                 packed.positive.push([x, y, z] > [0; 3]);
                             }
                             insert(bin);
@@ -514,6 +558,10 @@ impl Neighbors {
         charge!(builder.profile.binning, binning);
         start_clock!(packing);
         packed.pack::<P>(self);
+        #[cfg(target_arch = "x86_64")]
+        let grouping = wide.map_or(Grouping::None, |_| model.grouping());
+        #[cfg(target_arch = "x86_64")]
+        packed.pack_types(self, grouping);
         charge!(builder.profile.packing, packing);
         start_clock!(search);
         // A mean population across all bins severely underestimates
@@ -523,10 +571,8 @@ impl Neighbors {
         #[cfg(target_arch = "x86_64")]
         let vector = wide.is_some();
         #[cfg(target_arch = "x86_64")]
-        let grouping = wide.and_then(|_| model.grouping_cutoff());
-        #[cfg(target_arch = "x86_64")]
         {
-            self.grouped = grouping.is_some();
+            self.grouped = !matches!(grouping, Grouping::None);
         }
         #[cfg(not(target_arch = "x86_64"))]
         let vector = false;
@@ -572,28 +618,7 @@ impl Neighbors {
             part.offsets.clear();
             #[cfg(target_arch = "x86_64")]
             if let Some(cpu) = wide {
-                // SAFETY: the capability is returned only by checked kernels.
-                unsafe {
-                    if let Some(inner) = grouping {
-                        packed.search_wide::<true>(
-                            self,
-                            &grid,
-                            [model.maximum(), inner],
-                            skin,
-                            cpu,
-                            part,
-                        );
-                    } else {
-                        packed.search_wide::<false>(
-                            self,
-                            &grid,
-                            [model.maximum(), 0.],
-                            skin,
-                            cpu,
-                            part,
-                        );
-                    }
-                }
+                packed.search_wide(self, &grid, model, skin, (cpu, grouping), part);
                 return;
             }
             packed.search(self, &grid, model, skin, part);
@@ -1139,7 +1164,7 @@ impl Block {
         while bits != 0 {
             let lane = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            self.contacts.push((i as u32, ids[lane]));
+            self.contacts.push((i as u32, ids[lane] & ID_MASK));
         }
     }
 }
@@ -1181,7 +1206,7 @@ impl Bins {
         self.y.resize(padded, 0.);
         self.z.resize(padded, 0.);
         self.id.resize(padded, 0);
-        if P::HALF {
+        if P::ORDER == PairOrder::ByOwner {
             self.order.resize(padded, 0);
         }
         for (i, &bin) in self.bin.iter().enumerate().rev() {
@@ -1191,7 +1216,7 @@ impl Bins {
             self.y[k] = list.coords[i].0[1];
             self.z[k] = list.coords[i].0[2];
             self.id[k] = i as u32;
-            if P::HALF {
+            if P::ORDER == PairOrder::ByOwner {
                 // One comparison against twice the center index selects
                 // all j > i and just the positive translations for j == i.
                 // Real and image IDs are below the 2^27 packing bound.
@@ -1226,17 +1251,18 @@ impl Bins {
                         let d = [x1[lane] - x, y1[lane] - y, z1[lane] - z];
                         dot(d, d)
                     });
-                    let order = if P::HALF {
+                    let order = if P::ORDER == PairOrder::ByOwner {
                         &self.order[k..k + WIDTH]
                     } else {
                         &self.id[k..k + WIDTH]
                     };
                     let mut mask = 0u32;
                     for lane in 0..WIDTH {
-                        let live = if P::HALF {
-                            order[lane] > 2 * i as u32
-                        } else {
-                            order[lane] != i as u32
+                        let live = match P::ORDER {
+                            PairOrder::Directed => order[lane] != i as u32,
+                            PairOrder::ByOwner => order[lane] > 2 * i as u32,
+                            // Positive replicas follow all primary IDs.
+                            PairOrder::ByImage => order[lane] > i as u32,
                         };
                         mask |= u32::from(live & (norms[lane] <= upper)) << lane;
                     }
@@ -1268,109 +1294,6 @@ impl Bins {
                             part.contacts.push((i as u32, id as u32));
                         }
                     }
-                }
-            }
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx512f,avx512dq,avx512vl,fma,popcnt")]
-    fn search_wide<const GROUP: bool>(
-        &self,
-        list: &Neighbors,
-        grid: &Grid,
-        [cutoff, inner]: [f64; 2],
-        skin: f64,
-        _cpu: crate::avx512::Avx512,
-        part: &mut Block,
-    ) {
-        use std::arch::x86_64::*;
-        let max2 = _mm512_set1_pd((cutoff + skin).powi(2));
-        let inner2 = _mm512_set1_pd(inner * inner);
-        let outer2 = _mm512_set1_pd(cutoff * cutoff);
-        // Includes every packet which could enter the inner cutoff
-        // before any atom moves more than half the skin. This bounds
-        // scratch storage only. Physical radii are tested on every step.
-        let shell2 = _mm512_set1_pd((inner + skin).powi(2) + list.distance_guard);
-        for i in part.rows.clone() {
-            part.offsets.push(part.edges.len());
-            let x = _mm512_set1_pd(list.coords[i].0[0]);
-            let y = _mm512_set1_pd(list.coords[i].0[1]);
-            let z = _mm512_set1_pd(list.coords[i].0[2]);
-            let exclude = _mm256_set1_epi32(i as i32);
-            for bin in grid.stencil(self.bin[i]) {
-                let from = self.offsets[bin];
-                let end = self.offsets[bin + 3];
-                part.edges.reserve(end - from);
-                let mut n = part.edges.len();
-                for k in (from..end).step_by(8) {
-                    // SAFETY: k is below total and each packed array has
-                    // at least seven extra readable elements. Stores include only
-                    // the live lanes of this range, whose maximum output
-                    // length was reserved above.
-                    unsafe {
-                        let dx = _mm512_sub_pd(_mm512_loadu_pd(self.x.as_ptr().add(k)), x);
-                        let dy = _mm512_sub_pd(_mm512_loadu_pd(self.y.as_ptr().add(k)), y);
-                        let dz = _mm512_sub_pd(_mm512_loadu_pd(self.z.as_ptr().add(k)), z);
-                        let ids = _mm256_loadu_si256(self.id.as_ptr().add(k).cast());
-                        let d2 = _mm512_add_pd(
-                            _mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)),
-                            _mm512_mul_pd(dz, dz),
-                        );
-                        let live = ((1u16 << ((end - k).min(8))) - 1) as u8;
-                        let eligible = live & _mm256_cmpneq_epi32_mask(ids, exclude);
-                        let mut mask = eligible & _mm512_cmp_pd_mask::<_CMP_LE_OQ>(d2, max2);
-                        let near = eligible
-                            & _mm512_cmp_pd_mask::<_CMP_LE_OQ>(
-                                _mm512_abs_pd(_mm512_sub_pd(d2, max2)),
-                                _mm512_set1_pd(list.distance_guard),
-                            );
-                        let close = eligible
-                            & _mm512_cmp_pd_mask::<_CMP_LE_OQ>(
-                                d2,
-                                _mm512_set1_pd(list.contact_limit2),
-                            );
-                        // Keep both exceptional masks off the common
-                        // compress-store path. In particular Vec growth
-                        // while recording a contact must stay cold.
-                        if (near | close) != 0 {
-                            if near != 0 {
-                                mask = (mask & !near)
-                                    | list.borderline(i, &self.id[k..], near, cutoff, skin);
-                            }
-                            if close != 0 {
-                                part.record_contacts(i, &self.id[k..], close & mask);
-                            }
-                        }
-                        let ids = if GROUP {
-                            let middle = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(d2, inner2);
-                            let outer = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(d2, shell2);
-                            let bits = |m| _mm256_maskz_set1_epi32(m, 1 << GROUP_SHIFT);
-                            // If the two skins overlap, the angular
-                            // class takes precedence for scratch sizing.
-                            let far = outer & _mm512_cmp_pd_mask::<_CMP_GT_OQ>(d2, outer2);
-                            _mm256_or_si256(
-                                ids,
-                                _mm256_add_epi32(
-                                    bits(middle),
-                                    _mm256_add_epi32(bits(outer), bits(far)),
-                                ),
-                            )
-                        } else {
-                            ids
-                        };
-                        _mm256_mask_compressstoreu_epi32(
-                            part.edges.as_mut_ptr().add(n).cast(),
-                            mask,
-                            ids,
-                        );
-                        n += mask.count_ones() as usize;
-                    }
-                }
-                // SAFETY: the masked compress stores initialize exactly
-                // n - old_len consecutive u32 values inside the allocation.
-                unsafe {
-                    part.edges.set_len(n);
                 }
             }
         }

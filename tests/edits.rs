@@ -191,6 +191,21 @@ fn new_species_can_need_more_counters_without_more_neighbor_packets() {
 #[test]
 fn grow_the_entire_zbl_model_then_reintroduce_elements_in_reverse() {
     let model = Nep4::read(common::model("YC")).unwrap();
+    cycle_elements(model);
+}
+
+#[test]
+fn unequal_ranges_follow_trial_rollback_and_changes_in_packed_width() {
+    // Cross the eight-species boundary in both the trial and committed
+    // evaluator. A short descriptor range leaves ZBL as the outer limit.
+    let text = include_str!("fixtures/synthetic/nep/YC/nep.txt").replace(
+        "cutoff 7 4",
+        "cutoff 1.5 1 4 5 5 2 7 3 6 3.5 4 3 6 5 5 4 6 2 5 3",
+    );
+    cycle_elements(text.parse().unwrap());
+}
+
+fn cycle_elements(model: Nep4) {
     let elements = model.species();
     let count = elements.len();
     let law = Potential::Nep4(model.clone());
@@ -220,7 +235,7 @@ fn grow_the_entire_zbl_model_then_reintroduce_elements_in_reverse() {
         for reverse in [false, true] {
             for index in 1..count {
                 let i = if reverse { count - index } else { index };
-                if !reverse && i.is_multiple_of(10) {
+                if !reverse && (matches!(i, 1 | 8) || i.is_multiple_of(10)) {
                     let before = md.forces().to_vec();
                     assert_eq!(md.trial(Edit::Insert(atom(i)), |_| false).unwrap(), None);
                     assert_eq!(before, md.forces());
@@ -276,6 +291,8 @@ fn invalid_and_rejected_trials_leave_the_next_segment_unchanged() {
                 reference.advance(7).unwrap();
                 md.advance(7).unwrap();
                 let stats = md.statistics();
+                #[cfg(feature = "profile-workers")]
+                let wrapping = md.last_wrapping_time();
                 let atom = Atom::new(names[1], [24., r, 0.]).unwrap();
                 let mut calls = 0;
                 assert_eq!(
@@ -304,6 +321,11 @@ fn invalid_and_rejected_trials_leave_the_next_segment_unchanged() {
                     assert!(md.insert(Atom::new("Au", [0., r, 0.]).unwrap()).is_err());
                 }
                 assert_eq!(md.statistics(), stats);
+                #[cfg(feature = "profile-workers")]
+                {
+                    assert_eq!(md.last_wrapping_time(), wrapping);
+                    assert!(wrapping <= stats.profile.binning);
+                }
                 for steps in [0, 1, 2, 17] {
                     md.advance(steps).unwrap();
                     reference.advance(steps).unwrap();

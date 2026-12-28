@@ -3,16 +3,16 @@
 use crate::{
     avx512::{Avx512, exp},
     force::{Accumulator, Kernel},
-    neighbors::{Neighbors, PairImages, Range},
+    neighbors::{Neighbors, PairImages, PairOrder, Range},
     pair::{Law, Lj, Morse, finish_borderline},
 };
 use std::arch::x86_64::*;
 
 pub(crate) struct Wide<L>(pub L, pub Avx512);
 impl<L: Law> Range for Wide<L> {
-    const HALF: bool = false;
+    const ORDER: PairOrder = PairOrder::Directed;
     const SHORT_ROW_LIMIT: usize = 2;
-    fn uniform_avx(&self) -> Option<Avx512> {
+    fn search_cpu(&self) -> Option<Avx512> {
         Some(self.1)
     }
     fn minimum(&self) -> f64 {

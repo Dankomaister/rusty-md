@@ -292,6 +292,8 @@ trait Program: Send {
     fn reverse_chain(&mut self) -> [[f64; 4]; 2];
     #[cfg(feature = "profile-workers")]
     fn worker_profiles(&self) -> &[crate::WorkerProfile];
+    #[cfg(feature = "profile-workers")]
+    fn last_wrapping_time(&self) -> std::time::Duration;
     fn run(
         &mut self,
         state: &mut State,
@@ -606,6 +608,13 @@ impl Simulation {
     pub fn worker_profiles(&self) -> &[crate::WorkerProfile] {
         &self.profiles
     }
+    /// Time spent wrapping atoms and assigning home bins when building the
+    /// current MD neighbor list. Included in [`crate::Profile::binning`].
+    /// Zero for a direct Cartesian build. Unchanged when reusing the list.
+    #[cfg(feature = "profile-workers")]
+    pub fn last_wrapping_time(&self) -> std::time::Duration {
+        self.program.borrow().last_wrapping_time()
+    }
     #[cfg(feature = "profile-workers")]
     fn update_profiles(&mut self) {
         self.profiles.clear();
@@ -750,6 +759,10 @@ impl<K: Kernel> Program for Verlet<K> {
     #[cfg(feature = "profile-workers")]
     fn worker_profiles(&self) -> &[crate::WorkerProfile] {
         &self.evaluator.workers
+    }
+    #[cfg(feature = "profile-workers")]
+    fn last_wrapping_time(&self) -> std::time::Duration {
+        self.evaluator.list.wrapping
     }
 
     fn run(

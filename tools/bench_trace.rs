@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 pub(super) struct Trace {
     file: BufWriter<File>,
-    steps: Vec<(Duration, Statistics)>,
+    steps: Vec<(Duration, Statistics, Duration)>,
     assignments: Vec<WorkerProfile>,
     width: usize,
 }
@@ -52,7 +52,7 @@ impl Trace {
                 write!(file, ",{field}{i}")?;
             }
         }
-        writeln!(file)?;
+        writeln!(file, ",wrapping")?;
         Ok(Some(Self {
             file,
             steps: vec![Default::default(); steps],
@@ -74,7 +74,7 @@ impl Trace {
             sim.run(1, |frame| {
                 black_box(frame.sample);
             })?;
-            *step = (start.elapsed(), sim.statistics());
+            *step = (start.elapsed(), sim.statistics(), sim.last_wrapping_time());
             let workers = sim.worker_profiles();
             assignments[..workers.len()].copy_from_slice(workers);
             assignments[workers.len()..].fill(WorkerProfile::default());
@@ -84,7 +84,7 @@ impl Trace {
 
     pub fn save(&mut self, rep: usize, mut before: Statistics) -> Result<()> {
         let file = &mut self.file;
-        for (&(wall, stats), assignments) in self
+        for (&(wall, stats, wrapping), assignments) in self
             .steps
             .iter()
             .zip(self.assignments.chunks_exact(self.width))
@@ -152,7 +152,13 @@ impl Trace {
                     write!(file, ",{}", d.as_nanos())?;
                 }
             }
-            writeln!(file)?;
+            // Existing columns keep their positions. Charge each list once.
+            let ns = if stats.neighbor_builds != before.neighbor_builds {
+                wrapping.as_nanos()
+            } else {
+                0
+            };
+            writeln!(file, ",{ns}")?;
             before = stats;
         }
         file.flush()?;

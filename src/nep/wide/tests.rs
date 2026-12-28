@@ -1,4 +1,5 @@
 use super::*;
+use crate::geometry::dot;
 use std::f64::consts::PI;
 
 #[test]

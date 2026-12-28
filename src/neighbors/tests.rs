@@ -4,7 +4,11 @@ use std::collections::BTreeSet;
 
 struct TestRange<const HALF: bool>(f64);
 impl<const H: bool> Range for TestRange<H> {
-    const HALF: bool = H;
+    const ORDER: PairOrder = if H {
+        PairOrder::ByOwner
+    } else {
+        PairOrder::Directed
+    };
     const SHORT_ROW_LIMIT: usize = if H { 4 } else { 0 };
     fn maximum(&self) -> f64 {
         self.0
@@ -147,18 +151,23 @@ fn check<const HALF: bool>(cell: Cell, p: &[Vec3], r: f64, skin: f64) {
 
 #[test]
 fn exact_boundary_image_sets_including_self_replicas() {
-    struct Uniform<const HALF: bool>(f64, bool);
-    impl<const H: bool> Range for Uniform<H> {
-        const HALF: bool = H;
+    struct Uniform<const HALF: bool, const IMAGES: bool = false>(f64, bool);
+    impl<const H: bool, const I: bool> Range for Uniform<H, I> {
+        const ORDER: PairOrder = if I {
+            PairOrder::ByImage
+        } else if H {
+            PairOrder::ByOwner
+        } else {
+            PairOrder::Directed
+        };
         fn maximum(&self) -> f64 {
-            debug_assert!(!H || !self.1);
             self.0
         }
         fn cutoff(&self, _: usize, _: usize) -> f64 {
             self.0
         }
         #[cfg(target_arch = "x86_64")]
-        fn uniform_avx(&self) -> Option<crate::avx512::Avx512> {
+        fn search_cpu(&self) -> Option<crate::avx512::Avx512> {
             if self.1 {
                 crate::avx512::Avx512::detect()
             } else {
@@ -211,9 +220,18 @@ fn exact_boundary_image_sets_including_self_replicas() {
                 }
             }
         }
-        for (half, wide) in [(false, false), (true, false), (false, true)] {
+        for (half, wide, images) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
             let mut list = Neighbors::default();
-            if half {
+            if images {
+                list.build(&cell, &p, &Uniform::<true, true>(radius - 0.5, wide), 0.5)
+                    .unwrap();
+            } else if half {
                 list.build(&cell, &p, &Uniform::<true>(radius - 0.5, wide), 0.5)
                     .unwrap();
             } else {
@@ -254,6 +272,9 @@ fn exhaustive_periodic_images() {
         p[1] = [0.4, 0., 0.];
         check::<false>(cell, &p, 4.1, 0.5);
         check::<true>(cell, &p, 4.1, 0.5);
+    }
+    if let Some(root) = std::env::var_os("RMD_CUTOFF_IMAGES") {
+        super::reduced::check_model_images(std::path::Path::new(&root));
     }
 }
 
@@ -381,20 +402,24 @@ fn compressed_rows_match_portable_for_varied_tails() {
     let Some(token) = Avx512::detect() else {
         return;
     };
-    struct Uniform(f64, Option<Avx512>, Option<f64>);
-    impl Range for Uniform {
-        const HALF: bool = false;
+    struct Uniform<const HALF: bool>(f64, Option<Avx512>, Option<f64>);
+    impl<const H: bool> Range for Uniform<H> {
+        const ORDER: PairOrder = if H {
+            PairOrder::ByImage
+        } else {
+            PairOrder::Directed
+        };
         fn maximum(&self) -> f64 {
             self.0
         }
         fn cutoff(&self, _i: usize, _j: usize) -> f64 {
             self.0
         }
-        fn uniform_avx(&self) -> Option<Avx512> {
+        fn search_cpu(&self) -> Option<Avx512> {
             self.1
         }
-        fn grouping_cutoff(&self) -> Option<f64> {
-            self.2
+        fn grouping(&self) -> Grouping<'_> {
+            self.2.map_or(Grouping::None, |r| Grouping::Uniform(r, &[]))
         }
     }
     let mut rng = crate::random::Stream::new(73, 98);
@@ -402,6 +427,8 @@ fn compressed_rows_match_portable_for_varied_tails() {
     let mut team = Team::new(4).unwrap();
     let mut c = Neighbors::default();
     let mut counts = [0; 4];
+    let direct = Cell::orthorhombic([512.; 3]).unwrap();
+    let mut half = Neighbors::default();
     for n in 1..=57 {
         let cell = Cell::new([[8., 0.3, -1.], [2.5, 6.1, 1.3], [2.1, 0., 4.7]]).unwrap();
         let p: Vec<_> = (0..n)
@@ -410,8 +437,9 @@ fn compressed_rows_match_portable_for_varied_tails() {
         for r in [1.1, 4., 7.6] {
             let mut a = Neighbors::default();
             let mut b = Neighbors::default();
-            a.build(&cell, &p, &Uniform(r, None, None), 0.3).unwrap();
-            b.build(&cell, &p, &Uniform(r, Some(token), None), 0.3)
+            a.build(&cell, &p, &Uniform::<false>(r, None, None), 0.3)
+                .unwrap();
+            b.build(&cell, &p, &Uniform::<false>(r, Some(token), None), 0.3)
                 .unwrap();
             assert_eq!(a.offsets, b.offsets);
             assert!(a.edges == b.edges);
@@ -419,7 +447,7 @@ fn compressed_rows_match_portable_for_varied_tails() {
             // Disjoint, overlapping and identical angular and
             // outer skins must leave room for every angular packet.
             for inner in [0.6 * r, r - 0.1, r] {
-                let grouped = Uniform(r, Some(token), Some(inner));
+                let grouped = Uniform::<false>(r, Some(token), Some(inner));
                 c.rebuild(&mut bins, &mut team, &cell, &p, &grouped, 0.3)
                     .unwrap();
                 assert_eq!(a.offsets, c.offsets);
@@ -448,6 +476,23 @@ fn compressed_rows_match_portable_for_varied_tails() {
                         assert!(dot(d, d) <= c.contact_limit2);
                     }
                 }
+            }
+        }
+        // Reuse the same bins and list across changes between real points
+        // and replicas. Half lists must use the right order in either case.
+        for cell in [&direct, &cell, &direct] {
+            let mut reference = Neighbors::default();
+            reference
+                .build(cell, &p, &Uniform::<true>(4., None, None), 0.3)
+                .unwrap();
+            let model = Uniform::<true>(4., Some(token), None);
+            half.rebuild(&mut bins, &mut team, cell, &p, &model, 0.3)
+                .unwrap();
+            assert_eq!(half.offsets, reference.offsets);
+            assert_eq!(half.edges, reference.edges);
+            assert_eq!(half.contacts, reference.contacts);
+            for (ghost, &owner) in half.owners.iter().enumerate().skip(n) {
+                assert!(sub(half.images[ghost], half.images[owner]) > [0.; 3]);
             }
         }
     }
@@ -773,14 +818,14 @@ fn vector_binning_matches_scalar_in_tilted_and_distant_cells() {
     };
     struct R(Option<Avx512>);
     impl Range for R {
-        const HALF: bool = false;
+        const ORDER: PairOrder = PairOrder::Directed;
         fn maximum(&self) -> f64 {
             3.4
         }
         fn cutoff(&self, _: usize, _: usize) -> f64 {
             3.4
         }
-        fn uniform_avx(&self) -> Option<Avx512> {
+        fn search_cpu(&self) -> Option<Avx512> {
             self.0
         }
     }
@@ -1142,6 +1187,113 @@ fn cartesian_stencil_covers_pairs_across_bin_edges() {
                     // for the original stored positions.
                     let y = (x + r).next_down();
                     assert!(bin(y).abs_diff(bin(x)) <= 1);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn nep_pair_shells_match_exhaustive_images_for_both_register_widths() {
+    use crate::{
+        Nep4, System,
+        avx512::Avx512,
+        nep::{Prepared, Wide},
+    };
+    let Some(cpu) = Avx512::detect() else { return };
+    let source = include_str!("../../tests/fixtures/synthetic/nep/YC/nep.txt");
+    // All coordinates and cutoffs are dyadic. Cover an angular maximum,
+    // a ZBL maximum (2 A), and exact skin boundaries. The order of first
+    // use deliberately differs from the order in the file.
+    let limits = [
+        [1.5, 1.],
+        [3., 4.5],
+        [5., 3.],
+        [6., 4.],
+        [5.5, 4.],
+        [4., 3.5],
+        [4., 3.],
+        [6., 2.],
+        [5., 2.5],
+        [4., 4.],
+    ];
+    let fields = limits
+        .iter()
+        .map(|[r, a]| format!("{r} {a}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let model: Nep4 = source
+        .replace("cutoff 7 4", &format!("cutoff {fields}"))
+        .parse()
+        .unwrap();
+    let mut list = Neighbors::default();
+    let mut builder = Builder::default();
+    for width in [3, 10, 8, 9, 2] {
+        let kinds: Vec<_> = (0..21).map(|i| width - 1 - i % width).collect();
+        let species: Vec<_> = kinds.iter().map(|&i| &model.species()[i]).collect();
+        for tilt in [0., 1.] {
+            let cell =
+                Cell::new([[6., 0., 0.], [tilt, 6.5, 0.], [-tilt, 0.5 * tilt, 5.25]]).unwrap();
+            let p: Vec<_> = (0..21)
+                .map(|i| {
+                    [
+                        1.25 * (i % 4) as f64,
+                        1.5 * (i / 4 % 3) as f64,
+                        2. * (i / 12) as f64,
+                    ]
+                })
+                .collect();
+            let state = System::new(cell, species.clone(), p.clone()).unwrap();
+            let packed = Wide::new(Prepared::new(&model, &state).unwrap(), cpu);
+            for (workers, skin) in [(1, 0.), (4, 0.5)] {
+                let mut team = Team::new(workers).unwrap();
+                list.rebuild(&mut builder, &mut team, &cell, &p, &packed, skin)
+                    .unwrap();
+                assert!(list.grouped, "lost shell tags at width {width}");
+                list.compact(&mut builder);
+                for (i, &a) in p.iter().enumerate() {
+                    let mut expected = BTreeSet::new();
+                    for (j, &b) in p.iter().enumerate() {
+                        let [r, inner] = std::array::from_fn(|k| {
+                            0.5_f64 * (limits[kinds[i]][k] + limits[kinds[j]][k])
+                        });
+                        let outer = r.max(inner).max(2.);
+                        for x in -2..=2 {
+                            for y in -2..=2 {
+                                for z in -2..=2 {
+                                    let n = [x, y, z];
+                                    if i == j && n == [0; 3] {
+                                        continue;
+                                    }
+                                    let d = add(sub(b, a), cell.cartesian(n.map(f64::from)));
+                                    let d2 = dot(d, d);
+                                    if d2 <= (outer + skin).powi(2) {
+                                        let shell = if d2 <= inner * inner {
+                                            0
+                                        } else if d2 <= (inner + skin).powi(2) {
+                                            1
+                                        } else if d2 <= outer * outer {
+                                            2
+                                        } else {
+                                            3
+                                        };
+                                        expected.insert((j, n, shell));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut seen = BTreeSet::new();
+                    for (id, shell) in list.grouped_row(i).unwrap() {
+                        let id = id as usize;
+                        let n = list.image_difference(i, id).map(|v| v as i32);
+                        if width <= 8 {
+                            assert_eq!(shell / 4, width - 1 - kinds[list.owners[id]]);
+                        }
+                        assert!(seen.insert((list.owners[id], n, shell % 4)));
+                    }
+                    assert_eq!(seen, expected, "width={width} center={i}");
                 }
             }
         }

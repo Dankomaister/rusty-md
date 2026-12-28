@@ -119,34 +119,51 @@ impl Drop for Worker {
     }
 }
 
-// Split the cumulative work estimate into contiguous, nonempty chunks.
-// Rounding to the nearest boundary avoids always giving a partial row
-// to the same worker. A single worker doesn't need a cost scan.
+// Assign one contiguous range to each worker using a cumulative cost.
 pub(crate) fn partition<T>(
     work: &mut [T],
     n: usize,
     cost: impl Fn(usize) -> u64,
     mut assign: impl FnMut(&mut T, std::ops::Range<usize>),
 ) {
-    let count = work.len();
+    let chunks = ranges(work.len(), n, cost);
+    for (w, r) in work.iter_mut().zip(chunks) {
+        assign(w, r)
+    }
+}
+
+// A nondecreasing prefix cost lets us find each boundary without scanning
+// every row. Reserve at least one row per remaining range, then round to
+// the nearest boundary. A single range never needs a cost lookup.
+pub(crate) fn ranges(
+    count: usize,
+    n: usize,
+    cost: impl Fn(usize) -> u64,
+) -> impl Iterator<Item = std::ops::Range<usize>> {
     debug_assert!((1..=n).contains(&count));
     let mut start = 0;
-    for (index, w) in work.iter_mut().enumerate() {
-        if index + 1 == count {
-            assign(w, start..n);
-            break;
+    (1..=count).map(move |index| {
+        if index == count {
+            return start..n;
         }
-        let target = (u128::from(cost(n)) * (index + 1) as u128 / count as u128) as u64;
+        let target = (u128::from(cost(n)) * index as u128 / count as u128) as u64;
         let mut end = start + 1;
-        while end < n - (count - index - 1) && cost(end) < target {
-            end += 1;
+        let mut limit = n - (count - index);
+        while end < limit {
+            let mid = end + (limit - end) / 2;
+            if cost(mid) < target {
+                end = mid + 1;
+            } else {
+                limit = mid;
+            }
         }
         if end > start + 1 && cost(end).abs_diff(target) > cost(end - 1).abs_diff(target) {
             end -= 1;
         }
-        assign(w, start..end);
+        let range = start..end;
         start = end;
-    }
+        range
+    })
 }
 
 pub(crate) struct Team {

@@ -4,8 +4,8 @@ use super::*;
 use crate::{simulation::Cpu, spatial::SpatialState};
 #[cfg(target_arch = "x86_64")]
 mod wide;
-use crate::neighbors::{Builder, ID_MASK, Neighbors, Point, Range};
-use crate::team::{Team, partition};
+use crate::neighbors::{Builder, ID_MASK, Neighbors, PairOrder, Point, Range};
+use crate::team::{Team, ranges};
 
 pub(crate) struct Histogram {
     cutoff: f64,
@@ -25,9 +25,16 @@ impl std::fmt::Debug for Histogram {
     }
 }
 
+struct Work {
+    centers: usize,
+    candidates: u64,
+    directed: bool,
+}
+
 #[derive(Default)]
 struct Part {
     rows: std::ops::Range<usize>,
+    end_rows: std::ops::Range<usize>,
     counts: Vec<u64>,
 }
 
@@ -37,15 +44,15 @@ struct Grid {
     list: Neighbors,
 }
 
-struct Radius<const HALF: bool> {
+struct Radius {
     cutoff: f64,
     #[cfg(target_arch = "x86_64")]
     cpu: Cpu,
 }
-impl<const HALF: bool> Range for Radius<HALF> {
-    const HALF: bool = HALF;
+impl Range for Radius {
+    const ORDER: PairOrder = PairOrder::ByImage;
     #[cfg(target_arch = "x86_64")]
-    fn uniform_avx(&self) -> Option<crate::avx512::Avx512> {
+    fn search_cpu(&self) -> Option<crate::avx512::Avx512> {
         match self.cpu {
             Cpu::Wide(token) => Some(token),
             Cpu::Portable => None,
@@ -60,25 +67,19 @@ impl<const HALF: bool> Range for Radius<HALF> {
 }
 
 impl Grid {
-    fn build<const HALF: bool>(
-        &mut self,
-        state: SpatialState<'_>,
-        team: &mut Team,
-        cutoff: f64,
-    ) -> Result<bool> {
+    fn build(&mut self, state: SpatialState<'_>, team: &mut Team, cutoff: f64) -> Result<()> {
         self.list.rebuild(
             &mut self.builder,
             team,
             &state.system.cell,
             &state.system.positions,
-            &Radius::<HALF> {
+            &Radius {
                 cutoff,
                 #[cfg(target_arch = "x86_64")]
                 cpu: state.cpu,
             },
             0.,
-        )?;
-        Ok(HALF)
+        )
     }
 }
 
@@ -155,7 +156,8 @@ impl Histogram {
         }
         let cutoff = self.cutoff;
         let bins = self.bins;
-        let (list, half) = if cutoff <= minimum {
+        let shared = cutoff <= minimum;
+        let (list, half) = if shared {
             (force, half)
         } else {
             let extent = image_extent(&system.cell, cutoff)?;
@@ -166,19 +168,13 @@ impl Histogram {
                 return self.slabs(state, team, extent, mask);
             }
             let grid = self.grid.get_or_insert_with(Box::default);
-            // The portable grid stores half lists. The vector stencil
-            // writes full rows, just like the AVX-512 pair force kernel.
-            let built = match state.cpu {
-                Cpu::Portable => grid.build::<true>(state, team, cutoff),
-                #[cfg(target_arch = "x86_64")]
-                Cpu::Wide(_) => grid.build::<false>(state, team, cutoff),
-            };
-            let Ok(half) = built else {
+            // Independent searches need just one orientation of each pair.
+            if grid.build(state, team, cutoff).is_err() {
                 // Very large translations can exceed the packing limit at
                 // this radius even though the original force list fits.
                 return self.slabs(state, team, extent, mask);
-            };
-            (&grid.list, half)
+            }
+            (&grid.list, true)
         };
         let coords = list.analysis_points(&system.positions, &mut self.points);
         let shells = Shells::new(bins, cutoff, list.distance_guard);
@@ -186,24 +182,40 @@ impl Histogram {
             system,
             list,
             coords,
-            half,
             mask,
             shells,
             bins,
         };
         let cpu = state.cpu;
+        let real = list.owners.len() == n;
+        // A directed list contributes only neighbors with greater owner
+        // indices. Pair ranges from opposite ends to share the early rows
+        // (more increments) as well as late rows (mostly tests). Half lists
+        // have already selected the contributing orientation. Charge half
+        // a packet per center for row setup and partially filled packets.
+        let cost = |i: usize| list.offsets[i] as u64 + 4 * i as u64;
         Self::accumulate(
             &mut self.parts,
             bins,
             team,
-            n,
-            |i| list.offsets[i] as u64,
-            |part| match cpu {
-                Cpu::Portable => rows.portable(part),
-                #[cfg(target_arch = "x86_64")]
-                Cpu::Wide(token) => {
-                    // SAFETY: the trajectory carries the checked ISA capability.
-                    unsafe { wide::histogram(token, &rows, part) }
+            Work {
+                centers: n,
+                // A half list has removed reverse pairs. Keep a larger
+                // grain for freshly packed images to limit traffic between
+                // the writer and readers of the coordinate and owner arrays.
+                candidates: list.len() as u64 * if half && (real || shared) { 2 } else { 1 },
+                directed: !half,
+            },
+            cost,
+            |part| {
+                // All real points keep their atom index. If the list
+                // contains no replicas the owner mapping is the identity.
+                if real {
+                    rows.histogram::<true, false>(cpu, part);
+                } else if !shared {
+                    rows.histogram::<false, true>(cpu, part);
+                } else {
+                    rows.histogram::<false, false>(cpu, part);
                 }
             },
         );
@@ -214,16 +226,33 @@ impl Histogram {
         parts: &mut Vec<Part>,
         bins: usize,
         team: &mut Team,
-        n: usize,
+        work: Work,
         cost: impl Fn(usize) -> u64,
         fill: impl Fn(&mut Part) + Sync,
     ) {
-        let workers = (cost(n) as usize / bins.max(2048)).clamp(1, n.min(team.len()));
+        let n = work.centers;
+        let limit = if work.directed { n.div_ceil(2) } else { n };
+        let workers = (work.candidates / bins.max(2048) as u64)
+            .clamp(1, limit.min(team.len()) as u64) as usize;
+        let chunks = if work.directed && workers > 1 {
+            n.min(2 * workers)
+        } else {
+            workers
+        };
         if workers > parts.len() {
             parts.resize_with(workers, Part::default);
         }
         let parts = &mut parts[..workers];
-        partition(parts, n, cost, |p, r| p.rows = r);
+        // Pair equal-cost ranges, which may have very different lengths.
+        // When the number of ranges is odd the middle one stands alone.
+        let mut ranges = ranges(chunks, n, cost);
+        for part in &mut *parts {
+            part.rows = ranges.next().unwrap();
+            part.end_rows = 0..0;
+        }
+        for (part, rows) in parts[..chunks - workers].iter_mut().rev().zip(ranges) {
+            part.end_rows = rows;
+        }
         team.run(parts, |_, part| {
             part.counts.resize(bins, 0);
             part.counts.fill(0);
@@ -242,13 +271,51 @@ struct Rows<'a> {
     system: &'a System,
     list: &'a Neighbors,
     coords: &'a [Point],
-    half: bool,
     mask: Option<&'a [u8]>,
     shells: Shells,
     bins: usize,
 }
 
 impl Rows<'_> {
+    fn histogram<const REAL: bool, const BY_IMAGE: bool>(&self, cpu: Cpu, part: &mut Part) {
+        match cpu {
+            Cpu::Portable => {
+                if let Some(mask) = self.mask {
+                    self.portable::<REAL, BY_IMAGE>(part, |i| mask[i] != 0);
+                } else {
+                    self.portable::<REAL, BY_IMAGE>(part, |_| true);
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            Cpu::Wide(token) => {
+                // SAFETY: the trajectory carries the checked ISA capability.
+                unsafe { wide::histogram::<REAL, BY_IMAGE>(token, self, part) }
+            }
+        }
+    }
+
+    fn portable<const REAL: bool, const BY_IMAGE: bool>(
+        &self,
+        part: &mut Part,
+        member: impl Fn(usize) -> bool,
+    ) {
+        for i in part.rows.clone().chain(part.end_rows.clone()) {
+            if member(i) {
+                self.scalar::<REAL, BY_IMAGE>(
+                    &mut part.counts,
+                    i,
+                    self.list.tagged_row(i),
+                    &member,
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn owner<const REAL: bool>(&self, id: usize) -> usize {
+        if REAL { id } else { self.list.owners[id] }
+    }
+
     #[cold]
     fn exact(&self, i: usize, j: usize) -> usize {
         crate::exact::shell(
@@ -261,26 +328,26 @@ impl Rows<'_> {
         )
     }
 
-    #[inline]
-    fn scalar(&self, counts: &mut [u64], i: usize, row: &[u32]) {
+    #[inline(always)]
+    fn scalar<const REAL: bool, const BY_IMAGE: bool>(
+        &self,
+        counts: &mut [u64],
+        i: usize,
+        row: &[u32],
+        member: impl Fn(usize) -> bool,
+    ) {
         let [x, y, z, _] = self.coords[i].0;
         for &edge in row {
             let j = (edge & ID_MASK) as usize;
-            let owner = self.list.owners[j];
-            if owner == i || (!self.half && owner < i) || self.mask.is_some_and(|m| m[owner] == 0) {
+            let owner = self.owner::<REAL>(j);
+            // Image ordering already chose the orientation. With a borrowed
+            // list, owner order also drops the reverse of each directed pair.
+            if owner == i || (!BY_IMAGE && owner < i) || !member(owner) {
                 continue;
             }
             let [a, b, c, _] = self.coords[j].0;
             self.shells
                 .add(counts, [a - x, b - y, c - z], || self.exact(i, j));
-        }
-    }
-
-    fn portable(&self, part: &mut Part) {
-        for i in part.rows.clone() {
-            if self.mask.is_none_or(|m| m[i] != 0) {
-                self.scalar(&mut part.counts, i, self.list.tagged_row(i));
-            }
         }
     }
 }
@@ -344,19 +411,27 @@ impl Histogram {
             bins,
         };
         let cpu = state.cpu;
+        let pairs = |i: usize| i as u64 * i.saturating_sub(1) as u64 / 2;
         Self::accumulate(
             &mut self.parts,
             bins,
             team,
-            search.sites.len(),
-            |i| i as u64 * i.saturating_sub(1) as u64 / 2,
+            Work {
+                centers: search.sites.len(),
+                candidates: pairs(search.sites.len()),
+                directed: false,
+            },
+            pairs,
             |part| match cpu {
                 #[cfg(target_arch = "x86_64")]
                 Cpu::Wide(token) if search.sites.len() >= 8 => {
                     // SAFETY: token was checked at simulation setup.
                     unsafe { wide::slabs(token, &search, part) }
                 }
-                _ => search.scalar(part),
+                _ => match search.mask {
+                    Some(m) => search.scalar(part, |i| m[i] != 0),
+                    None => search.scalar(part, |_| true),
+                },
             },
         );
         Ok(())
@@ -386,16 +461,16 @@ impl Slabs<'_> {
         )
     }
 
-    fn scalar(&self, part: &mut Part) {
+    fn scalar(&self, part: &mut Part, member: impl Fn(usize) -> bool) {
         use crate::geometry::mul;
         let h = self.s.cell.vectors();
         for i in part.rows.clone() {
-            if self.mask.is_some_and(|m| m[i] == 0) {
+            if !member(i) {
                 continue;
             }
             let p = &self.sites[i];
             for (j, q) in self.sites[..i].iter().enumerate() {
-                if self.mask.is_some_and(|m| m[j] == 0) {
+                if !member(j) {
                     continue;
                 }
                 let d = sub(q.position, p.position);
@@ -421,5 +496,50 @@ impl Slabs<'_> {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn paired_ranges_share_uneven_work_and_visit_every_center_once() {
+    // Each group below costs 4096 units, but has one, two or four rows.
+    let mut weights = vec![4096; 2];
+    weights.extend([2048; 4]);
+    weights.extend([1024; 16]);
+    let mut team = Team::new(4).unwrap();
+    let mut parts = Vec::new();
+    for (weights, directed, expected) in [
+        (weights.as_slice(), true, Some(8192)),
+        (&[2048; 7], true, None), // one unpaired center
+        (&[2048; 7], false, None),
+        (&[16; 3], true, Some(48)), // one worker
+        (&[2048; 8], true, Some(4096)),
+    ] {
+        let n = weights.len();
+        let cost = |i| weights[..i].iter().sum::<u64>();
+        Histogram::accumulate(
+            &mut parts,
+            n,
+            &mut team,
+            Work {
+                centers: n,
+                candidates: cost(n),
+                directed,
+            },
+            cost,
+            |part| {
+                let mut load = 0;
+                for i in part.rows.clone().chain(part.end_rows.clone()) {
+                    load += weights[i];
+                    part.counts[i] += 1;
+                }
+                if let Some(expected) = expected {
+                    assert_eq!(load, expected);
+                }
+                if !directed {
+                    assert!(part.end_rows.is_empty());
+                }
+            },
+        );
+        assert_eq!(parts[0].counts, vec![1; n]);
     }
 }

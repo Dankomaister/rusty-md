@@ -82,8 +82,9 @@ def summarize(paths, detailed, tails=False):
         print("    wall µs", intervals("wall list refresh compute reduce other"))
         if rebuilt:
             print("    list µs", intervals("binning packing search assembly balance layout"))
-            if all("rebasing" in r for group in replicas.values() for r in group) and avg("rebasing"):
-                print("      within binning µs", intervals("rebasing"))
+            for phase in ("wrapping", "rebasing"):
+                if all(phase in r for group in replicas.values() for r in group) and avg(phase):
+                    print("      within binning µs", intervals(phase))
         print("    work µs", intervals("mean longest gap start_lag join"),
               f"repeatable_gap={fmean(gaps) / 1000:.3f}")
         if tails:

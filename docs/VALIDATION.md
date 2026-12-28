@@ -8,6 +8,21 @@ Before the 0.8 revision the native checks ran on Linux x86-64 with Portable and 
 
 AddressSanitizer and the serial ThreadSanitizer runner each passed 252 unit and integration tests using prebuilt, uninstrumented standard libraries. The portable suite passed 224 unit and integration tests on each of 32-bit x86 Linux and AArch64 Linux emulated with QEMU. The CLI rejected AVX-512 on both, and on QEMU's Nehalem CPU model. The Windows GNU target passed an all-targets, all-features compile check. Native Windows execution remains unverified.
 
+## CPU regression checks
+
+The [CLI](../tests/cli.rs) and [protocol](../tests/protocol.rs) tests check that a provably repeated fixed-ID deletion fails at registration before opening output files. They cover loop transfers, index-dependent periods, captured variables and live ID lookups. [Selected expressions](../tests/spatial_protocol.rs) guard undefined fields through same-step changes in population.
+
+[Prism tests](../tests/native_spatial.rs) use an integer determinant reference for skew faces, edges, vertices and neighboring representable points. [Mass moments](../tests/groups.rs) cover half-cell ties under translation, tilted cells and unequal masses. The [neighbor tests](../src/neighbors/tests.rs) compare periodic images and nonuniform cutoff classes against exhaustive enumeration. [RDF tests](../tests/rdf.rs) compare shell counts and verify that sampling leaves dynamics, insertion draws and neighbor history unchanged.
+
+Run these checks using the bundled synthetic fixtures. On hosts with AVX-512 the tests exercise both backends.
+
+```sh
+cargo test --locked --offline --test cli --test protocol --test spatial_protocol
+cargo test --locked --offline --test groups --test native_spatial --test rdf
+cargo test --locked --offline --all-features --test edits
+cargo test --locked --offline --release --lib neighbors::
+```
+
 ## Spatial and measurement checks for design 0.8
 
 The [CPU execution audit](NATIVE.md) identifies each implementation and its numerical safeguards. These focused checks use the included synthetic fixtures. They exercise Portable and AVX-512 when available.

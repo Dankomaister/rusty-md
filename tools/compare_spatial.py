@@ -4,6 +4,7 @@ import csv
 from math import isclose
 import os
 from pathlib import Path
+from random import Random
 from statistics import median
 import subprocess
 import sys
@@ -20,7 +21,9 @@ def main():
     parser.add_argument('--raw', type=Path)
     parser.add_argument('--images', action='store_true',
                         help='test independent lattice translations in two additional clouds')
+    parser.add_argument('--shuffle-seed', type=int, help='randomize build order within each trial')
     args = parser.parse_args()
+    rng = Random(args.shuffle_seed) if args.shuffle_seed is not None else None
     raw = args.raw.open('x') if args.raw else None
     if raw:
         raw.write('shape,atoms,backend,workers,trial,build,action,us,checksum,attempts\n')
@@ -44,7 +47,11 @@ def main():
                     times, checks = {}, {}
                     for trial in range(-1, args.repeats):
                         order = list(range(len(binaries)))
-                        for i in (order if trial % 2 else reversed(order)):
+                        if rng:
+                            rng.shuffle(order)
+                        elif not trial % 2:
+                            order.reverse()
+                        for i in order:
                             cmd = [binaries[i], backend, str(workers), str(atoms), str(samples), shape]
                             output = subprocess.check_output(cmd, text=True)
                             for row in output.splitlines():

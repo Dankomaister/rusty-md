@@ -6,8 +6,7 @@ use super::network::Dense;
 use super::parameters::{Expansion, Prepared, expand_square, truncate_square};
 use crate::avx512::{Avx512, V, ZERO, cutoff, horizontal, lanes, transpose, vector};
 use crate::force::{Accumulator, Kernel};
-use crate::geometry::dot;
-use crate::neighbors::{LocalImages, Neighbors, Point, Range};
+use crate::neighbors::{Grouping, LocalImages, Neighbors, PairOrder, PairTable, Point, Range};
 use std::arch::x86_64::*;
 
 include!(concat!(env!("OUT_DIR"), "/wide_angular.rs"));
@@ -17,6 +16,7 @@ mod across;
 pub(crate) struct Wide {
     cpu: Avx512,
     model: Prepared<Dense>,
+    ranges: Option<PairTable>,
     radial: Vec<Projection>,
 }
 
@@ -185,6 +185,13 @@ fn repair_geometry(list: &Neighbors, i: usize, ids: &[u32], delta: [V; 3]) -> ([
 }
 
 impl Wide {
+    fn ranges<N>(model: &Prepared<N>) -> Option<PairTable> {
+        PairTable::new(model.networks.len(), |i| {
+            let p = &model.pairs[i];
+            [p.radius, p.angular.cutoff]
+        })
+    }
+
     pub fn new(model: Prepared, cpu: Avx512) -> Self {
         Self {
             cpu,
@@ -193,6 +200,7 @@ impl Wide {
                 .iter()
                 .map(|p| Projection::new(&p.radial))
                 .collect(),
+            ranges: Self::ranges(&model),
             model: model.pack(Dense::pack),
         }
     }
@@ -205,21 +213,22 @@ impl Layout {
 }
 
 impl Range for Wide {
-    fn grouping_cutoff(&self) -> Option<f64> {
-        let r = self.model.pairs[0].angular.cutoff;
-        self.model
-            .pairs
-            .iter()
-            .all(|p| p.angular.cutoff == r)
-            .then_some(r)
+    const ORDER: PairOrder = PairOrder::Directed;
+    fn search_cpu(&self) -> Option<Avx512> {
+        Some(self.cpu)
     }
-    const HALF: bool = false;
-    fn uniform_avx(&self) -> Option<Avx512> {
-        self.model
-            .pairs
-            .iter()
-            .all(|p| p.radius == self.model.max_radius)
-            .then_some(self.cpu)
+    fn grouping(&self) -> Grouping<'_> {
+        match &self.ranges {
+            None => {
+                let types = if (2..=8).contains(&self.model.networks.len()) {
+                    self.model.types.as_slice()
+                } else {
+                    &[]
+                };
+                Grouping::Uniform(self.model.pairs[0].angular.cutoff, types)
+            }
+            Some(table) => Grouping::Pairs(&self.model.types, table),
+        }
     }
     fn minimum(&self) -> f64 {
         self.model.minimum()
@@ -242,11 +251,18 @@ impl Kernel for Wide {
         expand_square(&mut self.radial, old, self.model.networks.len(), |i| {
             Projection::new(&self.model.pairs[i].radial)
         });
+        if self.model.networks.len() != old {
+            self.ranges = Self::ranges(&self.model);
+        }
         Ok(old)
     }
     fn restore_atoms(&mut self, types: &mut Vec<usize>, previous: usize) {
         truncate_square(&mut self.radial, self.model.networks.len(), previous);
+        let changed = self.model.networks.len() != previous;
         self.model.rollback(types, previous);
+        if changed {
+            self.ranges = Self::ranges(&self.model);
+        }
     }
 
     fn avx512(&self) -> Option<Avx512> {
@@ -261,7 +277,7 @@ impl Kernel for Wide {
     fn center_cost(&self) -> usize {
         self.model.site_weight()
     }
-    fn prepare(&self, list: &Neighbors, rows: std::ops::Range<usize>, skin: f64, s: &mut Scratch) {
+    fn prepare(&self, list: &Neighbors, rows: std::ops::Range<usize>, _skin: f64, s: &mut Scratch) {
         let map = &mut s.layout;
         map.first = rows.start;
         let base_offset = list.offsets[rows.start];
@@ -314,31 +330,16 @@ impl Kernel for Wide {
                 bucket.clear();
             }
             let base = kind * nt;
-            let species = |j| {
-                if nt == 1 {
-                    0
-                } else {
-                    self.model.types[if real { j } else { list.owners[j] }]
-                }
-            };
-            if let Some(row) = list.grouped_row(i) {
-                for (id, shell) in row {
-                    buckets[4 * species(id as usize) + shell].push(id);
+            let row = list.grouped_row(i).expect("NEP search tags every row");
+            if nt <= 8 {
+                for (id, bucket) in row {
+                    buckets[bucket].push(id);
                 }
             } else {
-                // Species-dependent ranges. Use the same two predicates
-                // as the fused uniform-radius search.
-                for &id in list.row(i) {
+                for (id, shell) in row {
                     let j = id as usize;
-                    let t = species(j);
-                    let d = list.delta(i, j);
-                    let r = self.model.pairs[base + t].angular.cutoff;
-                    let r2 = dot(d, d);
-                    let shell = usize::from(r2 > r * r)
-                        + usize::from(r2 > (r + skin).powi(2) + list.distance_guard);
-                    let outer = self.model.pairs[base + t].radius;
-                    let shell = shell + usize::from(shell == 2 && r2 > outer * outer);
-                    buckets[4 * t + shell].push(id);
+                    let kind = self.model.types[if real { j } else { list.owners[j] }];
+                    buckets[4 * kind + shell].push(id);
                 }
             }
             let mut start = map.edges.len();

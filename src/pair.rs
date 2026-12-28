@@ -1,7 +1,7 @@
 //! Unshifted pair laws. A law returns (U, (1/r) dU/dr) inside its cutoff.
 use crate::force::{Accumulator, Kernel};
 use crate::geometry::{add, dot, mul};
-use crate::neighbors::{Neighbors, PairImages, PairView, Range};
+use crate::neighbors::{Neighbors, PairImages, PairOrder, PairView, Range};
 use crate::{Result, Vec3, invalid, positive};
 
 pub(crate) trait Law: Send + Sync + 'static {
@@ -143,7 +143,7 @@ impl Law for Morse {
 
 pub(crate) struct Pair<L>(pub L);
 impl<L: Law> Range for Pair<L> {
-    const HALF: bool = true;
+    const ORDER: PairOrder = PairOrder::ByOwner;
     const SHORT_ROW_LIMIT: usize = 4;
     fn minimum(&self) -> f64 {
         self.maximum()

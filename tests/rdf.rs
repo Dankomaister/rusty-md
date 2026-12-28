@@ -182,7 +182,7 @@ fn a_large_species_cutoff_and_the_skin_do_not_guarantee_coverage() {
 
 #[test]
 fn grouped_and_worker_local_nep_lists_contribute_one_image_per_unordered_pair() {
-    // Uniform radii enable grouped edges in the AVX-512 NEP kernel.
+    // Exercise uniform-radius tags independently of the variable-range tests.
     let model: Nep4 = include_str!("fixtures/angular/nep.txt")
         .replacen("cutoff 5.3 4.4 6 4.9 5.6 3.9 4.1 3.1", "cutoff 5.3 4.4", 1)
         .parse()
@@ -318,4 +318,95 @@ fn shell_predicate_resolves_rounded_norms_and_image_cancellation() {
             }
         }
     }
+}
+
+#[test]
+fn selected_histograms_preserve_thermostats_placement_and_neighbor_history() -> rusty_md::Result<()>
+{
+    use rusty_md::spatial::{Comparison, Group, Insertion, Region, Selection};
+
+    let mut system = System::read_xyz("tests/fixtures/synthetic/models/triclinic/Ar_108.xyz")?;
+    system.thermalize(35., 4815)?;
+    let mut insert = Insertion::new("Ar", Region::block([2.; 3], [12.; 3])?, 124)?;
+    insert.temperature = Some(35.);
+    insert.avoid.push((Group::dynamic(Selection::All), 2.1));
+    for backend in backends() {
+        for ensemble in common::ensembles().into_iter().skip(1) {
+            let start = || {
+                Simulation::new(
+                    system.clone(),
+                    Potential::Morse {
+                        depth: 0.0108,
+                        alpha: 1.55,
+                        equilibrium: 3.8,
+                        cutoff: 4.25,
+                    },
+                    Settings {
+                        backend,
+                        workers: 4,
+                        ensemble,
+                        skin: 0.25,
+                        sampling: Sampling::Full(1),
+                        ..Settings::default()
+                    },
+                )
+            };
+            let (mut measured, mut control) = (start()?, start()?);
+            // Reuse, independent linked cells and image slabs. More than
+            // one batch of colliding lanes, odd and even row counts.
+            let group = Group::dynamic(Selection::Id(Comparison::Gt, 19));
+            let mut rdfs = [(1, 4.2), (23, 5.), (95, 10.1)].map(|(bins, cutoff)| {
+                let m = Measurement::for_group(
+                    Analysis::Rdf { bins, cutoff },
+                    &measured,
+                    group.clone(),
+                )
+                .unwrap();
+                (m, cutoff, vec![0.; bins])
+            });
+            for (event, steps) in [0, 3, 0, 0, 70, 0, 37].into_iter().enumerate() {
+                for md in [&mut measured, &mut control] {
+                    md.advance(steps)?;
+                    if event == 3 {
+                        md.delete(25)?;
+                    }
+                }
+                if event == 2 || event == 5 {
+                    assert_eq!(
+                        measured.insert_in(&insert, event as u64)?,
+                        control.insert_in(&insert, event as u64)?
+                    );
+                }
+                let s = measured.system();
+                let positions: Vec<_> = s
+                    .ids
+                    .iter()
+                    .zip(&s.positions)
+                    .filter_map(|(&id, &p)| (id > 19).then_some(p))
+                    .collect();
+                let selected = System::new(s.cell, vec!["Ar"; positions.len()], positions)?;
+                let before = measured.statistics();
+                for (rdf, cutoff, sum) in &mut rdfs {
+                    let reference = exhaustive(&selected, sum.len(), *cutoff);
+                    let reading = rdf.sample(&measured)?;
+                    assert_eq!(reading.atoms, selected.ids.len());
+                    assert_eq!(reading.samples, event as u64 + 1);
+                    for ((total, v), &value) in sum.iter_mut().zip(reference).zip(&reading.values) {
+                        *total += v;
+                        close(value, *total / reading.samples as f64, 1e-12, 1e-12);
+                    }
+                }
+                assert_eq!(before, measured.statistics());
+                assert_eq!(measured.system(), control.system());
+                assert_eq!(measured.sample(), control.sample());
+                assert_eq!(measured.forces(), control.forces());
+                let other = control.statistics();
+                assert_eq!(before.neighbor_builds, other.neighbor_builds);
+                assert_eq!(before.buffered_entries, other.buffered_entries);
+                assert_eq!(before.active_workers, other.active_workers);
+                assert_eq!(before.force_evaluations, other.force_evaluations);
+            }
+        }
+    }
+    Ok(())
 }

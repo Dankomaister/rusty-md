@@ -84,7 +84,7 @@ def build(revision, source):
     return dest / "release/rmd-bench"
 
 
-def measure(exe, case, backend, workers, placement, initial=None):
+def measure(exe, case, backend, workers, placement, initial=None, trace=None):
     args = [exe, case.system, backend, str(workers), str(case.steps), "1", str(case.warmup),
             case.ensemble, str(case.skin), case.interval, case.tile]
     if case.params:
@@ -98,6 +98,8 @@ def measure(exe, case, backend, workers, placement, initial=None):
         env["RMD_INITIAL_XYZ"] = str(initial)
     if placement:
         env["RMD_CPUS"] = placement
+    if trace:
+        env["RMD_TRACE"] = str(trace)
     run = subprocess.run(args, text=True, capture_output=True, env=env)
     if run.returncode:
         sys.stderr.write(run.stderr)

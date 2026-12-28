@@ -96,8 +96,16 @@ fn main() -> rusty_md::Result<()> {
     let mut insert = Insertion::new("Ne", sphere, 130)?;
     insert.avoid = vec![(ar.clone(), 0.9), (ne, 1.1)];
     insert.temperature = Some(25.);
-    let mut timings = [Duration::ZERO; 9];
-    let mut checksum = [0.; 9];
+    let prism = inside(Region::prism(
+        [-r; 3],
+        [
+            [2. * r, 0.2 * r, -0.1 * r],
+            [-0.3 * r, 1.7 * r, 0.2 * r],
+            [0.2 * r, -0.1 * r, 2. * r],
+        ],
+    )?);
+    let mut timings = [Duration::ZERO; 10];
+    let mut checksum = [0.; 10];
     let names = [
         "timer",
         "sphere",
@@ -108,6 +116,7 @@ fn main() -> rusty_md::Result<()> {
         "moments",
         "kinetic",
         "edit_pair",
+        "prism",
     ];
     let mut tries = 0;
     for i in 0..samples + 3 {
@@ -130,6 +139,7 @@ fn main() -> rusty_md::Result<()> {
         }
         observe(6, Instant::now(), black_box(ar.moments(state)?).radius);
         observe(7, Instant::now(), black_box(ar.kinetic(state)?));
+        observe(9, Instant::now(), black_box(prism.count(state)?) as f64);
         let start = Instant::now();
         let event = md.insert_in(&insert, i as u64)?;
         md.delete(event.id)?;
