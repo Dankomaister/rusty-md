@@ -2,7 +2,11 @@
 
 ## Design 0.8
 
-The package version is 0.2.0. [Design 0.8](../DESIGN.md) adds [groups, selections and regions](PROTOCOL.md#regions-groups-and-selections). Both CPU backends support the same spatial operations and specialize fixed, ramped and expression-driven thermostat targets. See the [CPU execution paths](NATIVE.md) and [validation guide](VALIDATION.md#spatial-and-measurement-checks-for-design-08).
+The package version is 0.2.1. [Design 0.8](../DESIGN.md) adds [groups, selections and regions](PROTOCOL.md#regions-groups-and-selections). Both CPU backends support the same spatial operations and specialize fixed, ramped and expression-driven thermostat targets. See the [CPU execution paths](NATIVE.md) and [validation guide](VALIDATION.md#spatial-and-measurement-checks-for-design-08).
+
+### Patch 0.2.1
+
+This release fixes recurring deletion checks, guards on empty selections, closed skew-prism faces and translated periodic mass moments. It improves RDF sampling and keeps AVX-512 neighbor searches active with unequal NEP cutoffs. With `profile-workers`, `Simulation::last_wrapping_time()` reports the contribution from wrapping to the current list build. The trace appends a `wrapping` column in nanoseconds and reports zero on reuse. The public `Profile` fields and existing trace columns keep their 0.2.0 layout.
 
 ## Development version 0.1.0
 
