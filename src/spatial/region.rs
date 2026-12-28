@@ -29,7 +29,7 @@ enum Shape {
         end: f64,
     },
     Plane(Vec3, Vec3),
-    Prism(Vec3, Cell),
+    Prism(Vec3, Cell, [f64; 2]),
     Union(Operands<(Region, Region)>),
     Intersect(Operands<(Region, Region)>),
     Difference(Operands<(Region, Region)>),
@@ -88,6 +88,28 @@ fn sphere_contains<'a>(
     } else {
         d2 <= r2
     }
+}
+
+#[inline]
+fn prism_contains<'a>(
+    p: Vec3,
+    c: Vec3,
+    axes: &Cell,
+    err: f64,
+    precise: impl FnOnce() -> exact::regions::Point<'a>,
+) -> bool {
+    let d = sub(p, c);
+    for row in axes.reciprocal {
+        let q = (dot(row, d) - 0.5).abs();
+        if q > 0.5 + err {
+            return false;
+        }
+        if q < 0.5 - err {
+            continue;
+        }
+        return precise().prism(c, &axes.vectors());
+    }
+    true
 }
 
 fn ellipsoid_error(translated: bool, c: Vec3, axes: Vec3) -> f64 {
@@ -255,8 +277,18 @@ impl Region {
         if !bounds.finite() {
             return invalid("non-finite prism extent");
         }
+        // For exact fractional coordinates q and the stored inverse B,
+        // B(p-origin)-q = (BA-I)q. Include the rounded projection and,
+        // for translated points, the rounding of p near a large origin.
+        // With guard <= 1/4, any possible inside answer has |B d| <= 1.25
+        // and hence |q|_inf < 2. A more distant point cannot be inside.
+        let (size, defect) = basis.image_bounds(origin.map(f64::abs));
+        let guard = [1., size].map(|extra| {
+            let error = 4. * defect + crate::geometry::INVERSE_PAD * extra;
+            if error <= 0.25 { error } else { f64::INFINITY }
+        });
         Ok(Self {
-            shape: Shape::Prism(origin, basis),
+            shape: Shape::Prism(origin, basis, guard),
             bounds,
         })
     }
@@ -365,6 +397,17 @@ impl Region {
                             }));
                     }
                 }
+                Shape::Prism(c, ref axes, guard) => {
+                    for (dst, &p) in points {
+                        *dst = u8::from(prism_contains(p, c, axes, guard[0], || {
+                            exact::regions::Point {
+                                p,
+                                image: [0.; 3],
+                                cell: &s.cell,
+                            }
+                        }));
+                    }
+                }
                 _ => {
                     for (dst, &p) in points {
                         *dst = u8::from(self.test(p, &s.cell)?);
@@ -450,25 +493,8 @@ impl Region {
                     precise().plane(*c, *normal)
                 }
             }
-            Prism(c, axes) => {
-                let d = sub(p, *c);
-                let f = axes.fractional(d);
-                let h = axes.vectors();
-                (0..3).all(|i| {
-                    let row = axes.reciprocal[i];
-                    let err = 16.
-                        * f64::EPSILON
-                        * (1.
-                            + extra_size(translated, *c, row)
-                            + dot(row.map(f64::abs), d.map(f64::abs)));
-                    if f[i].abs().min((1. - f[i]).abs()) > err {
-                        (0. ..=1.).contains(&f[i])
-                    } else {
-                        let sign = exact::face(h[0], &h, 0, 0);
-                        precise().face_from(*c, &h, i, 0) != sign.reverse()
-                            && precise().face_from(*c, &h, i, 1) != sign
-                    }
-                })
+            Prism(c, axes, guard) => {
+                prism_contains(p, *c, axes, guard[translated as usize], precise)
             }
             Union(pair) => operand(&pair.0)? || operand(&pair.1)?,
             Intersect(pair) => operand(&pair.0)? && operand(&pair.1)?,

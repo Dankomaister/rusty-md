@@ -290,7 +290,10 @@ fn shear(md: &Simulation, group: Option<&Group>) -> Result<Vec3> {
     let subset = group
         .map(|g| md.subset(g, crate::simulation::Need::Full))
         .transpose()?;
-    let sample = subset.as_ref().map_or_else(|| md.sample(), |v| v.sample);
+    let sample = match &subset {
+        Some(scope) => Some(md.subset_sample(scope)?),
+        None => md.sample(),
+    };
     let w = sample
         .and_then(|s| s.virial)
         .ok_or_else(|| Error("viscosity requires a current virial (full sampling)".into()))?;

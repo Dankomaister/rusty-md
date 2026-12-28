@@ -71,7 +71,7 @@ pub(super) fn protocol(
     let spec = compiler.setup.finish()?;
     compiler.files.check()?;
     preflight::resolve(&mut code, &spec, &mut vec![None; compiler.variables])?;
-    preflight::check(&code, &spec, compiler.results)?;
+    preflight::check(&code, &spec, compiler.results, compiler.variables)?;
     let exports = compiler
         .symbols
         .into_iter()

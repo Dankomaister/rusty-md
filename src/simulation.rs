@@ -243,10 +243,14 @@ struct State {
     half_kick: Vec<f64>,
 }
 
-pub(crate) struct Subset {
+// A single command can read membership without ever taking a sample.
+// Cache the isolated force evaluation only for the life of that command.
+pub(crate) struct Subset<'a> {
     pub mask: std::sync::Arc<Vec<u8>>,
     pub count: usize,
-    pub sample: Option<Sample>,
+    pub group: &'a crate::spatial::Group,
+    need: Need,
+    sample: std::cell::Cell<Option<Sample>>,
 }
 
 type Callback<'a> = dyn FnMut(Frame<'_>) + 'a;
@@ -523,7 +527,7 @@ impl Simulation {
     /// the original cell. Includes interactions only among selected atoms,
     /// using the same fitted model, worker team and trial buffers.
     pub fn group_sample(&self, group: &crate::spatial::Group) -> Result<Sample> {
-        Ok(self.subset(group, Need::Full)?.sample.unwrap())
+        self.subset_sample(&self.subset(group, Need::Full)?)
     }
 
     /// Write one extended XYZ frame of the matching rows, including the
@@ -538,51 +542,59 @@ impl Simulation {
             .write_frame(out, Some((self.step(), self.time())), Some(&mask))
     }
 
-    pub(crate) fn subset(&self, group: &crate::spatial::Group, need: Need) -> Result<Subset> {
+    pub(crate) fn subset<'a>(
+        &self,
+        group: &'a crate::spatial::Group,
+        need: Need,
+    ) -> Result<Subset<'a>> {
         let view = self.spatial()?;
-        let mask = group.mask(view)?;
-        let n = group.count(view)?;
-        let sample = if need == Need::Forces {
-            None
-        } else {
-            if n == 0 {
-                return invalid("thermodynamic sample of an empty group");
-            }
-            let kinetic = group.kinetic(view)?;
-            let mut sample = Sample {
-                step: self.step(),
-                time: self.time(),
-                kinetic,
-                temperature: kinetic / (1.5 * KB * n as f64),
-                target_temperature: self.target_temperature(),
-                potential: None,
-                virial: None,
-                bath_energy: None,
-            };
-            if need >= Need::Energy {
-                if let Some(full) = self.sample().filter(|x| {
-                    n == mask.len()
-                        && x.potential.is_some()
-                        && (need < Need::Full || x.virial.is_some())
-                }) {
-                    sample.potential = full.potential;
-                    sample.virial = full.virial;
-                } else {
-                    // Only isolated interactions require a compact system.
-                    // Ordinary scalar, kinetic and XYZ reads use the mask.
-                    let system = view.system.selected(&mask, n);
-                    let result = self.program.borrow_mut().subsystem(&system, need)?;
-                    sample.potential = Some(result.energy);
-                    sample.virial = (need == Need::Full).then_some(result.virial);
-                }
-            }
-            Some(sample)
-        };
         Ok(Subset {
-            mask,
-            count: n,
-            sample,
+            mask: group.mask(view)?,
+            count: group.count(view)?,
+            group,
+            need,
+            sample: std::cell::Cell::new(None),
         })
+    }
+
+    pub(crate) fn subset_sample(&self, scope: &Subset<'_>) -> Result<Sample> {
+        if let Some(sample) = scope.sample.get() {
+            return Ok(sample);
+        }
+        let (n, mask, need) = (scope.count, &scope.mask, scope.need);
+        if n == 0 {
+            return invalid("thermodynamic sample of an empty group");
+        }
+        let kinetic = scope.group.kinetic(self.spatial()?)?;
+        let mut sample = Sample {
+            step: self.step(),
+            time: self.time(),
+            kinetic,
+            temperature: kinetic / (1.5 * KB * n as f64),
+            target_temperature: self.target_temperature(),
+            potential: None,
+            virial: None,
+            bath_energy: None,
+        };
+        if need >= Need::Energy {
+            if let Some(full) = self.sample().filter(|x| {
+                n == mask.len()
+                    && x.potential.is_some()
+                    && (need < Need::Full || x.virial.is_some())
+            }) {
+                sample.potential = full.potential;
+                sample.virial = full.virial;
+            } else {
+                // Only isolated interactions require a compact system.
+                // Ordinary scalar, kinetic and XYZ reads use the mask.
+                let system = self.system().selected(mask, n);
+                let result = self.program.borrow_mut().subsystem(&system, need)?;
+                sample.potential = Some(result.energy);
+                sample.virial = (need == Need::Full).then_some(result.virial);
+            }
+        }
+        scope.sample.set(Some(sample));
+        Ok(sample)
     }
 
     /// Work counters covering all segments.

@@ -502,3 +502,96 @@ fn changing_population_normalization_and_origin_rules() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn periodic_mass_moments_reject_translated_ties_without_rejecting_neighbors() -> Result<()> {
+    for cell in [
+        Cell::orthorhombic([21.; 3])?,
+        Cell::new([[21., 0., 0.], [5., 21., 0.], [-3., 2., -21.]])?,
+    ] {
+        for cpu in backends() {
+            for row in [1, 8, 16] {
+                for n in [42., -43., 0.] {
+                    let shift = if cell.vectors()[1][0] != 0. {
+                        cell.cartesian([n, -3., 7.])
+                    } else {
+                        cell.cartesian([n, 0., 0.])
+                    };
+                    let tie = shift[0] + 10.5;
+                    // At 42 periods the adjacent representable points are
+                    // already outside the documented 16-epsilon guard.
+                    let gap = if n == 0. {
+                        2f64.powi(-40)
+                    } else {
+                        tie.next_up() - tie
+                    };
+                    for side in [0., 1., -1.] {
+                        let mut p: Vec<_> = (0..17).map(|k| [k as f64, 3., 5.]).collect();
+                        p[0] = [0.; 3];
+                        p[row] = [tie + side * gap, shift[1], shift[2]];
+                        let mut s = System::new(
+                            cell,
+                            (0..17).map(|j| if j == 0 || j == row { "Fe" } else { "C" }),
+                            p,
+                        )?;
+                        s.masses[0] = 1.;
+                        s.masses[row] = 3.;
+                        if row == 8 {
+                            s.swap_atoms(0, 8);
+                        }
+                        let md = gas(s, cpu)?;
+                        let result = iron().moments(md.spatial()?);
+                        if side == 0. {
+                            assert!(result.unwrap_err().to_string().contains("ambiguous"));
+                        } else {
+                            let m = result?;
+                            let x = -side * (10.5 - gap);
+                            close(m.center[0], x * 0.75, 1e-14, 0.);
+                            close(m.radius, x.abs() * 3f64.sqrt() / 4., 1e-14, 0.);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn skew_fractional_spans_use_the_lattice_even_when_the_inverse_loses_bits() -> Result<()> {
+    // The first inverse row times the first edge rounds below 1 - 32 eps.
+    let cell = Cell::new([[69., 52., 49.], [65., 48., 43.], [-23., -39., -64.]])?;
+    for cpu in backends() {
+        for t in [0., 42., -42.] {
+            for side in [0., 2f64.powi(-35), -2f64.powi(-35)] {
+                let p = cell.cartesian([t + 0.5 + side, 0., 0.]);
+                let s = System::new(cell, ["Fe"; 2], vec![[0.; 3], p])?;
+                let md = gas(s, cpu)?;
+                let result = iron().moments(md.spatial()?);
+                if side == 0. {
+                    assert!(result.unwrap_err().to_string().contains("ambiguous"));
+                } else {
+                    let center = result?.center;
+                    for (v, w) in center.into_iter().zip(cell.cartesian([
+                        (side - 0.5 * side.signum()) * 0.5,
+                        0.,
+                        0.,
+                    ])) {
+                        close(v, w, 1e-12, 0.);
+                    }
+                }
+            }
+        }
+        let s = System::new(
+            cell,
+            ["Fe"; 3],
+            vec![
+                [0.; 3],
+                cell.cartesian([0.25, 0., 0.]),
+                cell.cartesian([-0.25, 0., 0.]),
+            ],
+        )?;
+        assert!(iron().moments(gas(s, cpu)?.spatial()?).is_err());
+    }
+    Ok(())
+}

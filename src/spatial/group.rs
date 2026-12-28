@@ -108,7 +108,7 @@ struct Cache {
     mask: Mask,
     rows: Option<Arc<Vec<usize>>>,
     count: usize,
-    anchor: Option<usize>,
+    anchor: Option<(usize, f64)>,
     moments: Option<(Revision, MassMoments)>,
     kinetic: Option<(Revision, f64)>,
 }
@@ -259,7 +259,7 @@ impl Group {
         {
             return Ok(moments);
         }
-        let first = if let Some(i) = cache.anchor {
+        let (first, error) = if let Some(i) = cache.anchor {
             i
         } else {
             let i = state
@@ -273,10 +273,12 @@ impl Group {
                 .ok_or_else(|| {
                     Error("center of mass or gyration requested for an empty group".into())
                 })?;
-            cache.anchor = Some(i);
-            i
+            let anchor = (i, 4. * state.system.cell.image_bounds([0.; 3]).1);
+            cache.anchor = Some(anchor);
+            anchor
         };
-        let moments = moments(state, &cache.mask, state.system.positions[first])?;
+        let moments =
+            accumulate::<false>(state, &cache.mask, state.system.positions[first], error)?;
         cache.moments = Some((key, moments));
         Ok(moments)
     }
@@ -433,36 +435,89 @@ pub(super) struct Sums {
 }
 
 #[inline]
-pub(super) fn offset(s: &System, origin: Vec3, p: Vec3) -> (Vec3, Vec3, bool) {
+fn offset(s: &System, anchor: &Anchor, p: Vec3) -> (Vec3, Vec3, bool) {
+    let origin = anchor.origin;
     let d = sub(p, origin);
     let f = s.cell.fractional(d);
     if f.iter().all(|x| x.abs() < 0.5) {
         (d, f, false)
     } else {
-        let image = f.map(|x| -x.round());
-        (
-            exact::displacement(origin, p, image, &s.cell.vectors()),
-            add(f, image),
-            true,
-        )
+        let local = reduced_point(anchor, s, p, f);
+        (local, s.cell.fractional(local), true)
     }
 }
 
-fn moments(state: SpatialState<'_>, mask: &[u8], origin: Vec3) -> Result<MassMoments> {
+// A large fractional coordinate can round to the wrong side of a
+// half-integer. Project the exactly translated displacement, never
+// the difference of two large fractional coordinates.
+#[inline(never)]
+fn reduced_point(anchor: &Anchor, s: &System, p: Vec3, f: Vec3) -> Vec3 {
+    anchor.translated(s, p, f.map(|x| -x.round()))
+}
+
+// Share the lattice alignment across the two moment passes. Clusters
+// already in one compact image never need to initialize it.
+pub(super) struct Anchor {
+    pub origin: Vec3,
+    grid: std::cell::OnceCell<Option<exact::TranslationGrid>>,
+}
+
+impl Anchor {
+    #[inline]
+    pub(super) fn translated(&self, s: &System, p: Vec3, image: Vec3) -> Vec3 {
+        let grid = self
+            .grid
+            .get_or_init(|| exact::TranslationGrid::for_offsets(&s.cell.vectors()));
+        grid.as_ref()
+            .and_then(|g| g.relative(self.origin, p, image))
+            .unwrap_or_else(|| exact::displacement(self.origin, p, image, &s.cell.vectors()))
+    }
+}
+
+#[cold]
+fn precise_offset(s: &System, origin: Vec3, p: Vec3) -> (Vec3, Vec3, bool) {
+    let h = s.cell.vectors();
+    let mut image = s.cell.fractional(sub(p, origin)).map(|x| -x.round());
+    let mut local = exact::regions::reduced(origin, p, &h, image);
+    if local.iter().any(|x| x.abs() > 0.5) {
+        image = sub(image, local.map(f64::round));
+        local = exact::regions::reduced(origin, p, &h, image);
+    }
+    (exact::displacement(origin, p, image, &h), local, true)
+}
+
+fn accumulate<const PRECISE: bool>(
+    state: SpatialState<'_>,
+    mask: &[u8],
+    origin: Vec3,
+    error: f64,
+) -> Result<MassMoments> {
     let s = state.system;
+    let anchor = Anchor {
+        origin,
+        grid: Default::default(),
+    };
+    let displacement = |p: Vec3| {
+        if PRECISE {
+            precise_offset(s, origin, p)
+        } else {
+            offset(s, &anchor, p)
+        }
+    };
     let mut sums = match state.cpu {
+        _ if PRECISE => Sums::default(),
         Cpu::Portable => Sums::default(),
         #[cfg(target_arch = "x86_64")]
         Cpu::Wide(token) => {
             // SAFETY: token certifies the selected ISA.
-            unsafe { super::wide::first_moment(token, s, mask, origin) }
+            unsafe { super::wide::first_moment(token, s, mask, &anchor) }
         }
     };
     for (i, &keep) in mask.iter().enumerate().skip(sums.rows) {
         if keep == 0 {
             continue;
         }
-        let (d, f, wrapped) = offset(s, origin, s.positions[i]);
+        let (d, f, wrapped) = displacement(s.positions[i]);
         sums.wrapped |= wrapped;
         let m = s.masses[i];
         sums.mass[i % 8] += m;
@@ -472,23 +527,31 @@ fn moments(state: SpatialState<'_>, mask: &[u8], origin: Vec3) -> Result<MassMom
             sums.first[a][i % 8] += d[a] * m;
         }
     }
-    if (0..3).any(|a| sums.hi[a] - sums.lo[a] >= 0.5 - 16. * f64::EPSILON) {
+    let span = (0..3).map(|a| sums.hi[a] - sums.lo[a]).fold(0., f64::max);
+    const LIMIT: f64 = 0.5 - 16. * f64::EPSILON;
+    // The true offsets of an admissible cluster are bounded by half
+    // a cell. Include inverse residual and rounding at both extrema.
+    if !PRECISE && span >= LIMIT - error {
+        return accumulate::<true>(state, mask, origin, 0.);
+    }
+    if span >= LIMIT {
         return invalid("ambiguous periodic group image: fractional span reaches half a cell");
     }
     let mass: f64 = sums.mass.into_iter().sum();
     let mean = mul(sums.first.map(|x| x.into_iter().sum()), mass.recip());
     let mut variance = match state.cpu {
+        _ if PRECISE => [0.; 8],
         Cpu::Portable => [0.; 8],
         #[cfg(target_arch = "x86_64")]
         Cpu::Wide(token) => {
             // SAFETY: token certifies the selected ISA.
-            unsafe { super::wide::variance(token, s, mask, origin, mean, sums.wrapped) }
+            unsafe { super::wide::variance(token, s, mask, &anchor, mean, sums.wrapped) }
         }
     };
     for (i, &keep) in mask.iter().enumerate().skip(sums.rows) {
         if keep != 0 {
             let delta = if sums.wrapped {
-                offset(s, origin, s.positions[i]).0
+                displacement(s.positions[i]).0
             } else {
                 sub(s.positions[i], origin)
             };

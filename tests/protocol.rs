@@ -905,3 +905,154 @@ fn invalid_setup_arithmetic_has_a_location_and_respects_short_circuiting() {
         }
     }
 }
+
+#[test]
+fn fixed_deletions_also_conflict_across_first_firings() {
+    let mut setup = spec();
+    setup.system = setup.system.replicate([3, 1, 1]).unwrap();
+    let check = |body: &str| Protocol::from_spec(setup.clone(), body, "first.rmd");
+    // Two first firings can conflict. Report the second registration to
+    // fire, including the nominal order within one completed step.
+    for (body, line) in [
+        (
+            "for i in 2..4 {\nmodify delete id -3 every i steps\n}\nrun 3 steps",
+            2,
+        ),
+        (
+            "for i in 1000000000..2 by -1 {\nmodify delete id -3 every i steps\n}\nrun 4 steps",
+            2,
+        ),
+        (
+            "modify delete id -3 every 3 steps\nfor j in 1..2 {run 1 step\nmodify delete id (-3*j) every 1.5 fs}\nrun 2 steps",
+            1,
+        ),
+        (
+            "modify delete id -3 every 2 steps\nfor i in 1..2 {\nmodify delete id -3 every i steps}\nrun 2 steps",
+            1,
+        ),
+        (
+            "modify delete id -3 every 2 steps\nfor i in 0..2 {run 1 step}\nmodify delete id -3",
+            3,
+        ),
+        (
+            "for i in 1..2 {modify delete id -3}\nmodify delete id -3 every 3 steps\nrun 3 steps",
+            2,
+        ),
+        (
+            "if atoms>0 {modify delete id -3 every 4 steps} else {modify delete id -3 every 3 steps}\nmodify delete id -3 every 5 steps\nrun 5 steps",
+            2,
+        ),
+    ] {
+        let err = check(body)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {body}"));
+        let location = format!("first.rmd:{line}:1: cannot delete the same ID -3 twice");
+        assert!(err.to_string().contains(&location), "{body}: {err}");
+    }
+    for body in [
+        "for i in 2..4 {modify delete id -3 every i steps}\nrun 2 steps",
+        "for i in 2..4 {if i == 3 {break}\nmodify delete id -3 every i steps}\nrun 3 steps",
+        "if atoms>0 {modify delete id -3 every 4 steps} else {modify delete id -3 every 3 steps}\nrun 4 steps",
+        "if atoms<0 {modify delete id -3 every 3 steps}\nmodify delete id -3 every 4 steps\nrun 4 steps",
+        "for i in 2..4 {modify delete id id(0) every i steps}\nrun 3 steps",
+    ] {
+        for backend in backends() {
+            check(body)
+                .unwrap()
+                .execute(backend, 1, std::io::sink())
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn deletion_deadlines_follow_loop_paths_and_captures() {
+    let mut setup = spec();
+    setup.system = setup.system.replicate([3, 1, 1]).unwrap();
+    let check = |body: &str| Protocol::from_spec(setup.clone(), body, "loops.rmd");
+    for tail in [
+        "for i in 0..2 {run 1 step\ncontinue}",
+        "for i in 1..3 {run i steps}",
+        "for i in 1..3 {let n = i\nrun n steps\nif i==2 {break}}",
+        "for i in 0..3 {for j in 0..4 {run 1 step\nbreak}\ncontinue}",
+        "for i in 1..4 {if i == 2 {continue}\nrun 1 step}",
+        "for i in 0..3 {run 1 step\nif atoms>0 {continue}\nrun 2 steps}",
+        "for i in 0..9 {run 1 step\nbreak}\nrun 1 step",
+        "while true {run 2 steps\nbreak}",
+        "let k = 0\nwhile k < 2 {let k = k + 1\nrun 1 step\ncontinue}",
+        "for i in 0..1000000000000 {run 1 step\ncontinue}",
+    ] {
+        let source = format!("modify delete id -3 every dt fs\n{tail}");
+        let err = check(&source)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {source}"));
+        assert!(
+            err.to_string()
+                .contains("loops.rmd:1:1: cannot delete the same ID -3 twice"),
+            "{source} {err}"
+        );
+    }
+    for source in [
+        "for i in 1..2 {let p = i*dt\nmodify delete id -3 every (p*1.5) fs\nlet p = 22}\nrun 1 step\nrun 2 steps",
+        "for i in 0..3 {if i<2 {continue}\nmodify delete id -3 every 0.5 fs}\nrun 1 step",
+        "for i in 1..3 {run i steps\nmodify delete id -3 every 1 step}",
+        "for i in 1..1000 {let irrelevant = i}\nfor j in 1..3 {modify delete id -3 every j steps}\nrun 2 steps",
+        "for i in 1000..=1 by -1 {modify delete id -3 every i steps}\nrun 2 steps",
+        "let p = 1\nfor i in 1..1000 {let p = i}\nmodify delete id -3 every p steps\nrun 1998 steps",
+        "for i in 1..1000 {let x = i}\nmodify delete id -3 every dt fs\nwhile true {run 2 steps\nbreak}",
+        "modify delete id -3 every 250000250000 steps\nfor i in 1..=1000000 {run i steps}",
+    ] {
+        let err = check(source)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {source}"));
+        assert!(err.to_string().contains("twice"), "{err}");
+    }
+    for (body, edits) in [
+        (
+            "modify delete id -3 every 1 step\nfor i in 0..3 {run 1 step\nbreak\nrun 5 steps}",
+            1,
+        ),
+        (
+            "modify delete id -3 every 1 step\nfor i in 1..3 {if i==2 {continue}\nrun i steps}",
+            1,
+        ),
+        (
+            "modify delete id -3 every 1 step\nfor i in 0..8 {run 1 step\nif atoms>0 {break}}",
+            1,
+        ),
+        (
+            "for i in 0..3 {continue\nmodify delete id -3 every 1 step}\nrun 4 steps",
+            0,
+        ),
+        (
+            "for i in 1..3 {run 3 steps\nif i==2 {modify delete id -3 every i steps}}\nrun 2 steps",
+            1,
+        ),
+        (
+            "for i in 1..2 {let p = i*1.5\nmodify delete id -3 every p fs\nlet p = 0.25}\nrun 2 steps",
+            1,
+        ),
+        (
+            "for i in 0..0 {modify delete id -3 every 1 step}\nrun 2 steps",
+            0,
+        ),
+        (
+            "let p = 1\nfor i in 1..1000 {let p = i}\nmodify delete id -3 every p steps\nrun 1997 steps",
+            1,
+        ),
+        (
+            "let p = 10\nfor i in 1000..=1 by -1 {if i == 500 {break}\nlet p = i}\nmodify delete id -3 every p steps\nrun 2 steps",
+            0,
+        ),
+        (
+            "modify delete id id(0) every dt fs\nfor i in 1..3 {run i steps\ncontinue}",
+            3,
+        ),
+    ] {
+        for backend in backends() {
+            let program = check(body).unwrap();
+            let out = program.execute(backend, 1, std::io::sink()).unwrap();
+            assert_eq!(out.simulation.statistics().particle_edits, edits, "{body}");
+        }
+    }
+}

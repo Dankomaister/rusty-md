@@ -537,3 +537,90 @@ fn insertion_contacts_use_the_shortest_lattice_translation_in_packets_and_tails(
     }
     Ok(())
 }
+
+#[test]
+fn skew_prism_uses_closed_determinant_faces_in_packets_and_tails() -> Result<()> {
+    let cubic = Cell::orthorhombic([60.; 3])?;
+    let edges = [[4.2, 3.9, 6.1], [4.2, 3.97, 6.1], [5.4, -1.4, -1.6]];
+    let r = Region::prism([0.; 3], edges)?;
+    assert!(r.contains(edges[0], &cubic)?);
+    for index in [4, 16] {
+        let mut points: Vec<_> = (0..17).map(|k| [20. + k as f64, 10., 11.]).collect();
+        points[index] = edges[0];
+        let system = System::new(cubic, ["Ar"; 17], points)?;
+        for cpu in backends() {
+            let md = gas(system.clone(), cpu, 1)?;
+            assert_eq!(
+                Group::dynamic(Selection::Inside(r.clone().into())).ids(md.spatial()?)?,
+                [index as i64 + 1]
+            );
+        }
+    }
+
+    // Independent Cramer tests. The edges are integers. Scale just the
+    // replaced row so that even a one-ULP perturbation remains exact.
+    fn det([a, b, c]: [[i128; 3]; 3]) -> i128 {
+        a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+            + a[2] * (b[0] * c[1] - b[1] * c[0])
+    }
+    let h = [[4, 4, 6], [4, 5, 6], [6, -2, -2]];
+    let cell = Cell::new([[64., 0., 0.], [3., 64., 0.], [-4., 1., -64.]])?;
+    let origin = [18., 20., 22.];
+    for axes in [h, [h[1], h[0], h[2]]] {
+        for shift in [[0.; 3], cell.cartesian([1., -1., -1.])] {
+            let prism = Region::prism(origin, axes.map(|v| v.map(|x| x as f64)))?;
+            let prism = if shift == [0.; 3] {
+                prism
+            } else {
+                prism.periodic()?
+            };
+            let base: Vec3 = std::array::from_fn(|i| origin[i] + shift[i]);
+            for change in 0..7 {
+                let mut pts = vec![];
+                let mut expected = vec![];
+                // All 8 corners, 12 edge midpoints, 6 face centers and the center.
+                for k in 0..27 {
+                    let mut p: Vec3 = std::array::from_fn(|a| {
+                        base[a]
+                            + (0..3)
+                                .map(|j| axes[j][a] as f64 * ((k / [1, 3, 9][j]) % 3) as f64 / 2.)
+                                .sum::<f64>()
+                    });
+                    if change > 0 {
+                        let x = &mut p[(change - 1) / 2];
+                        *x = if change % 2 == 1 {
+                            x.next_up()
+                        } else {
+                            x.next_down()
+                        };
+                    }
+                    const UNIT: i128 = 1i128 << 50;
+                    let delta = std::array::from_fn(|a| {
+                        (p[a] * UNIT as f64) as i128 - (base[a] as i128) * UNIT
+                    });
+                    let inside = (0..3).all(|axis| {
+                        let mut m = axes;
+                        m[axis] = delta;
+                        (0..=det(axes).abs() * UNIT).contains(&(det(m) * det(axes).signum()))
+                    });
+                    assert_eq!(prism.contains(p, &cell)?, inside, "{p:?} {k} {change}");
+                    if inside {
+                        expected.push(k as i64 + 1);
+                    }
+                    pts.push(p);
+                }
+                let s = System::new(cell, ["Ar"; 27], pts)?;
+                for cpu in backends() {
+                    let md = gas(s.clone(), cpu, 1)?;
+                    assert_eq!(
+                        Group::dynamic(Selection::Inside(prism.clone().into()))
+                            .ids(md.spatial()?)?,
+                        expected,
+                        "{cpu:?} {shift:?} {change}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

@@ -452,3 +452,57 @@ fn recurring_delete_rejected_before_output_with_location_and_no_truncation() {
         }
     }
 }
+
+#[test]
+fn deletion_in_loops_fails_at_registration_before_any_output() {
+    let dir = Directory::new();
+    let script = dir.0.join("loop.rmd");
+    let existing = dir.0.join("saved.txt");
+    let new = dir.0.join("events.txt");
+    fs::copy("examples/argon-fcc.xyz", dir.0.join("argon-fcc.xyz")).unwrap();
+    let setup = include_str!("../examples/fixed.rmd")
+        .split("output")
+        .next()
+        .unwrap();
+    let prefix = format!(
+        "{setup}output print step to saved.txt\noutput print step to events.txt every 1 step\n"
+    );
+    fs::write(&existing, "original").unwrap();
+    for body in [
+        "modify delete id 1 every dt fs\nfor i in 0..2 {\n run 1 step\n continue\n}",
+        "modify delete id 1 every dt fs\nfor i in 1..3 {run i steps}",
+        "for i in 1..2 {\n  modify delete id 1 every i steps\n}\nrun 2 steps",
+        "for i in 2..=1 by -1 {\n let p = i * dt\n modify delete id 1 every p fs\n}\nrun 2 steps",
+        "for i in 2..4 {\n  modify delete id 1 every i steps\n}\nrun 3 steps",
+    ] {
+        let source = format!("{prefix}{body}");
+        let (row, line) = source
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains("modify"))
+            .unwrap();
+        let col = line.find("modify").unwrap();
+        let expected = format!(
+            "loop.rmd:{}:{}: cannot delete the same ID 1 twice",
+            row + 1,
+            col + 1
+        );
+        fs::write(&script, source).unwrap();
+        for cpu in ["portable", "avx512"] {
+            if cpu == "avx512" && !Backend::Avx512.is_available() {
+                continue;
+            }
+            for check in [true, false] {
+                let mut args = vec!["--backend", cpu, script.to_str().unwrap()];
+                if check {
+                    args.push("--check")
+                }
+                let out = cli(&args);
+                assert!(out.stdout.is_empty());
+                error(out, &expected);
+                assert_eq!(fs::read_to_string(&existing).unwrap(), "original");
+                assert!(!new.exists());
+            }
+        }
+    }
+}

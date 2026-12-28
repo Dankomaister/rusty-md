@@ -219,6 +219,12 @@ impl TranslationGrid {
         if matches!(*cell, [[_, 0., 0.], [0., _, 0.], [0., 0., _]]) {
             return None;
         }
+        Self::for_offsets(cell)
+    }
+
+    // Two moving endpoints need the full sum even in a rectangular
+    // cell. Only a single translated point can use one FMA per axis.
+    pub fn for_offsets(cell: &Tensor) -> Option<Self> {
         let high = cell.iter().flatten().map(|&x| biased_exponent(x)).max()?;
         // Shift a 53-bit significand by at most eight bits and keep
         // the unit normal. Smaller entries must round-trip exactly.
@@ -239,20 +245,29 @@ impl TranslationGrid {
 
     #[inline]
     pub fn translate(&self, p: Vec3, image: Vec3) -> Option<Vec3> {
+        self.relative([0.; 3], p, image)
+    }
+
+    /// Round p - a + image H after the five aligned terms cancel.
+    #[inline]
+    pub fn relative(&self, a: Vec3, p: Vec3, image: Vec3) -> Option<Vec3> {
         let n = image.map(|v| v as i64);
         let mut q = [0.; 3];
         for (k, &x) in p.iter().enumerate() {
             // Each term has magnitude < 2^124, including the products
             // of a 61-bit lattice coefficient and a signed i64.
             // A smaller exponent wraps outside the supported window.
-            let shift = biased_exponent(x).wrapping_sub(self.low);
-            let mut total = if shift <= 124 - 53 {
-                i128::from(signed_significand(x)) << shift
-            } else if x == 0. {
-                0
-            } else {
-                return None;
+            let lift = |x: f64| {
+                let shift = biased_exponent(x).wrapping_sub(self.low);
+                if shift <= 124 - 53 {
+                    Some(i128::from(signed_significand(x)) << shift)
+                } else if x == 0. {
+                    Some(0)
+                } else {
+                    None
+                }
             };
+            let mut total = lift(x)? - lift(a[k])?;
             for (&count, row) in n.iter().zip(&self.h) {
                 total += i128::from(count) * i128::from(row[k]);
             }
@@ -326,15 +341,7 @@ fn face_sum(
     axis: usize,
     n: i64,
 ) -> Ordering {
-    let (b, c) = (h[(axis + 1) % 3], h[(axis + 2) % 3]);
-    let mut sum = [0; 3 * N];
-    for (p, count) in points.into_iter().chain([(h[axis], -n)]) {
-        for (i, x) in p.into_iter().enumerate() {
-            let (j, k) = ((i + 1) % 3, (i + 2) % 3);
-            volume_term(&mut sum, count, [x, b[j], c[k]]);
-            volume_term(&mut sum, -count, [x, b[k], c[j]]);
-        }
-    }
+    let sum = face_terms(points, h, axis, n);
     let mut carry = 0;
     let mut magnitude = 0;
     for word in sum {
@@ -347,6 +354,24 @@ fn face_sum(
     } else {
         magnitude.cmp(&0)
     }
+}
+
+fn face_terms(
+    points: impl IntoIterator<Item = (Vec3, i64)>,
+    h: &Tensor,
+    axis: usize,
+    n: i64,
+) -> [i128; 3 * N] {
+    let (b, c) = (h[(axis + 1) % 3], h[(axis + 2) % 3]);
+    let mut sum = [0; 3 * N];
+    for (p, count) in points.into_iter().chain([(h[axis], -n)]) {
+        for (i, x) in p.into_iter().enumerate() {
+            let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+            volume_term(&mut sum, count, [x, b[j], c[k]]);
+            volume_term(&mut sum, -count, [x, b[k], c[j]]);
+        }
+    }
+    sum
 }
 
 /// Compare |b - a + image H| with the exact sum of cutoff and skin.
@@ -436,6 +461,9 @@ mod tests {
             for a in [h[0], p, p.map(|x| -x), [f64::from_bits(1); 3]] {
                 let expected = distance(a, p, image, &h, 0., 0.).1;
                 let d = displacement(a, p, image, &h);
+                if let Some(q) = grid.as_ref().and_then(|g| g.relative(a, p, image)) {
+                    assert_eq!(q.map(f64::to_bits), expected.map(f64::to_bits));
+                }
                 assert_eq!(
                     d.map(f64::to_bits),
                     expected.map(f64::to_bits),
@@ -458,6 +486,12 @@ mod tests {
             let h = [[x, -y, 0.], [x, x, -x], [-x, 0., x]];
             assert_eq!(TranslationGrid::new(&h).is_some(), high >= 61);
             assert!(TranslationGrid::new(&[[z; 3], h[1], h[2]]).is_none());
+            if high >= 61 {
+                let cube = [[x, 0., 0.], [0., x, 0.], [0., 0., x]];
+                let g = TranslationGrid::for_offsets(&cube).unwrap();
+                let d = g.relative([y; 3], [x; 3], [-1.; 3]).unwrap();
+                assert_eq!(d, [-y; 3]);
+            }
             for e in [0, high - 9, high - 8, high, high + 62, high + 63, high + 64] {
                 if e > 2046 {
                     continue;

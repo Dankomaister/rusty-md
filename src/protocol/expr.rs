@@ -141,7 +141,7 @@ impl Field {
     fn read(
         self,
         md: &SpatialState<'_>,
-        scope: Option<&crate::simulation::Subset>,
+        scope: Option<&crate::simulation::Subset<'_>>,
     ) -> Result<Number> {
         let s = md.system;
         let missing = || Error("requested observable missing at this step".into());
@@ -171,9 +171,15 @@ impl Field {
                 return Ok(Number::Int(*id as i128));
             }
             Self::Volume => s.cell.volume(),
-            Self::Temperature => sample()?.temperature,
+            Self::Temperature => match scope {
+                Some(s) => s.group.temperature(*md)?,
+                None => sample()?.temperature,
+            },
             Self::TargetTemperature => md.target.unwrap_or(0.),
-            Self::Kinetic => sample()?.kinetic,
+            Self::Kinetic => match scope {
+                Some(s) => s.group.kinetic(*md)?,
+                None => sample()?.kinetic,
+            },
             Self::Potential => sample()?.potential.ok_or_else(missing)?,
             Self::Total => sample()?.total_energy().ok_or_else(missing)?,
             Self::Pressure => {
@@ -574,6 +580,10 @@ impl Expr {
         }
     }
 
+    pub fn is_slot(&self, slot: usize) -> bool {
+        matches!(*self.node, Node::Slot(i) if i == slot)
+    }
+
     // A scheduled command captures ordinary variables and loop indices
     // once. State lookups and named measurements can change at each tick.
     pub fn fixed_when_captured(&self) -> bool {
@@ -741,13 +751,13 @@ impl Expr {
             Node::Literal(x) => *x,
             Node::Slot(i) => ctx.env.vars[*i],
             Node::Group(h, field) => field.read(ctx.env.group(*h), ctx.md.spatial()?)?,
-            Node::Live(field) => field.read(
-                &SpatialState {
-                    sample: ctx.sample(),
-                    ..ctx.md.spatial()?
-                },
-                ctx.subset,
-            )?,
+            Node::Live(field) => {
+                let mut view = ctx.md.spatial()?;
+                if ctx.subset.is_some() && field.need() >= Need::Energy {
+                    view.sample = ctx.sample()?;
+                }
+                field.read(&view, ctx.subset)?
+            }
             Node::Read(slot, selector) => {
                 selector.get(ctx.env.result(*slot).track.borrow().reading(), || {
                     let Selector::Bin(x) = selector else {

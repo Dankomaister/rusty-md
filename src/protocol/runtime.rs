@@ -349,6 +349,10 @@ impl Engine<'_> {
                     subset: subset.as_ref(),
                     ..ctx
                 };
+                // Fail an invalid thermodynamic selection before opening the file.
+                if matches!(format, Format::Thermo) && scoped.subset.is_some() {
+                    scoped.sample()?;
+                }
                 let writer: &mut dyn Write = if let Some(path) = &dest.path {
                     writer(self.paths, &mut self.files, path, at)?
                 } else {
@@ -458,7 +462,7 @@ fn write(format: &Format, out: &mut dyn Write, ctx: &Context<'_>) -> Result<()> 
             .write_frame(out, Some((md.step(), md.time())), ctx.mask())?,
         Format::Thermo => {
             let s = ctx
-                .sample()
+                .sample()?
                 .ok_or_else(|| Error("missing thermodynamic sample".into()))?;
             let u = s
                 .potential

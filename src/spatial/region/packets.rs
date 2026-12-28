@@ -155,17 +155,13 @@ fn test(
             );
             guarded(le(v(0.), proj), away(proj, tol))?
         }
-        Prism(c, axes) => {
+        Prism(c, axes, guard) => {
+            let error = v(guard[translated as usize]);
             let d = offset(*c);
             let mut inside = active;
             let mut uncertain = 0;
             for row in axes.reciprocal {
                 let t = dot(d, broadcast(row));
-                let size = dot(d.map(|x| _mm512_abs_pd(x)), broadcast(row.map(f64::abs)));
-                let error = _mm512_mul_pd(
-                    v(16. * f64::EPSILON),
-                    _mm512_add_pd(v(1. + extra_size(translated, *c, row)), size),
-                );
                 let distance =
                     _mm512_min_pd(_mm512_abs_pd(t), _mm512_abs_pd(_mm512_sub_pd(v(1.), t)));
                 uncertain |= active & _mm512_cmp_pd_mask::<_CMP_NGT_UQ>(distance, error);

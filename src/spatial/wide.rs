@@ -1,6 +1,9 @@
 //! Native blocks for spatial queries. Keep masks in atom order through
 //! selection, reductions and exclusion checks, including incomplete tails.
-use super::{group::Mask, search::Search};
+use super::{
+    group::{Anchor, Mask},
+    search::Search,
+};
 use crate::avx512::{Avx512, V, lanes, mask8, vector, xyz8};
 use crate::{Result, System, Vec3};
 use std::arch::x86_64::*;
@@ -230,8 +233,8 @@ pub(super) fn properties(
 // fractional span in registers, revisiting only translated lanes exactly.
 #[inline]
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-fn offsets(s: &System, points: &[Vec3; 8], keep: u8, origin: Vec3) -> (Triple, Triple, bool) {
-    let d = sub(xyz8(points), broadcast(origin));
+fn offsets(s: &System, points: &[Vec3; 8], keep: u8, anchor: &Anchor) -> (Triple, Triple, bool) {
+    let d = sub(xyz8(points), broadcast(anchor.origin));
     let f = s.cell.reciprocal.map(|row| dot(d, broadcast(row)));
     let mut changed = 0;
     for x in f {
@@ -241,22 +244,43 @@ fn offsets(s: &System, points: &[Vec3; 8], keep: u8, origin: Vec3) -> (Triple, T
     if changed == 0 {
         return (d, f, false);
     }
+    let d = translated_packet(s, points, anchor, d, f, changed);
+    // Project the reduced Cartesian packet. Subtracting a large integer
+    // directly from a fractional projection can lose a half-period tie.
+    (d, s.cell.reciprocal.map(|row| dot(d, broadcast(row))), true)
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
+fn translated_packet(
+    s: &System,
+    points: &[Vec3; 8],
+    anchor: &Anchor,
+    d: Triple,
+    f: Triple,
+    mut changed: u8,
+) -> Triple {
     let mut d = d.map(lanes);
-    let mut f = f.map(lanes);
+    let fractions = f.map(lanes);
     while changed != 0 {
         let j = changed.trailing_zeros() as usize;
         changed &= changed - 1;
-        let (q, u, _) = super::group::offset(s, origin, points[j]);
+        let image = std::array::from_fn(|a| -fractions[a][j].round());
+        let local = anchor.translated(s, points[j], image);
         for a in 0..3 {
-            d[a][j] = q[a];
-            f[a][j] = u[a];
+            d[a][j] = local[a];
         }
     }
-    (d.map(vector), f.map(vector), true)
+    d.map(vector)
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
-pub(super) fn first_moment(_: Avx512, s: &System, mask: &[u8], origin: Vec3) -> super::group::Sums {
+pub(super) fn first_moment(
+    _: Avx512,
+    s: &System,
+    mask: &[u8],
+    anchor: &Anchor,
+) -> super::group::Sums {
     let mut mass = _mm512_setzero_pd();
     let mut sum = [mass; 3];
     let mut lo = [mass; 3];
@@ -268,7 +292,7 @@ pub(super) fn first_moment(_: Avx512, s: &System, mask: &[u8], origin: Vec3) -> 
         if keep == 0 {
             continue;
         }
-        let (d, f, translated) = offsets(s, points, keep, origin);
+        let (d, f, translated) = offsets(s, points, keep, anchor);
         wrapped |= translated;
         let m = vector(s.masses.as_chunks::<8>().0[i]);
         mass = _mm512_mask_add_pd(mass, keep, mass, m);
@@ -293,7 +317,7 @@ pub(super) fn variance(
     _: Avx512,
     s: &System,
     mask: &[u8],
-    origin: Vec3,
+    anchor: &Anchor,
     mean: Vec3,
     wrapped: bool,
 ) -> [f64; 8] {
@@ -304,9 +328,9 @@ pub(super) fn variance(
             continue;
         }
         let d = if wrapped {
-            offsets(s, points, keep, origin).0
+            offsets(s, points, keep, anchor).0
         } else {
-            sub(xyz8(points), broadcast(origin))
+            sub(xyz8(points), broadcast(anchor.origin))
         };
         let r = sub(d, broadcast(mean));
         let m = vector(s.masses.as_chunks::<8>().0[i]);

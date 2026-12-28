@@ -124,7 +124,7 @@ impl Reading {
 
 #[derive(Clone, Copy)]
 struct Context<'a> {
-    subset: Option<&'a crate::simulation::Subset>,
+    subset: Option<&'a crate::simulation::Subset<'a>>,
     env: &'a Environment,
     md: &'a Simulation,
 }
@@ -136,8 +136,11 @@ impl Context<'_> {
     fn mask(&self) -> Option<&[u8]> {
         self.subset.map(|s| s.mask.as_slice())
     }
-    fn sample(&self) -> Option<crate::Sample> {
-        self.subset.map_or_else(|| self.md.sample(), |s| s.sample)
+    fn sample(&self) -> Result<Option<crate::Sample>> {
+        match self.subset {
+            Some(scope) => self.md.subset_sample(scope).map(Some),
+            None => Ok(self.md.sample()),
+        }
     }
 }
 

@@ -18,7 +18,7 @@ pub(super) enum Period {
 }
 
 impl Period {
-    fn new(n: Number, unit: Option<f64>, dt: f64, every: bool) -> Result<Self> {
+    pub(super) fn new(n: Number, unit: Option<f64>, dt: f64, every: bool) -> Result<Self> {
         if every && !positive(n.float()) {
             return invalid("every requires a positive interval");
         }

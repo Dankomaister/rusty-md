@@ -6,6 +6,47 @@ use super::{Fixed, N, Vec3, volume_term};
 type Terms = [i128; 3 * N];
 type Total = [u64; 6 * N];
 
+// A signed leading word and its binary scale. The full determinant
+// can exceed the binary64 exponent range even if its ratio is small.
+fn leading(terms: Terms) -> (f64, i32) {
+    let value = Fixed::normalize(terms);
+    let w = &value.words;
+    let Some(i) = w.iter().rposition(|&x| x != 0) else {
+        return (0., 0);
+    };
+    let shift = w[i].leading_zeros();
+    let mut top = w[i] << shift;
+    if i > 0 && shift > 0 {
+        top |= w[i - 1] >> (64 - shift);
+    }
+    let a = top as f64;
+    (
+        if value.negative { -a } else { a },
+        (64 * i) as i32 - shift as i32,
+    )
+}
+
+// Slow replay for uncertain compact-cluster spans. Subtract the image
+// from the *numerator* of Cramer's rule before rounding either determinant.
+// A half-period has the same significand as the volume, one power lower.
+#[cold]
+pub(crate) fn reduced(a: Vec3, b: Vec3, h: &crate::Tensor, image: Vec3) -> Vec3 {
+    let (v, e) = leading(super::face_terms([(h[0], 1)], h, 0, 0));
+    std::array::from_fn(|i| {
+        let (x, k) = leading(super::face_terms(
+            [(b, 1), (a, -1)],
+            h,
+            i,
+            -(image[i] as i64),
+        ));
+        if x == 0. {
+            0.
+        } else {
+            x / v * 2f64.powi(k - e)
+        }
+    })
+}
+
 // On a diagonal axis the reciprocal estimate can land on the wrong side
 // of a half period. Walk toward zero only while the exact distance shrinks.
 #[cold]
@@ -90,14 +131,12 @@ impl Point<'_> {
     }
 
     #[cold]
-    pub(crate) fn face_from(
-        self,
-        c: Vec3,
-        h: &crate::Tensor,
-        axis: usize,
-        n: i64,
-    ) -> std::cmp::Ordering {
-        super::face_sum(self.relative(c), h, axis, n)
+    pub(crate) fn prism(self, c: Vec3, h: &crate::Tensor) -> bool {
+        let sign = super::face(h[0], h, 0, 0);
+        (0..3).all(|i| {
+            super::face_sum(self.relative(c), h, i, 0) != sign.reverse()
+                && super::face_sum(self.relative(c), h, i, 1) != sign
+        })
     }
 
     #[cold]

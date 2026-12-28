@@ -547,3 +547,52 @@ fn feedback_and_output_at_one_step_see_their_own_sample_levels() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn guarded_selected_fields_follow_empty_populations_in_event_order() -> Result<()> {
+    let events = "
+        group dynamic guest element C
+        modify delete group guest
+        output print (atoms > 0 and temperature > 0) select element C
+        compute value (atoms > 0 and temperature > 0) select element C as first
+        output print first first.atoms
+        output print (atoms == 0 or temperature > 0) kinetic group guest
+        output print (guest.count == 0 or guest.rg > 0) (guest.count > 0 and guest.com_x > 0)
+        modify insert C at 8 8 8 A velocity 0.01 0 0 A/fs every 2 steps
+        compute value (atoms > 0 and temperature > 0) group guest as early every 1 step
+        modify delete group guest every 3 steps
+        compute value (atoms > 0 and temperature > 0) select element C as hot every 1 step
+        compute value (guest.count > 0 and guest.temperature > 0) as named every 1 step
+        output print step early hot named hot.atoms (atoms == 0 or temperature > 0) group guest every 1 step
+        output print (atoms > 0 and pressure > 0) (atoms == 0 or potential == 0) select element C every 1 step
+    ";
+    for cpu in backends() {
+        for runs in ["run 3 steps", "run 1 step\nrun 1 step\nrun 1 step"] {
+            let (state, text) = run(&format!("{events}{runs}"), cpu)?;
+            assert_eq!(
+                text,
+                "0\n0 0\n1 0\n1 0\n1 0 0 0 0 1\n0 1\n2 1 1 1 1 1\n1 1\n3 1 0 0 0 1\n0 1\n"
+            );
+            let guest = Group::dynamic(Selection::Element("C".into()));
+            let md = &state.simulation;
+            assert_eq!(guest.kinetic(md.spatial()?)?, 0.);
+            assert!(guest.temperature(md.spatial()?).is_err());
+            assert!(guest.moments(md.spatial()?).is_err());
+            assert!(md.group_sample(&guest).is_err());
+        }
+        for action in [
+            "output print temperature group absent",
+            "compute value (atoms == 0 and temperature > 0) select element Xe as hot",
+            "output print (atoms > 0 or temperature > 0) select element Xe",
+            "output print absent.rg",
+            "output print absent.com_x",
+            "output thermo group absent",
+        ] {
+            let e = run(&format!("group dynamic absent element Xe\n{action}"), cpu)
+                .err()
+                .unwrap();
+            assert!(e.to_string().contains("empty group"), "{action}: {e}");
+        }
+    }
+    Ok(())
+}

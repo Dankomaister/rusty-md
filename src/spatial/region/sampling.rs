@@ -127,7 +127,7 @@ impl<'a> Piece<'a> {
                 end: b,
                 ..
             } => PI / 3. * dot(*axis, *axis).sqrt() * (a * a + a * b + b * b),
-            Shape::Prism(_, basis) => basis.volume(),
+            Shape::Prism(_, basis, _) => basis.volume(),
             _ => width.into_iter().product(),
         };
         Ok(Self {
@@ -178,7 +178,7 @@ impl<'a> Piece<'a> {
                 let radial = mul(add(mul(e1, cos), mul(e2, sin)), scale * r * u[2].sqrt());
                 add(add(*base, mul(*axis, t)), radial)
             }
-            Shape::Prism(origin, basis) => add(*origin, basis.cartesian(u)),
+            Shape::Prism(origin, basis, _) => add(*origin, basis.cartesian(u)),
             _ => std::array::from_fn(|i| self.lo[i] + self.width[i] * u[i]),
         }
     }
