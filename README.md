@@ -2,7 +2,7 @@
 
 Run molecular dynamics for a single periodic system from a [script](docs/PROTOCOL.md) or the Rust API. Equilibrate under NVT, start NVE production in place, change the target temperature, schedule measurements, follow atom groups, or insert and remove atoms in moving regions. Each trajectory retains its force evaluator and CPU worker team or CUDA device resources across runs.
 
-Development version **0.2.1** targets a few hundred to a few thousand atoms. It supports Lennard-Jones, Morse, NEP4 and NEP4 with universal ZBL. The [design](DESIGN.md) and [implementation notes](docs/ARCHITECTURE.md) describe the specialized velocity Verlet integrators.
+Development version **0.3.0** targets a few hundred to a few thousand atoms. It supports Lennard-Jones, Morse, NEP4 and NEP4 with universal ZBL. The [design](DESIGN.md) and [implementation notes](docs/ARCHITECTURE.md) describe the specialized velocity Verlet integrators.
 
 ## Quick start
 

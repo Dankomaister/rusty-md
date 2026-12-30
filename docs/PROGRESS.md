@@ -1,8 +1,14 @@
 # Project progress
 
+## Design 0.9
+
+Version **0.3.0** adds an optional [CUDA backend](CUDA.md) for a single trajectory. Choose `--backend portable`, `--backend avx512` or `--backend cuda` explicitly. CPU builds still support Rust 1.89. The CUDA build uses Rust 1.99.1 and the pinned NVIDIA cuda-oxide toolchain.
+
+The [execution guide](NATIVE.md#design-09) describes GPU residency, explicit readbacks and the CPU optimizations. The [validation guide](VALIDATION.md#design-09) covers complete output records, captured deletion schedules and closed periodic regions. Initial Maxwell draws now follow signed atom IDs, so custom IDs can change the seeded velocities. Physical multi-GPU operation and scaling remain unverified.
+
 ## Design 0.8
 
-The package version is 0.2.1. [Design 0.8](../DESIGN.md) adds [groups, selections and regions](PROTOCOL.md#regions-groups-and-selections). Both CPU backends support the same spatial operations and specialize fixed, ramped and expression-driven thermostat targets. See the [CPU execution paths](NATIVE.md) and [validation guide](VALIDATION.md#spatial-and-measurement-checks-for-design-08).
+Version 0.2.1 was the last patch for design 0.8, which added [groups, selections and regions](PROTOCOL.md#regions-groups-and-selections). Both CPU backends support the same spatial operations and specialize fixed, ramped and expression-driven thermostat targets. See the [CPU execution paths](NATIVE.md) and [validation guide](VALIDATION.md#spatial-and-measurement-checks-for-design-08).
 
 ### Patch 0.2.1
 

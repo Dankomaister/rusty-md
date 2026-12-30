@@ -503,7 +503,7 @@ checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rusty-md"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "cuda-core",
  "cuda-device",
