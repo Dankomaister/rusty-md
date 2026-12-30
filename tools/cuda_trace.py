@@ -5,6 +5,8 @@ For fixed-population runs --warmup excludes the first integration steps.
 --balanced requires matching device allocations and releases at process exit.
 For --rebuilds pass a file of absolute one-based step numbers, one per line,
 from a separate diagnostic replay of the same starting state and schedule.
+If the single-GPU benchmark grows its neighbor allocation, also supply
+the diagnostic CUPTI CSV with --stepwise and the requested --interval.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -63,7 +65,32 @@ def memory(rows, balanced=False):
             raise ValueError(f"device {device} has {len(live[device])} unmatched allocations")
 
 
-def summarize(rows, warmup, expected, resident, rebuilds, balanced=False):
+def read_rebuilds(path, steps):
+    """Check absolute indices, including the diagnostic warmup steps."""
+    numbers = list(map(int, path.read_text().split()))
+    if numbers != sorted(set(numbers)) or any(not 1 <= i <= steps for i in numbers):
+        raise ValueError("expected strictly increasing rebuild steps in the traced run")
+    return set(numbers)
+
+
+def check_resident(rows, begin, end):
+    """Check both ends of a host operation crossing into the window."""
+    for r in rows:
+        kind, name = r["kind"], r["name"]
+        if kind == "sync":
+            # A stream wait is an ordering edge on the device. Host
+            # synchronization may start early and return after the window.
+            bad = name != "wait" and begin <= r["end_ns"] < end
+        elif kind in {"copy", "memory"} or (kind == "api" and name.startswith(POLL)):
+            bad = r["start_ns"] < end and (r["start_ns"] >= begin or r["end_ns"] > begin)
+        else:
+            continue
+        if bad:
+            raise ValueError(f"intermediate host operation {r}")
+
+
+def summarize(rows, warmup, expected, resident, rebuilds, balanced=False,
+              stepwise=None, interval=None):
     kernels = [x for x in rows if x["kind"] == "kernel"]
     if not kernels:
         raise ValueError("no kernel records")
@@ -71,6 +98,28 @@ def summarize(rows, warmup, expected, resident, rebuilds, balanced=False):
     totals(rows)
     memory(rows, balanced)
     drifts = [i for i, x in enumerate(kernels) if x["name"] == "drift"]
+    growth = {}
+    builds = None
+    if stepwise is not None:
+        from cuda_resize import reconcile
+        if expected is None or interval is None or rebuilds is None:
+            raise ValueError("--stepwise needs --steps, --interval and --rebuilds")
+        diagnostic = load(stepwise)
+        if balanced:
+            print("stepwise trace")
+            memory(diagnostic, True)
+        builds = read_rebuilds(rebuilds, warmup + expected)
+        drifts, growth = reconcile(rows, diagnostic, warmup, expected, interval, builds)
+        for event in growth.values():
+            print(f"resize step {event.step} target {event.target} masked {event.masked} "
+                  f"allocated {event.allocated} released {event.released} "
+                  f"HtoD {event.uploaded} DtoH {event.downloaded} "
+                  f"stepwise DtoH {event.replay_downloaded} bytes")
+    elif interval is not None:
+        raise ValueError("--interval is only used with --stepwise")
+    elif drifts and kernels[drifts[0]]["node"] and any(
+            x["name"] == "kick" and not x["node"] for x in kernels):
+        raise ValueError("resumed step found, supply the matching --stepwise trace")
     if expected is not None and len(drifts) != warmup + expected:
         raise ValueError(f"{len(drifts)} drifts, expected {warmup + expected}")
     if not drifts and not resident:
@@ -86,7 +135,9 @@ def summarize(rows, warmup, expected, resident, rebuilds, balanced=False):
             if start and kernels[start - 1]["name"] == "control":
                 start -= 1
             end = drifts[step + 1] if step + 1 < len(drifts) else len(kernels)
-            stop = next((i for i in range(drifts[step], end)
+            resume = growth.get(step + 1)
+            search = resume.kick if resume else drifts[step]
+            stop = next((i for i in range(search, end)
                          if kernels[i]["name"] in {"finish", "finish_nve"}), None)
             if stop is None:
                 raise ValueError(f"no completion for step {step + 1}")
@@ -106,18 +157,16 @@ def summarize(rows, warmup, expected, resident, rebuilds, balanced=False):
         print("integration window", len(drifts) - warmup, "steps")
         totals(interval)
         if resident:
-            unexpected = [r for r in interval if r["kind"] in {"copy", "memory", "api"}
-                          or (r["kind"] == "sync" and r["name"] != "wait"
-                              and r["end_ns"] < end)]
-            if unexpected:
-                raise ValueError(f"intermediate host operation {unexpected[0]}")
+            check_resident(rows, begin, end)
         if rebuilds is not None:
-            builds = set(map(int, rebuilds.read_text().split()))
+            if builds is None:
+                builds = read_rebuilds(rebuilds, len(drifts))
             phases = defaultdict(list)
             for i in range(warmup, len(drifts)):
                 start, stop = bounds(i)
                 us = (kernels[stop]["end_ns"] - kernels[start]["start_ns"]) / 1000
-                phases["rebuild" if i + 1 in builds else "ordinary"].append(us)
+                name = "rebuild" if i + 1 in builds else "ordinary"
+                phases["resize" if i + 1 in growth else name].append(us)
             for name, times in phases.items():
                 print(name, len(times), f"GPU median {median(times):.3f} us")
     print("name device launches median_us total_us regs local_bytes blocks threads graph_nodes")
@@ -139,5 +188,8 @@ if __name__ == "__main__":
     parser.add_argument("--resident", action="store_true")
     parser.add_argument("--balanced", action="store_true")
     parser.add_argument("--rebuilds", type=Path)
+    parser.add_argument("--stepwise", type=Path, help="trace of the RMD_REBUILD_STEPS replay")
+    parser.add_argument("--interval", help="benchmark OUTPUT argument, e.g. 0, 100 or full:4")
     args = parser.parse_args()
-    summarize(load(args.trace), args.warmup, args.steps, args.resident, args.rebuilds, args.balanced)
+    summarize(load(args.trace), args.warmup, args.steps, args.resident, args.rebuilds,
+              args.balanced, args.stepwise, args.interval)
