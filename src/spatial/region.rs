@@ -126,6 +126,16 @@ fn finite(p: Vec3) -> bool {
     p.into_iter().all(f64::is_finite)
 }
 
+// Enclose exact sums used to derive candidate boxes. TwoSum gives the
+// signed residual, so representable endpoints stay put. Explicit block
+// coordinates are also its physical faces and never pass through here.
+fn upper_sum(a: f64, b: f64) -> f64 {
+    let sum = a + b;
+    let v = sum - a;
+    let residual = (a - (sum - v)) + (b - v);
+    if residual > 0. { sum.next_up() } else { sum }
+}
+
 impl Bounds {
     const ALL: Self = Self {
         lo: [f64::NEG_INFINITY; 3],
@@ -152,13 +162,26 @@ impl Bounds {
 
     fn around(center: Vec3, r: Vec3) -> Result<Self> {
         let bounds = Self {
-            lo: sub(center, r),
-            hi: add(center, r),
+            lo: combine(center, r, |x, r| -upper_sum(-x, r)),
+            hi: combine(center, r, upper_sum),
         };
         if !bounds.finite() {
             return invalid("non-finite region extent");
         }
         Ok(bounds)
+    }
+
+    // Evaluate the shift to the midpoint as (lo - point) + half in
+    // both paths. Forming lo + half first can lose part of the width
+    // when the region and point share a large translation. The projection
+    // guard already covers rounding on the scale of |d| + half.
+    fn slab(self, cell: &Cell) -> Option<(Vec3, Vec3)> {
+        let half = mul(sub(self.hi, self.lo), 0.5);
+        if half.iter().any(|&r| r < 0.) {
+            return None;
+        }
+        let extent = cell.reciprocal.map(|row| dot(row.map(f64::abs), half));
+        Some((half, extent))
     }
 
     fn contains(self, p: Vec3) -> bool {
@@ -271,8 +294,8 @@ impl Region {
             hi: origin,
         };
         for edge in edges {
-            bounds.lo = add(bounds.lo, edge.map(|v| v.min(0.)));
-            bounds.hi = add(bounds.hi, edge.map(|v| v.max(0.)));
+            bounds.lo = combine(bounds.lo, edge, |x, e| -upper_sum(-x, (-e).max(0.)));
+            bounds.hi = combine(bounds.hi, edge, |x, e| upper_sum(x, e.max(0.)));
         }
         if !bounds.finite() {
             return invalid("non-finite prism extent");
@@ -506,10 +529,10 @@ impl Region {
     }
 
     fn images(&self, p: Vec3, cell: &Cell, first: bool) -> Result<usize> {
-        let half = mul(sub(self.bounds.hi, self.bounds.lo), 0.5);
-        let mid = add(self.bounds.lo, half);
-        let d = sub(mid, p);
-        let extent = cell.reciprocal.map(|row| dot(row.map(f64::abs), half));
+        let Some((half, extent)) = self.bounds.slab(cell) else {
+            return Ok(0);
+        };
+        let d = add(sub(self.bounds.lo, p), half);
         let ranges = images(cell, d, extent)?;
         let mut count = 0;
         for a in ranges[0].clone() {

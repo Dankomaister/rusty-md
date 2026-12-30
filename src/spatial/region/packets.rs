@@ -191,12 +191,11 @@ fn repeated(region: &Region, base: &Region, p: Triple, cell: &Cell, active: u8) 
     let v = _mm512_set1_pd;
     let le = |x, y| _mm512_cmp_pd_mask::<_CMP_LE_OQ>(x, y);
     let next = |x| _mm512_add_pd(x, v(1.));
-    let half = crate::geometry::mul(crate::geometry::sub(base.bounds.hi, base.bounds.lo), 0.5);
-    let mid = crate::geometry::add(base.bounds.lo, half);
-    let d = sub(broadcast(mid), p);
-    let extent = cell
-        .reciprocal
-        .map(|row| crate::geometry::dot(row.map(f64::abs), half));
+    let Some((half, extent)) = base.bounds.slab(cell) else {
+        return Ok(0);
+    };
+    let delta = sub(broadcast(base.bounds.lo), p);
+    let d: Triple = std::array::from_fn(|i| _mm512_add_pd(delta[i], v(half[i])));
     let bound = d.map(|x| _mm512_mask_reduce_max_pd(active, _mm512_abs_pd(x)));
     let (size, residual) = cell.image_bounds(bound);
     let padding =

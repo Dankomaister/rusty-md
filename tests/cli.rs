@@ -506,3 +506,195 @@ fn deletion_in_loops_fails_at_registration_before_any_output() {
         }
     }
 }
+
+fn review_backends() -> impl Iterator<Item = &'static str> {
+    std::iter::once("portable").chain(Backend::Avx512.is_available().then_some("avx512"))
+}
+
+#[test]
+fn failed_record_leaves_files_and_stdout_untouched() {
+    for backend in review_backends() {
+        let dir = Directory::new();
+        let file = dir.0.join("saved.txt");
+        for (setup, action, problem) in [
+            ("", "print step temperature select element C", "empty group"),
+            (
+                "",
+                "print \"a\" step kinetic last_id select element C",
+                "empty",
+            ),
+            (
+                "",
+                "print step (1 / step) temperature select element C",
+                "zero",
+            ),
+            ("", "thermo select element C", "empty group"),
+            (
+                "compute msd as d every 10 steps\nif atoms > 0 { run 1 step }\n",
+                "result d",
+                "no sample yet",
+            ),
+            (
+                "group dynamic missing element C\nregion r sphere center missing.com_x 0 0 A radius 2 A\n",
+                "xyz select inside r",
+                "empty group",
+            ),
+        ] {
+            let line = SETUP.lines().count() + setup.lines().count() + 1;
+            for (dest, existing) in [
+                (" to saved.txt", true),
+                (" to saved.txt", false),
+                ("", false),
+            ] {
+                if existing {
+                    fs::write(&file, "sentinel").unwrap();
+                }
+                let path = make_input(&dir, &format!("{setup}output {action}{dest}\n"));
+                let out = cli(&["--backend", backend, &path]);
+                assert!(out.stdout.is_empty(), "{backend}: {out:?}");
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains(&format!(".rmd:{line}:1:")),
+                    "{out:?}"
+                );
+                error(out, problem);
+                if existing {
+                    assert_eq!(fs::read(&file).unwrap(), b"sentinel", "{backend} {action}");
+                    fs::remove_file(&file).unwrap();
+                } else {
+                    assert!(!file.exists(), "{backend} {action}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_recurring_record_retains_complete_rows_from_all_writers() {
+    for backend in review_backends() {
+        for dest in ["", " to saved.txt"] {
+            let dir = Directory::new();
+            let script = format!(
+                "output print \"start\"{dest}
+modify insert C at 10 1 1 A
+modify delete id 92 every 2 steps
+output print step atoms kinetic (atoms == 0 or temperature >= 0) select element C{dest} every 1 step
+output print \"carbon\" step (temperature >= 0) select element C{dest} flush every 1 step
+run 1 step
+run 1 step"
+            );
+            let path = make_input(&dir, &script);
+            let out = cli(&["--backend", backend, &path]);
+            let rows = if dest.is_empty() {
+                out.stdout.clone()
+            } else {
+                fs::read(dir.0.join("saved.txt")).unwrap()
+            };
+            error(out, ".rmd:10:1: temperature requested for an empty group");
+            let rows = String::from_utf8(rows).unwrap();
+            let mut lines = rows.lines();
+            assert_eq!(lines.next(), Some("start"));
+            assert!(lines.next().unwrap().starts_with("1 1 "));
+            assert_eq!(lines.next(), Some("carbon 1 1"));
+            assert_eq!(lines.next(), Some("2 0 0 1"));
+            assert_eq!(lines.next(), None, "{backend} {rows:?}");
+            assert!(rows.ends_with('\n'));
+        }
+    }
+}
+
+#[test]
+fn evaluation_precedes_io_and_physical_writes_can_still_fail_mid_record() {
+    // A fixed slice accepts the prefix, then reports WriteZero. This is a
+    // real writer failure, independent of evaluating a later field.
+    for backend in [Backend::Portable, Backend::Avx512]
+        .into_iter()
+        .filter(|b| b.is_available())
+    {
+        let dir = Directory::new();
+        for (columns, expected) in [("temperature select element C", b"xx"), ("atoms", b"0 ")] {
+            let path = make_input(&dir, &format!("output print step {columns}"));
+            let protocol = rusty_md::Protocol::read(path).unwrap();
+            let mut out = *b"xx";
+            let err = protocol
+                .execute(backend, 1, &mut out[..])
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("hello world.rmd:6:1:"), "{err}");
+            assert_eq!(err.contains("empty group"), expected == b"xx", "{err}");
+            assert_eq!(&out, expected);
+        }
+    }
+}
+
+#[test]
+fn captured_deletion_conflicts_precede_md_and_all_output() {
+    let dir = Directory::new();
+    let script = dir.0.join("conflict.rmd");
+    let file = dir.0.join("saved.txt");
+    fs::copy("examples/argon-fcc.xyz", dir.0.join("argon-fcc.xyz")).unwrap();
+    let setup = include_str!("../examples/fixed.rmd")
+        .split("output")
+        .next()
+        .unwrap();
+    for (edits, offending, id) in [
+        (
+            "modify delete id victim every 2 steps\nmodify delete id victim every 3 steps\nrun 3 steps",
+            1,
+            "captured ID",
+        ),
+        (
+            "modify delete id (dt > 0 or step) every 1 step\nrun 2 steps",
+            0,
+            "ID 1",
+        ),
+    ] {
+        let prefix = format!(
+            "{setup}let victim = id(0)\noutput print step to saved.txt\noutput print step\n"
+        );
+        let line = prefix.lines().count() + offending + 1;
+        fs::write(&script, format!("{prefix}{edits}")).unwrap();
+        fs::write(&file, "sentinel").unwrap();
+        for backend in review_backends() {
+            for check in [true, false] {
+                let mut args = vec!["--backend", backend, script.to_str().unwrap()];
+                if check {
+                    args.push("--check");
+                }
+                let out = cli(&args);
+                let message = format!("conflict.rmd:{line}:1: cannot delete the same {id} twice");
+                assert!(out.stdout.is_empty(), "{out:?}");
+                error(out, &message);
+                assert_eq!(fs::read(&file).unwrap(), b"sentinel");
+            }
+        }
+    }
+}
+
+#[test]
+fn periodic_block_and_prism_include_their_translated_origin() {
+    let dir = Directory::new();
+    let script = dir.0.join("origin.rmd");
+    fs::write(
+        dir.0.join("origin.xyz"),
+        "1\nLattice=\"16 0 0 0 16 0 0 0 16\"\nAr 32768 1 1\n",
+    )
+    .unwrap();
+    fs::write(
+        &script,
+        "system origin.xyz
+potential lj epsilon 0 eV sigma 1 A cutoff 1 A
+region base prism origin 32768 1 1 A a 2.1 0 0 A b 0 1 0 A c 0 0 1 A
+region repeated prism origin 32768 1 1 A a 2.1 0 0 A b 0 1 0 A c 0 0 1 A periodic
+region box block lo 32768 1 1 A hi 32770.1 2 2 A periodic
+output print count select inside base
+output print count select inside repeated
+output print count select inside box",
+    )
+    .unwrap();
+    for backend in review_backends() {
+        let out = cli(&["--backend", backend, script.to_str().unwrap()]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"1\n1\n1\n", "{backend}");
+    }
+}

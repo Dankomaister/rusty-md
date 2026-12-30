@@ -12,6 +12,7 @@ fn prepare<'a>(
         insertions: BTreeMap::new(),
         paths: &protocol.files,
         files: BTreeMap::new(),
+        row: Vec::new(),
         out,
     };
     let env = Environment {
@@ -73,6 +74,7 @@ struct Engine<'a> {
     insertions: BTreeMap<u64, u64>,
     paths: &'a files::Files,
     files: files::Writers,
+    row: Vec<u8>,
     out: &'a mut dyn Write,
 }
 
@@ -349,16 +351,13 @@ impl Engine<'_> {
                     subset: subset.as_ref(),
                     ..ctx
                 };
-                // Fail an invalid thermodynamic selection before opening the file.
-                if matches!(format, Format::Thermo) && scoped.subset.is_some() {
-                    scoped.sample()?;
-                }
-                let writer: &mut dyn Write = if let Some(path) = &dest.path {
-                    writer(self.paths, &mut self.files, path, at)?
-                } else {
-                    self.out
-                };
-                write(format, writer, &scoped)?;
+                let writer = write(format, &scoped, &mut self.row, || {
+                    if let Some(path) = &dest.path {
+                        writer(self.paths, &mut self.files, path, at)
+                    } else {
+                        Ok(&mut *self.out)
+                    }
+                })?;
                 if dest.flush {
                     writer.flush()?;
                 }
@@ -383,11 +382,12 @@ impl Engine<'_> {
                             .checked_add(1)
                             .ok_or_else(|| Error("insertion counter overflow".into()))?;
                         if let Some(path) = &ins.log {
-                            let log = writer(self.paths, &mut self.files, path, at)?;
                             let before = self.md.sample().and_then(|s| s.potential).unwrap();
                             let result = self.md.place(&placement, next, after.max(Need::Energy));
                             let md = &self.md;
                             let (step, time) = (md.step(), md.time());
+                            // Both success and failure are intentional log records.
+                            let log = writer(self.paths, &mut self.files, path, at)?;
                             match &result {
                                 Ok(p) => {
                                     let after = md.sample().and_then(|s| s.potential).unwrap();
@@ -454,12 +454,23 @@ fn writer<'a>(
     Ok(&mut files.get_mut(path).unwrap().1)
 }
 
-fn write(format: &Format, out: &mut dyn Write, ctx: &Context<'_>) -> Result<()> {
+// Opening a destination can destroy an existing file. Finish the fallible
+// evaluation first, even for an already open stream. Stage just one print
+// row. Large RDF tables and XYZ frames can stream after validation.
+fn write<'a>(
+    format: &Format,
+    ctx: &Context<'_>,
+    row: &mut Vec<u8>,
+    open: impl FnOnce() -> Result<&'a mut dyn Write>,
+) -> Result<&'a mut dyn Write> {
     let md = ctx.md;
+    let out;
     match format {
-        Format::Xyz => md
-            .system()
-            .write_frame(out, Some((md.step(), md.time())), ctx.mask())?,
+        Format::Xyz => {
+            return md
+                .system()
+                .write_frame(open, Some((md.step(), md.time())), ctx.mask());
+        }
         Format::Thermo => {
             let s = ctx
                 .sample()?
@@ -467,6 +478,7 @@ fn write(format: &Format, out: &mut dyn Write, ctx: &Context<'_>) -> Result<()> 
             let u = s
                 .potential
                 .ok_or_else(|| Error("missing potential energy".into()))?;
+            out = open()?;
             writeln!(
                 out,
                 "{} {} {} {} {} {} {}",
@@ -484,6 +496,7 @@ fn write(format: &Format, out: &mut dyn Write, ctx: &Context<'_>) -> Result<()> 
             let r = data
                 .reading()
                 .ok_or_else(|| Error(format!("{name} has no sample yet")))?;
+            out = open()?;
             let prefix = |out: &mut dyn Write| {
                 write!(
                     out,
@@ -509,17 +522,20 @@ fn write(format: &Format, out: &mut dyn Write, ctx: &Context<'_>) -> Result<()> 
             }
         }
         Format::Print(columns) => {
+            row.clear();
             for (i, col) in columns.iter().enumerate() {
                 if i != 0 {
-                    write!(out, " ")?;
+                    row.push(b' ');
                 }
                 match col {
-                    Column::Text(s) => write!(out, "{s}")?,
-                    Column::Numeric(expr) => write!(out, "{}", expr.eval(ctx)?)?,
+                    Column::Text(s) => row.extend_from_slice(s.as_bytes()),
+                    Column::Numeric(expr) => write!(row, "{}", expr.eval(ctx)?)?,
                 }
             }
-            writeln!(out)?;
+            row.push(b'\n');
+            out = open()?;
+            out.write_all(row)?;
         }
     }
-    Ok(())
+    Ok(out)
 }

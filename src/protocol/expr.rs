@@ -580,25 +580,36 @@ impl Expr {
         }
     }
 
-    pub fn is_slot(&self, slot: usize) -> bool {
-        matches!(*self.node, Node::Slot(i) if i == slot)
+    pub fn slot(&self) -> Option<usize> {
+        match *self.node {
+            Node::Slot(i) => Some(i),
+            _ => None,
+        }
     }
 
     // A scheduled command captures ordinary variables and loop indices
     // once. State lookups and named measurements can change at each tick.
     pub fn fixed_when_captured(&self) -> bool {
+        self.fixed_with(&Self::constant)
+    }
+
+    // Preflight can additionally prove a logical right operand unreachable
+    // using the setup invariants and the values at this registration.
+    pub fn fixed_with(&self, known: &impl Fn(&Self) -> Option<Number>) -> bool {
+        let fixed = |x: &Self| x.fixed_with(known);
         match &*self.node {
             Node::Literal(_)
             | Node::Slot(_)
             | Node::Live(Field::Timestep | Field::Volume | Field::Skin) => true,
             Node::Live(_) | Node::Read(..) | Node::Group(..) => false,
-            Node::Not(x) => x.fixed_when_captured(),
-            Node::Binary(_, x, y) => x.fixed_when_captured() && y.fixed_when_captured(),
-            Node::Call(op, x, y) => {
-                op.pure()
-                    && x.fixed_when_captured()
-                    && y.as_ref().is_none_or(Self::fixed_when_captured)
+            Node::Not(x) => fixed(x),
+            Node::Binary(op, x, y) => {
+                fixed(x)
+                    && (fixed(y)
+                        || matches!(op, Binary::And | Binary::Or)
+                            && known(x).and_then(|n| op.shortcut(n)).is_some())
             }
+            Node::Call(op, x, y) => op.pure() && fixed(x) && y.as_ref().is_none_or(fixed),
         }
     }
 

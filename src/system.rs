@@ -374,15 +374,15 @@ impl System {
     /// streaming multiple frames. This does not save thermostat state.
     pub fn write_xyz(&self, out: impl std::io::Write) -> Result<()> {
         self.validate()?;
-        self.write_frame(out, None, None)
+        self.write_frame(|| Ok(out), None, None).map(drop)
     }
 
-    pub(crate) fn write_frame(
+    pub(crate) fn write_frame<W: std::io::Write>(
         &self,
-        mut out: impl std::io::Write,
+        open: impl FnOnce() -> Result<W>,
         clock: Option<(u64, f64)>,
         mask: Option<&[u8]>,
-    ) -> Result<()> {
+    ) -> Result<W> {
         if self
             .species
             .iter()
@@ -391,6 +391,7 @@ impl System {
             return invalid("XYZ species must be nonempty words");
         }
         let n = mask.map_or(self.ids.len(), |m| m.iter().map(|&x| x as usize).sum());
+        let mut out = open()?;
         writeln!(out, "{n}")?;
         let mut lattice = self.cell.vectors().into_iter().flatten();
         write!(out, "Lattice=\"{}", lattice.next().unwrap())?;
@@ -417,7 +418,7 @@ impl System {
                 self.species[i], self.masses[i], self.ids[i]
             )?;
         }
-        Ok(())
+        Ok(out)
     }
 
     /// Read the first frame of an extended XYZ file.

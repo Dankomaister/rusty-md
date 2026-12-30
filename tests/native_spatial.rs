@@ -624,3 +624,120 @@ fn skew_prism_uses_closed_determinant_faces_in_packets_and_tails() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn periodic_candidate_bounds_preserve_closed_endpoints_in_packets_and_tails() -> Result<()> {
+    // All coordinates, lengths and shifts here are exact on this integer
+    // grid. The only possible matching copy has the prescribed shift:
+    // other rows in the triangular lattice differ by at least 16 in z,
+    // then y, then x. No inverse, midpoint or production predicate is
+    // involved in deciding the expected answer.
+    let units = |x: f64| (x * (1_u64 << 52) as f64) as i128;
+    for cell in [
+        Cell::orthorhombic([16.; 3])?,
+        Cell::new([[16., 0., 0.], [3., 16., 0.], [-2., 1., 16.]])?,
+        Cell::new([[16., 0., 0.], [3., 16., 0.], [-2., 1., -16.]])?,
+    ] {
+        for x in [-2_f64.powi(42), -32768., 32768., 2_f64.powi(42)] {
+            let origin = [x, 1., 1.];
+            let end = x + 2.1;
+            let block = Region::block(origin, [end, 2., 2.])?;
+            let a = [2.1, 0., 0.];
+            let b = [0., 1., 0.];
+            let c = [0., 0., 1.];
+            let plane = Region::plane(origin, [1., 0., 0.])?;
+            let edge = units(end) - units(x);
+            for (base, width) in [
+                (block.clone(), edge),
+                (block.clone().intersect(plane), edge),
+                (Region::prism(origin, [a, b, c])?, units(2.1)),
+                (Region::prism(origin, [a, c, b])?, units(2.1)),
+            ] {
+                let repeated = base.periodic()?;
+                let group = Group::dynamic(Selection::Inside(repeated.clone().into()));
+                for shift in [[0.; 3], cell.cartesian([2., -1., 1.])] {
+                    let mut points = Vec::new();
+                    for t in [x, end] {
+                        let p = t + shift[0];
+                        for dx in [p.next_down(), p, p.next_up()] {
+                            for y in [1., 1.5, 2.] {
+                                points.push([dx, y + shift[1], 1. + shift[2]]);
+                            }
+                        }
+                    }
+                    // Put both faces in the two-row scalar tail too.
+                    points.swap(1, 16);
+                    points.swap(4, 17);
+                    let mut expected = Vec::new();
+                    for (i, &p) in points.iter().enumerate() {
+                        let delta = units(p[0]) - units(shift[0]) - units(x);
+                        let inside = (0..=width).contains(&delta);
+                        if inside {
+                            expected.push(i as i64 + 1);
+                        }
+                        assert_eq!(
+                            repeated.contains(p, &cell)?,
+                            inside,
+                            "{p:?} {shift:?} {width}"
+                        );
+                    }
+                    let system = System::new(cell, ["Ar"; 18], points)?;
+                    for backend in backends() {
+                        let md = gas(system.clone(), backend, 1)?;
+                        assert_eq!(
+                            group.ids(md.spatial()?)?,
+                            expected,
+                            "{backend:?} {origin:?} {shift:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_thin_solid_counts_both_rounded_placement_endpoints() -> Result<()> {
+    let cell = Cell::orthorhombic([16.; 3])?;
+    for x in [-32768_f64, 32768.] {
+        let r = Region::block([x, 1., 1.], [x.next_up(), 2., 2.])?.periodic()?;
+        // Rounding produces either endpoint. Both have exactly one preimage.
+        for draw in 0..64 {
+            let p = r.sample(&cell, 31, draw, 1)?;
+            assert!(r.contains(p, &cell)?);
+            assert!(p[0] == 0. || p[0] == x.next_up() - x);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn periodic_derived_boxes_enclose_faces_between_representable_coordinates() -> Result<()> {
+    // At 32769 the high face lies halfway between doubles. Its image
+    // sixteen units to the left has half the spacing and is representable.
+    let cell = Cell::orthorhombic([16.; 3])?;
+    let x = 32768_f64;
+    let r = 1. + (x.next_up() - x) / 2.;
+    assert_eq!(x + r, x + 1.);
+    let edge = (x - 16.) + r;
+    assert!(edge > x - 15.);
+    let c = [x, 1., 1.];
+    for solid in [
+        Region::sphere(c, r)?,
+        Region::ellipsoid(c, [r, 1., 1.])?,
+        Region::cone(c, [x, 1., 2.], r, 0.)?,
+        Region::cylinder(c, [x, 1., 2.], r)?,
+        Region::prism(c, [[r, 0., 0.], [0., 1., 0.], [0., 0., 1.]])?,
+    ] {
+        let repeated = solid.periodic()?;
+        for p in [edge.next_down(), edge, edge.next_up()] {
+            assert_eq!(
+                repeated.contains([p, 1., 1.], &cell)?,
+                p <= edge,
+                "{repeated:?} {p:?}"
+            );
+        }
+    }
+    Ok(())
+}

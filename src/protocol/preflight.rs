@@ -222,15 +222,19 @@ impl<'a> Facts<'a> {
 mod timeline;
 
 fn invalidate(body: &Block, slots: &mut [Option<Number>]) {
+    assignments(body, &mut |i| slots[i] = None);
+}
+
+fn assignments(body: &Block, visit: &mut impl FnMut(usize)) {
     use Instruction::*;
     for stmt in body {
         match &stmt.instruction {
-            Store(i, _) => slots[*i] = None,
+            Store(i, _) => visit(*i),
             If(_, a, b) => {
-                invalidate(a, slots);
-                invalidate(b, slots);
+                assignments(a, visit);
+                assignments(b, visit);
             }
-            For { body, .. } | While(_, body) => invalidate(body, slots),
+            For { body, .. } | While(_, body) => assignments(body, visit),
             _ => (),
         }
     }

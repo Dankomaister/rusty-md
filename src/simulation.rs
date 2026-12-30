@@ -541,7 +541,8 @@ impl Simulation {
     ) -> Result<()> {
         let mask = group.mask(self.spatial()?)?;
         self.system()
-            .write_frame(out, Some((self.step(), self.time())), Some(&mask))
+            .write_frame(|| Ok(out), Some((self.step(), self.time())), Some(&mask))
+            .map(drop)
     }
 
     pub(crate) fn subset<'a>(

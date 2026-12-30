@@ -1056,3 +1056,135 @@ fn deletion_deadlines_follow_loop_paths_and_captures() {
         }
     }
 }
+
+#[test]
+fn deletion_identity_follows_values_not_variable_names() {
+    let mut setup = spec();
+    setup.system = setup.system.replicate([3, 1, 1]).unwrap();
+    let check = |body: &str| {
+        Protocol::from_spec(
+            setup.clone(),
+            &format!("let v = id(0)\n{body}"),
+            "capture.rmd",
+        )
+    };
+    for (body, line) in [
+        (
+            "let copy = v\nmodify delete id copy every 3 steps\nlet copy = id(1)\nmodify delete id v every 2 steps\nrun 1 step\nrun 2 steps",
+            3,
+        ),
+        (
+            "modify delete id v every 1.8 fs\nmodify delete id v every 1.6 fs\nrun 2 steps",
+            2,
+        ),
+        (
+            "let copy = v\nmodify delete id v\nmodify delete id copy every 2 steps\nrun 2 steps",
+            4,
+        ),
+        (
+            "modify delete id v every 2 steps\nrun 2 steps\nmodify delete id v",
+            4,
+        ),
+        (
+            "if step {let v = id(1)}\nmodify delete id v every 2 steps\nmodify delete id v every 3 steps\nrun 3 steps",
+            4,
+        ),
+        (
+            "if atoms {modify delete id v every 2 steps} else {modify delete id v every 3 steps}\nmodify delete id v every 3 steps\nrun 3 steps",
+            3,
+        ),
+        (
+            "for j in 2..4 {\nmodify delete id v every j steps\ncontinue\n}\nrun 3 steps",
+            3,
+        ),
+        (
+            "for j in 1000000000..2 by -1 {\nmodify delete id v every j steps\n}\nrun 4 steps",
+            3,
+        ),
+        (
+            "let flag = dt > 0\nmodify delete id (flag or id(0)) every 1 step\nrun 2 steps",
+            3,
+        ),
+        (
+            "modify delete id ((dt < 0 and step) + v) every 1 step\nrun 2 steps",
+            2,
+        ),
+    ] {
+        let err = check(body)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {body}"));
+        assert!(
+            err.to_string()
+                .contains(&format!("capture.rmd:{line}:1: cannot delete the same ")),
+            "{body}: {err}"
+        );
+    }
+    for (body, edits) in [
+        (
+            "modify delete id v every 2 steps\nlet v = id(1)\nmodify delete id v every 3 steps\nrun 3 steps",
+            2,
+        ),
+        (
+            "let other = id(1)\nmodify delete id v every 2 steps\nmodify delete id other every 3 steps\nrun 3 steps",
+            2,
+        ),
+        (
+            "modify delete id v every 2 steps\nif atoms {let v = id(1)}\nmodify delete id v every 3 steps\nrun 3 steps",
+            2,
+        ),
+        (
+            "modify delete id v every 2 steps\nmodify delete id v every 3 steps\nrun 2 steps",
+            1,
+        ),
+        (
+            "for j in 2..4 {let v = id(j)\nmodify delete id v every j steps}\nrun 3 steps",
+            2,
+        ),
+        ("for j in 0..2 {let v = id(0)\nmodify delete id v}", 2),
+        (
+            "if step {modify delete id v every 2 steps}\nmodify delete id v every 3 steps\nrun 3 steps",
+            1,
+        ),
+        ("modify delete id id(0) every 1 step\nrun 2 steps", 2),
+    ] {
+        for backend in backends() {
+            let p = check(body).unwrap_or_else(|e| panic!("{body}: {e}"));
+            let run = p.execute(backend, 1, std::io::sink()).unwrap();
+            assert_eq!(run.simulation.statistics().particle_edits, edits, "{body}");
+        }
+    }
+}
+
+#[test]
+fn captured_fractional_deadlines_match_half_step_enumeration() {
+    // Clock ticks are half steps. Count firings independently of Period,
+    // with an assignment between registrations and a split final run.
+    let mut setup = spec();
+    setup.system = setup.system.replicate([3, 1, 1]).unwrap();
+    for a in 1..=8 {
+        for b in 1..=8 {
+            for gap in 0..=3 {
+                for tail in 0..=5 {
+                    for same in [false, true] {
+                        let assignment = if same { "original" } else { "id(1)" };
+                        let body = format!(
+                            "let original = id(0)\nlet v = original\nmodify delete id v every {} fs\nrun {gap} steps\nlet v = {assignment}\nmodify delete id v every {} fs\nrun {} steps\nrun {} steps",
+                            0.5 * a as f64,
+                            0.5 * b as f64,
+                            tail / 2,
+                            tail - tail / 2
+                        );
+                        let first = 2 * (gap + tail) / a;
+                        let second = 2 * tail / b;
+                        let conflict = first > 1 || second > 1 || (same && first + second > 1);
+                        let result = Protocol::from_spec(setup.clone(), &body, "ticks.rmd");
+                        assert_eq!(result.is_err(), conflict, "{body}");
+                        if let Err(e) = result {
+                            assert!(e.to_string().contains("twice"), "{body}: {e}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

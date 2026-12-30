@@ -2,19 +2,56 @@
 //! countdown so unknown progress before registration cannot age a new
 //! schedule. Conditionally taken transfers must be joined at their targets.
 use super::*;
+use std::cell::Cell;
+
+// An unknown ordinary value is still immutable once captured. Give it a
+// fresh version per assignment (including loop visits), shared by copies.
+// Branches share the counter, never the versions of independent assignments.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Identity {
+    Concrete(AtomId),
+    Captured(usize),
+}
+
+impl Identity {
+    fn known(value: Number) -> Option<Self> {
+        value.integer("atom ID").ok().map(Self::Concrete)
+    }
+}
 
 type Due = (Deadline, At, Option<Number>);
 #[derive(Clone, Default)]
 struct Path {
     slots: Vec<Option<Number>>,
+    identities: Vec<Option<Identity>>,
+    next: Rc<Cell<usize>>,
     steps: u64,
     due: Option<Due>,
-    // First guaranteed deletion by concrete ID. Two registrations can
+    // First guaranteed deletion by value. Two registrations can
     // conflict even when neither schedule reaches its own second tick.
-    first: BTreeMap<AtomId, (Deadline, At)>,
+    first: BTreeMap<Identity, (Deadline, At)>,
 }
 
 impl Path {
+    fn fresh(&self) -> Identity {
+        let version = self.next.get();
+        self.next.set(version + 1);
+        Identity::Captured(version)
+    }
+
+    fn identity(&self, x: &Expr, value: Option<Number>) -> Option<Identity> {
+        value
+            .and_then(Identity::known)
+            .or_else(|| self.identities[x.slot()?])
+    }
+
+    fn invalidate(&mut self, body: &Block) {
+        assignments(body, &mut |i| {
+            self.slots[i] = None;
+            self.identities[i] = Some(self.fresh());
+        });
+    }
+
     fn advance(&mut self, n: u64) {
         self.steps = self.steps.saturating_add(n);
         if let Some((d, ..)) = &mut self.due {
@@ -31,11 +68,17 @@ impl Path {
         }
     }
 
-    fn deletion(&mut self, id: Option<Number>, at: At, period: schedule::Period) {
+    fn deletion(
+        &mut self,
+        id: Option<Number>,
+        key: Option<Identity>,
+        at: At,
+        period: schedule::Period,
+    ) {
         let Some(first) = period.deadline(0, 1) else {
             return;
         };
-        if let Some(key) = id.and_then(|x| x.integer::<AtomId>("atom ID").ok()) {
+        if let Some(key) = key {
             let mut event = (first, at);
             if let Some(earlier) = self.first.get_mut(&key) {
                 // Keep the earlier deadline and diagnose the later one. At
@@ -68,15 +111,32 @@ impl Path {
                 };
                 // A first deletion is guaranteed only when both paths
                 // have one. Use the longer delay as an upper bound.
-                a.first.retain(|id, event| {
-                    let Some(other) = b.first.get(id) else {
-                        return false;
-                    };
-                    if other.0 > event.0 {
-                        *event = *other;
+                let common = |left, right| {
+                    let x = *a.first.get(&left)?;
+                    let y = *b.first.get(&right)?;
+                    Some(if x.0 >= y.0 { x } else { y })
+                };
+                let mut first: BTreeMap<_, _> = a
+                    .first
+                    .keys()
+                    .filter_map(|&id| Some((id, common(id, id)?)))
+                    .collect();
+                // A merged variable can still be captured twice. Two merged
+                // slots alias only if their values coincide on both edges.
+                let mut merged = BTreeMap::new();
+                for (i, right) in b.identities.into_iter().enumerate() {
+                    let left = a.identities[i];
+                    if left != right {
+                        let key = *merged.entry((left, right)).or_insert_with(|| a.fresh());
+                        if let (Some(x), Some(y)) = (left, right)
+                            && let Some(event) = common(x, y)
+                        {
+                            first.insert(key, event);
+                        }
+                        a.identities[i] = Some(key);
                     }
-                    true
-                });
+                }
+                a.first = first;
                 merge_slots(&mut a.slots, b.slots);
                 Some(a)
             }
@@ -103,7 +163,7 @@ pub(super) fn second(code: &Block, spec: &SimulationSpec, variables: usize) -> O
     fn needed(code: &Block) -> bool {
         use Instruction::*;
         code.iter().any(|s| match &s.instruction {
-            Act(Action::Modify(Change::Delete(id)), _) => id.fixed_when_captured(),
+            Act(Action::Modify(Change::Delete(_)), _) => true,
             For { body, .. } | While(_, body) => needed(body),
             If(_, a, b) => needed(a) || needed(b),
             _ => false,
@@ -114,6 +174,7 @@ pub(super) fn second(code: &Block, spec: &SimulationSpec, variables: usize) -> O
     }
     let state = Path {
         slots: vec![None; variables],
+        identities: vec![None; variables],
         ..Path::default()
     };
     Analysis {
@@ -146,19 +207,25 @@ impl Analysis<'_> {
                 })
             };
             match &stmt.instruction {
-                Store(i, x) => path.slots[*i] = known(x),
+                Store(i, x) => {
+                    let value = known(x);
+                    path.identities[*i] =
+                        Some(path.identity(x, value).unwrap_or_else(|| path.fresh()));
+                    path.slots[*i] = value;
+                }
                 Run(len) => {
                     if let Some(d) = period(len, false).and_then(|p| p.deadline(0, 1)) {
                         path.advance(d.step);
                     }
                 }
-                Act(Action::Modify(Change::Delete(id)), delay) if id.fixed_when_captured() => {
+                Act(Action::Modify(Change::Delete(id)), delay) if id.fixed_with(&known) => {
                     let interval = match delay {
                         Some(len) => period(len, true),
                         None => Some(schedule::Period::Steps(0)),
                     };
                     if let Some(interval) = interval {
-                        path.deletion(known(id), stmt.at, interval);
+                        let value = known(id);
+                        path.deletion(value, path.identity(id, value), stmt.at, interval);
                     }
                 }
                 If(cond, yes, no) => {
@@ -202,7 +269,7 @@ impl Analysis<'_> {
                             path = self.trips(body, path, *index, a, by, n)?;
                         }
                     } else {
-                        invalidate(body, &mut path.slots);
+                        path.invalidate(body);
                     }
                 }
                 While(cond, body) => {
@@ -212,7 +279,7 @@ impl Analysis<'_> {
                             Some(c) if !c.truth() => break,
                             Some(_) if self.reserve(body, 1) != 0 => (),
                             _ => {
-                                invalidate(body, &mut path.slots);
+                                path.invalidate(body);
                                 break;
                             }
                         }
@@ -265,10 +332,12 @@ impl Analysis<'_> {
             if summarize {
                 // One conservative iteration stands for all skipped indices.
                 // Discard loop-carried assignments before and after the body.
-                invalidate(body, &mut path.slots);
+                path.invalidate(body);
                 path.slots[index] = None;
+                path.identities[index] = Some(path.fresh());
             } else {
                 path.slots[index] = Some(Number::Int(i));
+                path.identities[index] = Identity::known(Number::Int(i));
             }
             let normal = self.block(body, path, &mut edges);
             let may_break = edges.exit.is_some();
@@ -287,7 +356,7 @@ impl Analysis<'_> {
                             .saturating_mul(u64::try_from(skipped).unwrap_or(u64::MAX)),
                     );
                 }
-                invalidate(body, &mut next.slots);
+                next.invalidate(body);
             }
             next.steps = next.steps.saturating_add(prefix);
             path = next;
@@ -315,7 +384,7 @@ fn series(body: &Block, index: usize, first: i128, stride: i128, n: u128) -> Opt
     for stmt in body {
         match &stmt.instruction {
             Instruction::Continue => break,
-            Instruction::Run(len) if len.unit.is_none() && len.value.is_slot(index) => {
+            Instruction::Run(len) if len.unit.is_none() && len.value.slot() == Some(index) => {
                 let last = first.checked_add(stride.checked_mul(i128::try_from(n - 1).ok()?)?)?;
                 let sum = u128::try_from(first)
                     .ok()?
