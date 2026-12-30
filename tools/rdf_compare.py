@@ -26,7 +26,8 @@ def main():
     parser.add_argument("--models", required=True, type=Path, help="directory with C and FeCH")
     parser.add_argument("--cpus", required=True, help="comma-separated physical CPU numbers")
     parser.add_argument("--workers", type=int, nargs="+", default=[1, 2, 4])
-    parser.add_argument("--backend", required=True, nargs="+", choices=["portable", "avx512"])
+    parser.add_argument("--backend", required=True, nargs="+", choices=["portable", "avx512", "cuda"])
+    parser.add_argument("--devices", default="0", help="CUDA ordinal or list, e.g. 0,1")
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--raw", type=Path, help="save individual timings and RDF checksums")
     parser.add_argument("--shuffle-seed", type=int, help="randomize build order within each trial")
@@ -38,6 +39,8 @@ def main():
                         help="compare fixed, first and repeated post-edit samples with the same shells")
     opt = parser.parse_args()
     cpus = opt.cpus.split(",")
+    if opt.backend == ["cuda"]:
+        opt.workers = [1]
     if min(opt.workers + [opt.repeats]) < 1 or max(opt.workers) > len(set(cpus)):
         parser.error("use positive worker counts and repeats and give every worker a CPU")
     with opt.raw.open("x") if opt.raw else nullcontext() as output:
@@ -60,8 +63,9 @@ def compare(opt, cpus, output):
         for model in ["C", "FeCH"] for r, h, mode in cases
     ]
     for model, radius, bins, mode, samples in workload:
-        for backend in opt.backend:
-            for workers in opt.workers:
+        for name in opt.backend:
+            backend = f"cuda:{opt.devices}" if name == "cuda" else name
+            for workers in ([1] if name == "cuda" else opt.workers):
                 case = [model, backend, workers, radius, bins, mode, samples]
                 times = [[] for _ in opt.builds]
                 reference = None

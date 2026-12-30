@@ -68,7 +68,7 @@ fn rdf_matches_explicit_images_and_averages_per_frame() {
         vec![[0.25, 0.75, 0.5], [2.91, 0.9, 0.2], [6.8, -2.35, 3.2]],
     )
     .unwrap();
-    let mut md = gas(s, Backend::Portable);
+    let mut md = gas(s, common::required_cuda().unwrap_or(Backend::Portable));
     let mut rdf = Measurement::new(
         Analysis::Rdf {
             bins: 12,
@@ -102,7 +102,7 @@ fn ballistic_msd_and_einstein_coefficient_follow_ids_across_faces() {
     .unwrap();
     s.ids = vec![55, -34];
     s.velocities[1] = [3., 4., 0.];
-    let mut md = gas(s, Backend::Portable);
+    let mut md = gas(s, common::required_cuda().unwrap_or(Backend::Portable));
     let mut msd = Measurement::new(Analysis::Msd, &md).unwrap();
     let mut diffusion = Measurement::new(Analysis::Diffusion, &md).unwrap();
     md.advance(2).unwrap();
@@ -166,7 +166,15 @@ fn oblique_dimer_shear_includes_configurational_stress() {
     )
     .unwrap();
     let [lj, _] = common::laws();
-    let mut md = Simulation::new(s, lj, Settings::default()).unwrap();
+    let mut md = Simulation::new(
+        s,
+        lj,
+        Settings {
+            backend: common::required_cuda().unwrap_or_default(),
+            ..Settings::default()
+        },
+    )
+    .unwrap();
     let stress = |md: &Simulation| {
         let s = md.system();
         let kinetic = s
@@ -289,7 +297,7 @@ fn masked_rdf_packets_match_direct_images_on_reused_independent_and_dense_lists(
                     },
                     Settings {
                         backend,
-                        workers: 4,
+                        workers: common::workers_for(backend, 4),
                         ..Settings::default()
                     },
                 )
@@ -342,6 +350,26 @@ fn masked_reductions_follow_reordered_signed_ids_and_reentering_members() {
                     .collect(),
             ))
         });
+        let selected = if matches!(backend, Backend::Cuda(_)) {
+            assert!(selected.ids(md.spatial().unwrap()).is_err());
+            // Use the fixture's entire signed ID range, including the next
+            // insertion. The live part changes the cohort every other step.
+            let ids = |even: bool| {
+                Group::dynamic(Selection::Ids(
+                    (-28..=13)
+                        .filter(|id| id % 5 != 0 && (!even || id % 2 == 0))
+                        .collect(),
+                ))
+            };
+            md.group_expression(
+                "group pairs or (group rest and mass > (1000 * (step % 2)) amu)",
+                &[("pairs", ids(true)), ("rest", ids(false))],
+                &[],
+            )
+            .unwrap()
+        } else {
+            selected
+        };
         let mut msd = Measurement::for_group(Analysis::Msd, &md, selected.clone()).unwrap();
         let mut diffusion =
             Measurement::for_group(Analysis::Diffusion, &md, selected.clone()).unwrap();
@@ -411,5 +439,72 @@ fn masked_reductions_follow_reordered_signed_ids_and_reentering_members() {
                 1e-12,
             );
         }
+    }
+}
+
+#[test]
+fn failed_selected_sample_keeps_last_reading_and_history() -> rusty_md::Result<()> {
+    let mut system = System::new(
+        Cell::orthorhombic([160.; 3])?,
+        ["Ar"; 41],
+        (0..41).map(|i| [3. * i as f64, 0., 0.]).collect(),
+    )?;
+    system.ids.reverse();
+    for (i, velocity) in system.velocities.iter_mut().enumerate() {
+        *velocity = [(i as f64 + 1.) / 4096., 0.005, -0.003];
+    }
+    for backend in backends() {
+        for kind in [
+            Analysis::Msd,
+            Analysis::Diffusion,
+            Analysis::Viscosity { temperature: 75. },
+            Analysis::Rdf {
+                bins: 1,
+                cutoff: 5.,
+            },
+        ] {
+            let mut md = gas(system.clone(), backend);
+            let selected = md.group_expression("mass > (1000 * (step == 2)) amu", &[], &[])?;
+            let mut sample = Measurement::for_group(kind, &md, selected.clone())?;
+            let mut reference = Measurement::for_group(kind, &md, selected)?;
+            md.advance(1)?;
+            let first = sample.sample(&md)?.clone();
+            assert_ne!(first.values, [0.]);
+            assert_eq!(reference.sample(&md)?, &first);
+            md.advance(1)?;
+            let error = sample.sample(&md).unwrap_err();
+            assert!(error.to_string().contains("empty group"), "{error}");
+            assert_eq!(sample.reading(), Some(&first));
+            md.advance(1)?;
+            let current = sample.sample(&md)?;
+            assert_eq!(current, reference.sample(&md)?);
+            assert_eq!((current.samples, current.atoms, current.time), (2, 41, 1.5));
+            assert_eq!(current.integer, None);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rdf_rejects_nonfinite_normalization_even_with_no_contacts() {
+    for backend in backends() {
+        let s = System::new(
+            Cell::orthorhombic([40.; 3]).unwrap(),
+            ["Ar"; 2],
+            vec![[0.; 3], [3.; 3]],
+        )
+        .unwrap();
+        let md = gas(s, backend);
+        let mut rdf = Measurement::new(
+            Analysis::Rdf {
+                bins: 1,
+                cutoff: 1e-105,
+            },
+            &md,
+        )
+        .unwrap();
+        let error = rdf.sample(&md).unwrap_err();
+        assert!(error.to_string().contains("non-finite analysis"), "{error}");
+        assert!(rdf.reading().is_none());
     }
 }

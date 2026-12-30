@@ -34,6 +34,17 @@ impl Compiler<'_> {
     pub(super) fn region(&mut self, args: &mut Args<'_>) -> Result<Instruction> {
         let name = args.take("region name")?;
         self.new_name(name)?;
+        let def = self.region_definition(args)?;
+        let h = Handle {
+            slot: self.regions,
+            need: def.need(),
+        };
+        self.regions += 1;
+        self.symbols.insert(name.into(), Binding::Region(h));
+        Ok(Instruction::Region(h.slot, def))
+    }
+
+    pub(super) fn region_definition(&self, args: &mut Args<'_>) -> Result<RegionPlan> {
         let kind = args.take("region shape or operation")?;
         let def = match kind {
             "union" | "intersect" | "difference" | "complement" => {
@@ -101,13 +112,7 @@ impl Compiler<'_> {
             }
         };
         def.validate()?;
-        let h = Handle {
-            slot: self.regions,
-            need: def.need(),
-        };
-        self.regions += 1;
-        self.symbols.insert(name.into(), Binding::Region(h));
-        Ok(Instruction::Region(h.slot, def))
+        Ok(def)
     }
 
     pub(super) fn group(&mut self, args: &mut Args<'_>) -> Result<Instruction> {
@@ -179,7 +184,7 @@ impl Compiler<'_> {
         Ok(self.anonymous_group(p))
     }
 
-    fn selection(&self, words: &[Word]) -> Result<Predicate> {
+    pub(super) fn selection(&self, words: &[Word]) -> Result<Predicate> {
         let mut tokens = Vec::new();
         // Keep function calls like id(0) intact. Parentheses attached to
         // Boolean operands or enclosing a numeric expression become tokens.

@@ -12,7 +12,7 @@ macro_rules! charge_site {
         charge!($counter, $name);
     };
 }
-mod angular;
+pub(crate) mod angular;
 mod model;
 pub use model::{Dimensions, Nep4};
 mod parameters;

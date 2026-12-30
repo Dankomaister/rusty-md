@@ -3,12 +3,10 @@ mod corpus;
 pub use corpus::*;
 use rusty_md::{Backend, Cell, Ensemble, Potential, Settings, Simulation, System, Vec3};
 
-pub fn backends() -> Vec<Backend> {
-    [Backend::Portable, Backend::Avx512]
-        .into_iter()
-        .filter(|b| b.is_available())
-        .collect()
-}
+mod hardware;
+#[allow(unused_imports)]
+pub use hardware::*;
+
 pub fn laws() -> [Potential; 2] {
     [
         Potential::LennardJones {

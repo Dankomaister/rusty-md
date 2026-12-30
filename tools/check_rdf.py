@@ -74,9 +74,12 @@ def inputs(directory, rng, size, tilt, hand, jump, side, packets):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--backend", required=True, nargs="+", choices=["portable", "avx512"])
+    parser.add_argument("--backend", required=True, nargs="+", choices=["portable", "avx512", "cuda"])
+    parser.add_argument("--devices", help="CUDA device list, e.g. 0 or 0,1")
     parser.add_argument("--packets", action="store_true")
     args = parser.parse_args()
+    if args.devices and "cuda" not in args.backend:
+        parser.error("--devices requires --backend cuda")
     rng = Random(8823)
     body = "".join(f"compute rdf bins {b} cutoff {r} A as g{k}\noutput result g{k}\n"
                    for k, (b, r) in enumerate(SHELLS))
@@ -89,7 +92,9 @@ def main():
                 for radius, backend in product([1, 7, 10], args.backend):
                     path.write_text("system cell.xyz\n"
                                     f"potential lj epsilon 0 eV sigma 1 A cutoff {radius} A\n" + body)
-                    cmd = [args.binary.resolve(), "--backend", backend, "--workers", "4", path]
+                    target = (["--devices", args.devices or "0"] if backend == "cuda"
+                              else ["--workers", "4"])
+                    cmd = [args.binary.resolve(), "--backend", backend, *target, path]
                     result = check_output(cmd, text=True)
                     rows = zip(result.splitlines(), expected, strict=True)
                     for row, value in rows:

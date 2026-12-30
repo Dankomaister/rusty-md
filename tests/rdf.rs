@@ -27,7 +27,7 @@ fn simulation(
         potential,
         Settings {
             backend,
-            workers,
+            workers: common::workers_for(backend, workers),
             dt: 0.1,
             skin: 0.5,
             sampling: Sampling::None,
@@ -343,7 +343,7 @@ fn selected_histograms_preserve_thermostats_placement_and_neighbor_history() -> 
                     },
                     Settings {
                         backend,
-                        workers: 4,
+                        workers: common::workers_for(backend, 4),
                         ensemble,
                         skin: 0.25,
                         sampling: Sampling::Full(1),

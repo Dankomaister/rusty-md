@@ -4,6 +4,7 @@
 //! RMD_SAVE_FAILED captures a snapshot for each finite tolerance failure
 //! and checks the remaining frames before returning a nonzero exit status.
 //! RMD_COUNT_FAILED reports counts for a long replay without saving states.
+mod validation_backend;
 use rusty_md::{
     Backend, Cell, Ensemble, KB, MASS_VELOCITY_TO_EV, Nep4, Potential, Sampling, Settings,
     Simulation, System,
@@ -26,13 +27,20 @@ struct Failures {
     components: u64,
 }
 
+#[derive(Default, Clone, Copy)]
+struct ErrorPeaks {
+    absolute: [f64; 3],
+    fraction: [f64; 3],
+    components: u64,
+}
+
 impl Oracle {
     fn check(
         &self,
         program: &Path,
         work: &Path,
         md: &Simulation,
-        peak: &mut [f64; 3],
+        peak: &mut ErrorPeaks,
         failures: &mut Failures,
     ) -> Result<()> {
         let xyz = work.join("state.xyz");
@@ -103,8 +111,12 @@ impl Oracle {
                 }
                 failed = true;
             }
-            if delta > peak[k] {
-                peak[k] = delta;
+            // The component with the largest absolute discrepancy can
+            // differ from the one nearest its combined error limit.
+            peak.components += 1;
+            peak.fraction[k] = peak.fraction[k].max(delta / limit);
+            if delta > peak.absolute[k] {
+                peak.absolute[k] = delta;
                 // Large forces may need the relative part of the tolerance.
                 // Keep diagnostics off stdout, which is read by the suite.
                 if delta > abs && std::env::var_os("RMD_REFERENCE_PEAKS").is_some() {
@@ -347,16 +359,14 @@ impl Replay {
         if std::env::var_os("RMD_REFERENCE_PEAKS").is_some() {
             eprintln!("checking {} on {backend:?}", self.model);
         }
-        let mut state = initial.replicate(self.tile)?;
+        let mut state = initial;
         if kind == "gas" {
             let speed =
                 (3. * KB * self.temperature / (state.masses[0] * MASS_VELOCITY_TO_EV)).sqrt();
             state.velocities.fill([speed, 0., 0.]);
-        } else {
-            state.thermalize(self.temperature, 4815)?;
         }
         let create = |sampling| {
-            Simulation::new(
+            validation_backend::start(
                 state.clone(),
                 potential.clone(),
                 Settings {
@@ -364,6 +374,8 @@ impl Replay {
                     sampling,
                     ..self.settings
                 },
+                Some(self.tile),
+                (kind != "gas").then_some((self.temperature, 4815)),
             )
         };
         let length = self
@@ -375,7 +387,7 @@ impl Replay {
         let warmup = ordinary.statistics().neighbor_builds;
         ordinary.advance(self.steps)?;
         let mut md = create(Sampling::Full(1))?;
-        let mut peak = [[0.; 3]; 2];
+        let mut peak = [ErrorPeaks::default(); 2];
         let mut count = [0u64; 2];
         let every_frame = std::env::var_os("RMD_FRAME_SWEEP").is_some();
 
@@ -424,10 +436,33 @@ impl Replay {
         if every_frame {
             assert_eq!(count.iter().sum::<u64>(), length - first + 1);
         }
+        if std::env::var_os("RMD_REFERENCE_PEAKS").is_some() {
+            for (i, &frames) in count.iter().enumerate() {
+                if frames == 0 {
+                    continue;
+                }
+                let phase = if diagnostic {
+                    ["reuse", "rebuild"][i]
+                } else {
+                    "all"
+                };
+                let [u, w, f] = peak[i].fraction;
+                let components = peak[i].components;
+                assert_eq!(
+                    components,
+                    frames * (10 + 3 * md.system().positions.len() as u64)
+                );
+                eprintln!(
+                    "reference {} {backend:?} {phase} frames={frames} components={components} \
+                     fractions={u:e},{w:e},{f:e}",
+                    self.model
+                );
+            }
+        }
         if diagnostic {
             assert_eq!(count[1], md.statistics().neighbor_builds - warmup);
             for (i, kind) in ["reuse", "rebuild"].iter().enumerate() {
-                let [u, w, f] = peak[i];
+                let [u, w, f] = peak[i].absolute;
                 let t = self.temperature;
                 println!(
                     "{backend:?} {t} K {kind} ×{} max dU={u:.3e} dW={w:.3e} dF={f:.3e}",
@@ -437,9 +472,9 @@ impl Replay {
             return Ok(());
         }
         let stats = md.statistics();
-        let [u, w, f] = peak[0];
+        let [u, w, f] = peak[0].absolute;
         let count = count[0];
-        let k = md.system().kinetic_energy();
+        let k = md.kinetic_energy()?;
         let totals = if std::env::var_os("RMD_COUNT_FAILED").is_some() {
             format!(
                 " failed_frames={} failed_components={}",
@@ -482,10 +517,7 @@ fn main() -> Result<()> {
         frames: 0,
         components: 0,
     };
-    for backend in [Backend::Portable, Backend::Avx512] {
-        if !backend.is_available() {
-            continue;
-        }
+    for backend in validation_backend::backends() {
         for case in &cases {
             case.run(
                 Path::new(&program),

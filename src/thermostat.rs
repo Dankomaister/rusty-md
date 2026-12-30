@@ -186,6 +186,7 @@ impl Control for Nve {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(feature = "cuda", repr(C), derive(cuda_core::DeviceCopy))]
 pub(crate) struct Svr {
     seed: u64,
     decay_sqrt: f64,
@@ -240,7 +241,7 @@ impl Control for Svr {
 // dt, decrease it as sqrt(dt/tau) to retain at least second-order
 // convergence of the overall splitting. Fix the count for the whole
 // fixed-membership interval so time reversal and output cannot change it.
-fn cycles(h: f64, df: usize, kinetic: f64, kt: f64) -> usize {
+pub(crate) fn cycles(h: f64, df: usize, kinetic: f64, kt: f64) -> usize {
     // Scale up for hot starts. Use the larger of twice the initial and
     // target kinetic energies in units of kT. This is a resolution
     // heuristic. Extreme later energy transfers can still require smaller dt.
@@ -259,17 +260,18 @@ fn cycles(h: f64, df: usize, kinetic: f64, kt: f64) -> usize {
 // Interpolate the common small arguments. With h = 1/32 the
 // interpolation bound is 2 exp(h) (h/2)^8 / 8! < 2e-19.
 #[inline(always)]
-fn damping_exp(x: f64) -> f64 {
+fn damping_exp<const FUSED: bool>(x: f64) -> f64 {
     const H: f64 = 1. / 32.;
     const C: [f64; 8] = crate::math::coefficients(H, [1.; 4]);
     if x.abs() > H {
         return x.exp();
     }
     let y = x * x;
-    let a = C[1] + x * C[2];
-    let b = C[3] + x * C[4];
-    let c = C[5] + x * C[6] + y * C[7];
-    C[0] + x * ((a + y * b) + (y * y) * c)
+    let mad = crate::math::multiply_add::<FUSED>;
+    let a = mad(x, C[2], C[1]);
+    let b = mad(x, C[4], C[3]);
+    let c = mad(y, C[7], mad(x, C[6], C[5]));
+    mad(x, mad(y * y, c, mad(y, b, a)), C[0])
 }
 
 // Palindromic composition A B A B ... A. Each pair is an even-link
@@ -288,6 +290,7 @@ const SPLIT: [(f64, f64); 5] = {
 };
 
 #[derive(Clone, Copy)]
+#[cfg_attr(feature = "cuda", repr(C), derive(cuda_core::DeviceCopy))]
 pub(crate) struct Chain {
     // Dimensionless time is t / tau and z is tau times the
     // friction rate. Only the first link carries a factor of g.
@@ -315,47 +318,55 @@ impl Chain {
     // phi(x) = expm1(x)/x with phi(0) = 1. The degree-eight Taylor
     // remainder is below exp(1/16) (1/16)^9 / 10! < 4.3e-18.
     #[inline(always)]
-    fn phi(x: f64) -> f64 {
+    fn phi<const FUSED: bool>(x: f64) -> f64 {
         if x.abs() > 1. / 16. {
             return x.exp_m1() / x;
         }
         let y = x * x;
         let z = y * y;
-        let p = 0.5 + x * (1. / 6.) + y * (1. / 24. + x * (1. / 120.));
-        let q = (1. / 720.) + x * (1. / 5040.) + y * (1. / 40320. + x * (1. / 362880.));
-        1. + x * (p + z * q)
+        let mad = crate::math::multiply_add::<FUSED>;
+        let p = mad(y, mad(x, 1. / 120., 1. / 24.), mad(x, 1. / 6., 0.5));
+        let q = mad(
+            y,
+            mad(x, 1. / 362880., 1. / 40320.),
+            mad(x, 1. / 5040., 1. / 720.),
+        );
+        mad(x, mad(z, q, p), 1.)
     }
     // Exact update for du/dt = force - friction*u with both neighbors
     // frozen. This form stays well conditioned as friction crosses zero.
     #[inline(always)]
-    fn propagate(u: f64, force: f64, friction: f64, h: f64) -> f64 {
+    fn propagate<const FUSED: bool>(u: f64, force: f64, friction: f64, h: f64) -> f64 {
         let x = -h * friction;
-        u + (h * (force - friction * u)) * Self::phi(x)
+        let mad = crate::math::multiply_add::<FUSED>;
+        mad(h * mad(-friction, u, force), Self::phi::<FUSED>(x), u)
     }
     // Count links from one. Holding the odd rates fixed lets the even
     // rates, odd coordinates and physical velocities advance together.
     #[inline(always)]
-    fn even(&mut self, ratio: &mut f64, scale: &mut f64, h: f64) {
+    fn even<const FUSED: bool>(&mut self, ratio: &mut f64, scale: &mut f64, h: f64) {
         let [a, b, c, d] = self.z;
-        self.z[1] = Self::propagate(b, self.g * a * a - 1., c, h);
-        self.z[3] = d + h * (c * c - 1.);
-        let s = damping_exp(-h * a);
+        let mad = crate::math::multiply_add::<FUSED>;
+        self.z[1] = Self::propagate::<FUSED>(b, mad(self.g * a, a, -1.), c, h);
+        self.z[3] = mad(h, mad(c, c, -1.), d);
+        let s = damping_exp::<FUSED>(-h * a);
         *scale *= s;
         *ratio *= s * s;
-        self.eta[0] += h * a;
-        self.eta[2] += h * c;
+        self.eta[0] = mad(h, a, self.eta[0]);
+        self.eta[2] = mad(h, c, self.eta[2]);
     }
     // With kinetic energy and the even rates fixed the two remaining
     // friction updates are independent.
     #[inline(always)]
-    fn odd(&mut self, ratio: f64, h: f64) {
+    fn odd<const FUSED: bool>(&mut self, ratio: f64, h: f64) {
         let [a, b, c, d] = self.z;
-        self.z[0] = Self::propagate(a, ratio - 1., b, h);
-        self.z[2] = Self::propagate(c, b * b - 1., d, h);
-        self.eta[1] += h * b;
-        self.eta[3] += h * d;
+        let mad = crate::math::multiply_add::<FUSED>;
+        self.z[0] = Self::propagate::<FUSED>(a, ratio - 1., b, h);
+        self.z[2] = Self::propagate::<FUSED>(c, mad(b, b, -1.), d, h);
+        self.eta[1] = mad(h, b, self.eta[1]);
+        self.eta[3] = mad(h, d, self.eta[3]);
     }
-    fn half_step(&mut self, kinetic: f64) -> f64 {
+    pub(crate) fn half_step<const FUSED: bool>(&mut self, kinetic: f64) -> f64 {
         let mut ratio = 2. * kinetic / (self.g * self.kt);
         let h = self.half_dt;
         let mut scale = 1.;
@@ -365,13 +376,13 @@ impl Chain {
         let mut carry = 0.;
         for _ in 0..self.cycles {
             for (a, b) in SPLIT {
-                self.even(&mut ratio, &mut scale, (carry + a) * h);
-                self.odd(ratio, b * h);
+                self.even::<FUSED>(&mut ratio, &mut scale, (carry + a) * h);
+                self.odd::<FUSED>(ratio, b * h);
                 carry = 0.;
             }
             carry = SPLIT[0].0;
         }
-        self.even(&mut ratio, &mut scale, carry * h);
+        self.even::<FUSED>(&mut ratio, &mut scale, carry * h);
         scale
     }
 
@@ -402,10 +413,10 @@ impl Control for Chain {
     const NEEDS_KINETIC: bool = true;
     const BEFORE: bool = true;
     fn before(&mut self, kinetic: f64) -> f64 {
-        self.half_step(kinetic)
+        self.half_step::<false>(kinetic)
     }
     fn after(&mut self, kinetic: f64, _step: u64) -> f64 {
-        self.half_step(kinetic)
+        self.half_step::<false>(kinetic)
     }
     fn bath_energy(&self) -> Option<f64> {
         let energy = |i: usize| self.eta[i] + 0.5 * self.z[i].powi(2);
@@ -452,8 +463,8 @@ mod tests {
 
     #[test]
     fn damping_integral_at_and_around_zero() {
-        assert_eq!(Chain::phi(0.), 1.);
-        assert_eq!(Chain::phi(f64::from_bits(1)), 1.);
+        assert_eq!(Chain::phi::<false>(0.), 1.);
+        assert_eq!(Chain::phi::<false>(f64::from_bits(1)), 1.);
         let mut ulps = 0;
         for i in -500_000..=500_000 {
             if i == 0 {
@@ -461,7 +472,9 @@ mod tests {
             }
             let x = f64::from(i) / (16. * 500_000.);
             for v in [x, x.next_up(), x.next_down()] {
-                ulps = ulps.max(Chain::phi(v).to_bits().abs_diff((v.exp_m1() / v).to_bits()));
+                for value in [Chain::phi::<false>(v), Chain::phi::<true>(v)] {
+                    ulps = ulps.max(value.to_bits().abs_diff((v.exp_m1() / v).to_bits()));
+                }
             }
         }
         eprintln!("chain damping integral error at most {ulps} ULP on grid");
@@ -474,7 +487,9 @@ mod tests {
         for i in -500_000..=500_000 {
             let x = f64::from(i) / (32. * 500_000.);
             for t in [x, x.next_up(), x.next_down()] {
-                ulps = ulps.max(damping_exp(t).to_bits().abs_diff(t.exp().to_bits()));
+                for value in [damping_exp::<false>(t), damping_exp::<true>(t)] {
+                    ulps = ulps.max(value.to_bits().abs_diff(t.exp().to_bits()));
+                }
             }
         }
         eprintln!("chain damping error at most {ulps} ULP on grid");
@@ -492,14 +507,14 @@ mod tests {
             // the transient. Reversal negates all friction rates.
             for _ in 0..100 {
                 let (eta, z, k0) = (bath.eta, bath.z, k);
-                k *= bath.half_step(k).powi(2);
-                k *= bath.half_step(k).powi(2);
+                k *= bath.half_step::<false>(k).powi(2);
+                k *= bath.half_step::<false>(k).powi(2);
                 let mut reverse = Chain::new(300., tau, 1., g, 0.5 * g as f64 * KB * 75.);
                 reverse.eta = bath.eta;
                 reverse.z = bath.z.map(|x| -x);
                 let mut back = k;
-                back *= reverse.half_step(back).powi(2);
-                back *= reverse.half_step(back).powi(2);
+                back *= reverse.half_step::<false>(back).powi(2);
+                back *= reverse.half_step::<false>(back).powi(2);
                 max_error = max_error.max((back / k0 - 1.).abs());
                 for i in 0..4 {
                     max_error = max_error
@@ -559,8 +574,8 @@ mod tests {
             let mut k = initial;
             let mut peak = 0f64;
             for _ in 0..100 * refine {
-                k *= bath.half_step(k).powi(2);
-                k *= bath.half_step(k).powi(2);
+                k *= bath.half_step::<false>(k).powi(2);
+                k *= bath.half_step::<false>(k).powi(2);
                 peak = peak.max((k + bath.bath_energy().unwrap() - initial).abs() / (KB * 300.));
             }
             let errors = [(k * 2. / (9000. * KB) - 212.553780657228).abs(), peak];
@@ -581,12 +596,12 @@ mod tests {
         let start = 0.4;
         let mut k = start;
         for _ in 0..2000 {
-            k *= t.half_step(k).powi(2);
+            k *= t.half_step::<false>(k).powi(2);
             assert!((k + t.bath_energy().unwrap() - start).abs() < 2e-7);
         }
         t.half_dt *= -1.;
         for _ in 0..2000 {
-            k *= t.half_step(k).powi(2);
+            k *= t.half_step::<false>(k).powi(2);
         }
         assert!((k - start).abs() < 1e-8, "{k}");
         assert!(t.z.iter().all(|v| v.abs() < 1e-8));

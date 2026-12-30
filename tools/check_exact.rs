@@ -1,22 +1,40 @@
 //! Binary protocol for the optional arbitrary-precision reference check.
 //! This target is built directly by check_exact.py, outside Cargo.
-use std::io::{self, Read};
+use std::io;
 
-use rusty_md::{Cell, Tensor, Vec3};
+mod validation_backend;
+use rusty_md::{Backend, Cell};
+#[cfg(not(feature = "cuda"))]
+use rusty_md::{Tensor, Vec3};
 
-// Include the private predicates with their usual submodule paths. The
-// standalone oracle exercises only part of the production arithmetic.
+// Only the CPU integer oracle needs the private predicates. The CUDA image
+// checker uses the public backend and its already compiled device module.
+#[cfg(not(feature = "cuda"))]
 #[path = "../src"]
 mod predicates {
     #[allow(dead_code)]
     pub(super) mod exact;
 }
-use predicates::exact;
 
 fn main() -> io::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--nearest") {
         return nearest();
     }
+    #[cfg(feature = "cuda")]
+    {
+        Err(io::Error::other(
+            "use --nearest for images or tools/test_cuda.sh for device arithmetic",
+        ))
+    }
+    #[cfg(not(feature = "cuda"))]
+    arithmetic()
+}
+
+#[cfg(not(feature = "cuda"))]
+fn arithmetic() -> io::Result<()> {
+    use predicates::exact;
+    use std::io::Read;
+
     let mut input = io::stdin().lock();
     let mut count = [0; 8];
     input.read_exact(&mut count)?;
@@ -70,6 +88,14 @@ fn main() -> io::Result<()> {
 // Each line of the optional public API check has three basis vectors and
 // two Cartesian points. Print one round-trippable displacement per line.
 fn nearest() -> io::Result<()> {
+    let backend = match validation_backend::required_cuda() {
+        Some(backend) => backend,
+        None if cfg!(feature = "cuda") => {
+            return Err(io::Error::other("set RMD_CUDA_REQUIRED for CUDA images"));
+        }
+        None => Backend::Portable,
+    };
+    let mut batch = Vec::new();
     for line in io::stdin().lines() {
         let line = line?;
         let mut words = line.split_whitespace().map(|x| x.parse::<f64>().unwrap());
@@ -77,7 +103,9 @@ fn nearest() -> io::Result<()> {
             std::array::from_fn(|_| std::array::from_fn(|_| words.next().unwrap()));
         assert!(words.next().is_none());
         let cell = Cell::new([u, v, w]).unwrap();
-        let [x, y, z] = cell.nearest_displacement(a, b).unwrap();
+        batch.push((cell, a, b));
+    }
+    for [x, y, z] in backend.nearest_displacements(&batch).unwrap() {
         println!("{x} {y} {z}");
     }
     Ok(())

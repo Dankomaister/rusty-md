@@ -1,4 +1,5 @@
-use rusty_md::{Atom, Backend, Ensemble, Nep4, Settings, Simulation, System};
+mod common;
+use rusty_md::{Atom, Backend, Ensemble, Initialization, Nep4, Sampling, SimulationSpec, System};
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -25,6 +26,33 @@ fn cli(args: &[&str]) -> Output {
         .args(args)
         .output()
         .unwrap()
+}
+
+fn test_backend() -> Backend {
+    common::required_cuda().unwrap_or(Backend::Portable)
+}
+fn configurations() -> Vec<Backend> {
+    common::required_cuda().map_or_else(|| vec![Backend::Portable, Backend::Avx512], |b| vec![b])
+}
+fn run(backend: Backend, path: &str, workers: usize, check: bool) -> Output {
+    let count = workers.to_string();
+    let devices;
+    let mut args = match backend {
+        Backend::Cuda(ids) => {
+            devices = ids
+                .ordinals()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            vec!["--backend", "cuda", "--devices", &devices, path]
+        }
+        Backend::Portable => vec!["--workers", &count, path, "--backend", "portable"],
+        Backend::Avx512 => vec!["--workers", &count, path, "--backend", "avx512"],
+    };
+    if check {
+        args.push("--check");
+    }
+    cli(&args)
 }
 
 fn error(out: Output, fragment: &str) {
@@ -76,7 +104,7 @@ fn make_input(dir: &Directory, body: &str) -> String {
 
 #[test]
 fn quoted_paths_comments_and_multiframe_xyz_run_from_another_directory() {
-    for (backend, name) in [(Backend::Portable, "portable"), (Backend::Avx512, "avx512")] {
+    for backend in configurations() {
         let dir = Directory::new();
         let path = make_input(
             &dir,
@@ -93,14 +121,14 @@ output print "done # { \"quoted\" }" step time atoms last_id
 "#,
         );
         let xyz = dir.0.join("path with #.xyz");
-        let check = cli(&["--check", "--workers", "2", "--backend", name, &path]);
-        if !backend.is_available() {
+        let check = run(backend, &path, 2, true);
+        if backend == Backend::Avx512 && !backend.is_available() {
             error(check, "unavailable");
             continue;
         }
         assert!(check.status.success(), "{:?}", check);
         assert!(!xyz.exists());
-        let out = cli(&["--workers", "2", &path, "--backend", name]);
+        let out = run(backend, &path, 2, false);
         assert!(out.status.success(), "{:?}", out);
         assert_eq!(out.stdout, b"done # { \"quoted\" } 4 2 3 93\n");
         assert_eq!(
@@ -158,7 +186,7 @@ fn preflight_does_not_truncate_output_or_run_earlier_commands_on_static_errors()
         ),
     ] {
         let path = make_input(&dir, body);
-        let out = cli(&["--backend", "portable", &path]);
+        let out = run(test_backend(), &path, 1, false);
         assert!(out.stdout.is_empty());
         error(out, message);
         assert_eq!(fs::read_to_string(&output).unwrap(), "previous data");
@@ -182,13 +210,10 @@ fn shipped_examples_run_unchanged_on_each_backend() {
         fs::copy(file, path).unwrap();
     }
     fs::create_dir(dir.0.join("target")).unwrap();
-    for (backend, name) in [(Backend::Portable, "portable"), (Backend::Avx512, "avx512")] {
-        if !backend.is_available() {
-            continue;
-        }
+    for backend in common::backends() {
         let example = |file: &str| {
             let path = dir.0.join("examples").join(file);
-            let out = cli(&["--backend", name, "--workers", "4", path.to_str().unwrap()]);
+            let out = run(backend, path.to_str().unwrap(), 4, false);
             assert!(
                 out.status.success(),
                 "{}",
@@ -236,26 +261,30 @@ fn shipped_examples_run_unchanged_on_each_backend() {
 
         // Use the ordinary Rust API with an independent schedule and full
         // observations. Only the script splits the 20..40 interval at 30.
-        let mut seed = System::read_xyz("examples/iron.xyz").unwrap();
-        seed.thermalize(300., 4815).unwrap();
+        let seed = System::read_xyz("examples/iron.xyz").unwrap();
         let initial = seed.positions.clone();
-        let mut md = Simulation::new(
+        let mut spec = SimulationSpec::new(
             seed,
             Nep4::read("tests/fixtures/synthetic/nep/FeC/nep.txt").unwrap(),
-            Settings {
+        );
+        spec.dt = 2.;
+        spec.skin = 1.;
+        spec.ensemble = Ensemble::Svr {
+            temperature: 300.,
+            tau: 100.,
+            seed: 7301,
+        };
+        let mut md = spec
+            .start_with(
                 backend,
-                workers: 4,
-                dt: 2.,
-                skin: 1.,
-                ensemble: Ensemble::Svr {
-                    temperature: 300.,
-                    tau: 100.,
-                    seed: 7301,
+                common::workers_for(backend, 4),
+                Sampling::Full(1),
+                Initialization {
+                    repeats: None,
+                    thermal: Some((300., 4815)),
                 },
-                ..Settings::default()
-            },
-        )
-        .unwrap();
+            )
+            .unwrap();
         let mut lines = trajectory.lines();
         for (i, carbons) in [vec![], vec![91], vec![92], vec![92, 93], vec![93, 94]]
             .iter()
@@ -304,15 +333,12 @@ fn shipped_examples_run_unchanged_on_each_backend() {
 
 #[test]
 fn production_origin_and_temperature_example_outputs() {
-    for (backend, name) in [(Backend::Portable, "portable"), (Backend::Avx512, "avx512")] {
-        if !backend.is_available() {
-            continue;
-        }
+    for backend in common::backends() {
         for (example, count) in [("production", 10), ("ramp", 24), ("sinusoid", 80)] {
             let path = format!("examples/{example}.rmd");
-            let check = cli(&["--check", "--backend", name, &path]);
+            let check = run(backend, &path, 1, true);
             assert!(check.status.success(), "{check:?}");
-            let out = cli(&["--backend", name, "--workers", "2", &path]);
+            let out = run(backend, &path, 2, false);
             assert!(out.status.success(), "{out:?}");
             let text = String::from_utf8(out.stdout).unwrap();
             assert_eq!(text.lines().count(), 1 + count);
@@ -361,11 +387,7 @@ fn neither_check_nor_execution_truncates_hard_linked_inputs_or_destinations() {
         let snapshot = || names.map(|name| fs::read(base.join(name)).unwrap());
         let before = snapshot();
         for check in [true, false] {
-            let mut args = vec!["--backend", "portable", source.to_str().unwrap()];
-            if check {
-                args.push("--check");
-            }
-            let out = cli(&args);
+            let out = run(test_backend(), source.to_str().unwrap(), 1, check);
             assert_eq!(snapshot(), before, "linked to {linked}, check {check}");
             error(
                 out,
@@ -404,15 +426,15 @@ fn recheck_identity_on_execution_and_on_the_opened_handle() {
     let alias = dir.0.join("late.txt");
     let before = fs::read(&input).unwrap();
     fs::hard_link(&input, &alias).unwrap();
-    assert!(protocol.check(Backend::Portable, 1).is_err());
+    assert!(protocol.check(test_backend(), 1).is_err());
     let mut out = Vec::new();
-    assert!(protocol.execute(Backend::Portable, 1, &mut out).is_err());
+    assert!(protocol.execute(test_backend(), 1, &mut out).is_err());
     assert!(out.is_empty());
     assert_eq!(fs::read(&input).unwrap(), before);
     fs::remove_file(alias).unwrap();
-    protocol.check(Backend::Portable, 1).unwrap();
+    protocol.check(test_backend(), 1).unwrap();
     let error = protocol
-        .execute(Backend::Portable, 1, LinkOnWrite(&dir, false))
+        .execute(test_backend(), 1, LinkOnWrite(&dir, false))
         .err()
         .unwrap()
         .to_string();
@@ -441,11 +463,7 @@ fn recurring_delete_rejected_before_output_with_location_and_no_truncation() {
     ] {
         fs::write(&script, format!("{prefix}{body}")).unwrap();
         for check in [true, false] {
-            let mut args = vec!["--backend", "portable", script.to_str().unwrap()];
-            if check {
-                args.push("--check");
-            }
-            let out = cli(&args);
+            let out = run(test_backend(), script.to_str().unwrap(), 1, check);
             assert!(out.stdout.is_empty());
             error(out, "delete.rmd:5:1: cannot delete the same ID 1 twice");
             assert_eq!(fs::read_to_string(&output).unwrap(), "still here");
@@ -488,16 +506,9 @@ fn deletion_in_loops_fails_at_registration_before_any_output() {
             col + 1
         );
         fs::write(&script, source).unwrap();
-        for cpu in ["portable", "avx512"] {
-            if cpu == "avx512" && !Backend::Avx512.is_available() {
-                continue;
-            }
+        for cpu in common::backends() {
             for check in [true, false] {
-                let mut args = vec!["--backend", cpu, script.to_str().unwrap()];
-                if check {
-                    args.push("--check")
-                }
-                let out = cli(&args);
+                let out = run(cpu, script.to_str().unwrap(), 1, check);
                 assert!(out.stdout.is_empty());
                 error(out, &expected);
                 assert_eq!(fs::read_to_string(&existing).unwrap(), "original");
@@ -507,13 +518,9 @@ fn deletion_in_loops_fails_at_registration_before_any_output() {
     }
 }
 
-fn review_backends() -> impl Iterator<Item = &'static str> {
-    std::iter::once("portable").chain(Backend::Avx512.is_available().then_some("avx512"))
-}
-
 #[test]
 fn failed_record_leaves_files_and_stdout_untouched() {
-    for backend in review_backends() {
+    for backend in common::backends() {
         let dir = Directory::new();
         let file = dir.0.join("saved.txt");
         for (setup, action, problem) in [
@@ -550,18 +557,22 @@ fn failed_record_leaves_files_and_stdout_untouched() {
                     fs::write(&file, "sentinel").unwrap();
                 }
                 let path = make_input(&dir, &format!("{setup}output {action}{dest}\n"));
-                let out = cli(&["--backend", backend, &path]);
-                assert!(out.stdout.is_empty(), "{backend}: {out:?}");
+                let out = run(backend, &path, 1, false);
+                assert!(out.stdout.is_empty(), "{backend:?}: {out:?}");
                 assert!(
                     String::from_utf8_lossy(&out.stderr).contains(&format!(".rmd:{line}:1:")),
                     "{out:?}"
                 );
                 error(out, problem);
                 if existing {
-                    assert_eq!(fs::read(&file).unwrap(), b"sentinel", "{backend} {action}");
+                    assert_eq!(
+                        fs::read(&file).unwrap(),
+                        b"sentinel",
+                        "{backend:?} {action}"
+                    );
                     fs::remove_file(&file).unwrap();
                 } else {
-                    assert!(!file.exists(), "{backend} {action}");
+                    assert!(!file.exists(), "{backend:?} {action}");
                 }
             }
         }
@@ -570,7 +581,7 @@ fn failed_record_leaves_files_and_stdout_untouched() {
 
 #[test]
 fn failed_recurring_record_retains_complete_rows_from_all_writers() {
-    for backend in review_backends() {
+    for backend in common::backends() {
         for dest in ["", " to saved.txt"] {
             let dir = Directory::new();
             let script = format!(
@@ -583,7 +594,7 @@ run 1 step
 run 1 step"
             );
             let path = make_input(&dir, &script);
-            let out = cli(&["--backend", backend, &path]);
+            let out = run(backend, &path, 1, false);
             let rows = if dest.is_empty() {
                 out.stdout.clone()
             } else {
@@ -596,7 +607,7 @@ run 1 step"
             assert!(lines.next().unwrap().starts_with("1 1 "));
             assert_eq!(lines.next(), Some("carbon 1 1"));
             assert_eq!(lines.next(), Some("2 0 0 1"));
-            assert_eq!(lines.next(), None, "{backend} {rows:?}");
+            assert_eq!(lines.next(), None, "{backend:?} {rows:?}");
             assert!(rows.ends_with('\n'));
         }
     }
@@ -606,10 +617,7 @@ run 1 step"
 fn evaluation_precedes_io_and_physical_writes_can_still_fail_mid_record() {
     // A fixed slice accepts the prefix, then reports WriteZero. This is a
     // real writer failure, independent of evaluating a later field.
-    for backend in [Backend::Portable, Backend::Avx512]
-        .into_iter()
-        .filter(|b| b.is_available())
-    {
+    for backend in common::backends() {
         let dir = Directory::new();
         for (columns, expected) in [("temperature select element C", b"xx"), ("atoms", b"0 ")] {
             let path = make_input(&dir, &format!("output print step {columns}"));
@@ -644,6 +652,11 @@ fn captured_deletion_conflicts_precede_md_and_all_output() {
             "captured ID",
         ),
         (
+            "modify delete id (victim + 1) every 2 steps\nmodify delete id (victim + 1) every 3 steps\nrun 3 steps",
+            1,
+            "captured ID",
+        ),
+        (
             "modify delete id (dt > 0 or step) every 1 step\nrun 2 steps",
             0,
             "ID 1",
@@ -655,13 +668,9 @@ fn captured_deletion_conflicts_precede_md_and_all_output() {
         let line = prefix.lines().count() + offending + 1;
         fs::write(&script, format!("{prefix}{edits}")).unwrap();
         fs::write(&file, "sentinel").unwrap();
-        for backend in review_backends() {
+        for backend in common::backends() {
             for check in [true, false] {
-                let mut args = vec!["--backend", backend, script.to_str().unwrap()];
-                if check {
-                    args.push("--check");
-                }
-                let out = cli(&args);
+                let out = run(backend, script.to_str().unwrap(), 1, check);
                 let message = format!("conflict.rmd:{line}:1: cannot delete the same {id} twice");
                 assert!(out.stdout.is_empty(), "{out:?}");
                 error(out, &message);
@@ -692,9 +701,59 @@ output print count select inside repeated
 output print count select inside box",
     )
     .unwrap();
-    for backend in review_backends() {
-        let out = cli(&["--backend", backend, script.to_str().unwrap()]);
+    for backend in common::backends() {
+        let out = run(backend, script.to_str().unwrap(), 1, false);
         assert!(out.status.success(), "{out:?}");
-        assert_eq!(out.stdout, b"1\n1\n1\n", "{backend}");
+        assert_eq!(out.stdout, b"1\n1\n1\n", "{backend:?}");
     }
+}
+
+#[test]
+fn cuda_selection_is_explicit_and_never_falls_back() {
+    use rusty_md::CudaDevices;
+    assert!(Backend::cuda(&[]).is_err());
+    assert!(Backend::cuda(&[2, 2]).is_err());
+    assert_eq!(
+        "2,0"
+            .parse::<CudaDevices>()
+            .unwrap()
+            .ordinals()
+            .collect::<Vec<_>>(),
+        [0, 2]
+    );
+    for bad in ["-1", "x", "0,,1", "1,", "64", ""] {
+        error(
+            cli(&["--backend", "cuda", "--device", bad, "no-file"]),
+            "CUDA device",
+        );
+    }
+    error(
+        cli(&["--backend", "cuda", "--device", "1,1", "no-file"]),
+        "duplicate CUDA device",
+    );
+    error(
+        cli(&[
+            "--backend",
+            "cuda",
+            "--device",
+            "1",
+            "--devices",
+            "2",
+            "no-file",
+        ]),
+        "duplicate --device",
+    );
+    error(
+        cli(&["--backend", "portable", "--device", "0", "no-file"]),
+        "requires --backend cuda",
+    );
+    error(
+        cli(&["--backend", "cuda", "--workers", "2", "no-file"]),
+        "--workers",
+    );
+    #[cfg(not(feature = "cuda"))]
+    error(
+        cli(&["--backend", "cuda", "no-file"]),
+        "without CUDA support",
+    );
 }

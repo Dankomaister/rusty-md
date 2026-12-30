@@ -1,23 +1,27 @@
 //! Global and species temperatures during relaxation of the supplied FeCH system.
 //! These are observations of a transient, with no assumption of equipartition.
+mod validation_backend;
 use rusty_md::{
-    Backend, Ensemble, KB, MASS_VELOCITY_TO_EV, Nep4, Result, Sampling, Settings, Simulation,
-    System,
+    Backend, Ensemble, KB, MASS_VELOCITY_TO_EV, Nep4, Result, Sampling, Settings, System,
 };
 use std::collections::BTreeMap;
 
 fn main() -> Result<()> {
-    let mut system = System::read_xyz("assets/nep/FeCH/model.xyz")?;
+    let system = System::read_xyz("assets/nep/FeCH/model.xyz")?;
     let model = Nep4::read("assets/nep/FeCH/nep.txt")?;
-    system.thermalize(300., 4815)?;
-    let backend = if Backend::Avx512.is_available() {
+    let backend = if let Some(b) = validation_backend::required_cuda() {
+        b
+    } else if Backend::Avx512.is_available() {
         Backend::Avx512
     } else {
         Backend::Portable
     };
-    println!("{backend:?} with eight workers");
+    println!(
+        "{backend:?} with {} host workers",
+        validation_backend::workers(backend, 8)
+    );
     let prepare = |denom: u64, ensemble, interval| {
-        Simulation::new(
+        validation_backend::start(
             system.clone(),
             model.clone(),
             Settings {
@@ -28,6 +32,8 @@ fn main() -> Result<()> {
                 ensemble,
                 sampling: Sampling::Energy(interval),
             },
+            None,
+            Some((300., 4815)),
         )
     };
     // Same starting state and duration at each resolution.

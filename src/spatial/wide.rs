@@ -182,7 +182,7 @@ pub(super) fn properties(
     out: &mut [u8],
 ) -> usize {
     use super::{AtomProperty::*, Comparison::*};
-    let s = state.system;
+    let s = state.system();
     let target = _mm512_set1_pd(threshold);
     let chunks = out.as_chunks_mut::<8>().0;
     for (i, y) in chunks.iter_mut().enumerate() {
@@ -193,7 +193,7 @@ pub(super) fn properties(
                 let v = values(match prop {
                     Position(_) => &s.positions,
                     Velocity(_) => &s.velocities,
-                    _ => state.forces,
+                    _ => state.forces(),
                 });
                 match k {
                     0 => v[0],
@@ -206,7 +206,7 @@ pub(super) fn properties(
                 let v = values(if matches!(prop, Speed) {
                     &s.velocities
                 } else {
-                    state.forces
+                    state.forces()
                 });
                 _mm512_sqrt_pd(dot(v, v))
             }

@@ -2,11 +2,10 @@
 //! countdown so unknown progress before registration cannot age a new
 //! schedule. Conditionally taken transfers must be joined at their targets.
 use super::*;
-use std::cell::Cell;
+use std::cell::RefCell;
 
-// An unknown ordinary value is still immutable once captured. Give it a
-// fresh version per assignment (including loop visits), shared by copies.
-// Branches share the counter, never the versions of independent assignments.
+// Each read of changing state gets a fresh version, including loop visits.
+// Copies and identical pure operations on those versions share an identity.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Identity {
     Concrete(AtomId),
@@ -19,12 +18,29 @@ impl Identity {
     }
 }
 
+// Two ordinary variables can stand for the same ID on every path but
+// have different types. In arithmetic, 1 and 1.0 are distinct operands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Capture {
+    id: Identity,
+    operand: usize,
+}
+
+impl Capture {
+    fn new(operand: usize) -> Self {
+        Self {
+            id: Identity::Captured(operand),
+            operand,
+        }
+    }
+}
+
 type Due = (Deadline, At, Option<Number>);
 #[derive(Clone, Default)]
 struct Path {
     slots: Vec<Option<Number>>,
-    identities: Vec<Option<Identity>>,
-    next: Rc<Cell<usize>>,
+    bindings: Vec<Option<Capture>>,
+    captures: Rc<RefCell<expr::Captures>>,
     steps: u64,
     due: Option<Due>,
     // First guaranteed deletion by value. Two registrations can
@@ -33,22 +49,33 @@ struct Path {
 }
 
 impl Path {
-    fn fresh(&self) -> Identity {
-        let version = self.next.get();
-        self.next.set(version + 1);
-        Identity::Captured(version)
+    fn fresh(&self) -> Capture {
+        Capture::new(self.captures.borrow_mut().fresh())
     }
 
-    fn identity(&self, x: &Expr, value: Option<Number>) -> Option<Identity> {
-        value
-            .and_then(Identity::known)
-            .or_else(|| self.identities[x.slot()?])
+    fn literal(&self, n: Number) -> Capture {
+        let operand = self.captures.borrow_mut().literal(n);
+        Capture {
+            id: Identity::known(n).unwrap_or(Identity::Captured(operand)),
+            operand,
+        }
+    }
+
+    fn capture(&self, x: &Expr, known: &impl Fn(&Expr) -> Option<Number>) -> Option<Capture> {
+        if let Some(i) = x.slot() {
+            return self.bindings[i];
+        }
+        let version = |i: usize| Some(self.bindings[i]?.operand);
+        self.captures
+            .borrow_mut()
+            .identify(x, known, &version)
+            .map(Capture::new)
     }
 
     fn invalidate(&mut self, body: &Block) {
         assignments(body, &mut |i| {
             self.slots[i] = None;
-            self.identities[i] = Some(self.fresh());
+            self.bindings[i] = Some(self.fresh());
         });
     }
 
@@ -121,20 +148,31 @@ impl Path {
                     .keys()
                     .filter_map(|&id| Some((id, common(id, id)?)))
                     .collect();
-                // A merged variable can still be captured twice. Two merged
-                // slots alias only if their values coincide on both edges.
-                let mut merged = BTreeMap::new();
-                for (i, right) in b.identities.into_iter().enumerate() {
-                    let left = a.identities[i];
-                    if left != right {
-                        let key = *merged.entry((left, right)).or_insert_with(|| a.fresh());
-                        if let (Some(x), Some(y)) = (left, right)
-                            && let Some(event) = common(x, y)
-                        {
+                // Join ID numbers and typed operands independently. A slot
+                // can still be copied even if its value depends on the path.
+                let mut ids = BTreeMap::new();
+                let mut operands = BTreeMap::new();
+                for (i, right) in b.bindings.into_iter().enumerate() {
+                    if a.bindings[i] == right {
+                        continue;
+                    }
+                    let (Some(x), Some(y)) = (a.bindings[i], right) else {
+                        a.bindings[i] = Some(a.fresh());
+                        continue;
+                    };
+                    let id = if x.id == y.id {
+                        x.id
+                    } else {
+                        let key = *ids.entry((x.id, y.id)).or_insert_with(|| a.fresh().id);
+                        if let Some(event) = common(x.id, y.id) {
                             first.insert(key, event);
                         }
-                        a.identities[i] = Some(key);
-                    }
+                        key
+                    };
+                    let operand = *operands
+                        .entry((x.operand, y.operand))
+                        .or_insert_with(|| a.fresh().operand);
+                    a.bindings[i] = Some(Capture { id, operand });
                 }
                 a.first = first;
                 merge_slots(&mut a.slots, b.slots);
@@ -174,7 +212,7 @@ pub(super) fn second(code: &Block, spec: &SimulationSpec, variables: usize) -> O
     }
     let state = Path {
         slots: vec![None; variables],
-        identities: vec![None; variables],
+        bindings: vec![None; variables],
         ..Path::default()
     };
     Analysis {
@@ -209,8 +247,10 @@ impl Analysis<'_> {
             match &stmt.instruction {
                 Store(i, x) => {
                     let value = known(x);
-                    path.identities[*i] =
-                        Some(path.identity(x, value).unwrap_or_else(|| path.fresh()));
+                    path.bindings[*i] = Some(match value {
+                        Some(n) => path.literal(n),
+                        None => path.capture(x, &known).unwrap_or_else(|| path.fresh()),
+                    });
                     path.slots[*i] = value;
                 }
                 Run(len) => {
@@ -225,7 +265,11 @@ impl Analysis<'_> {
                     };
                     if let Some(interval) = interval {
                         let value = known(id);
-                        path.deletion(value, path.identity(id, value), stmt.at, interval);
+                        let key = match value {
+                            Some(n) => Identity::known(n),
+                            None => path.capture(id, &known).map(|c| c.id),
+                        };
+                        path.deletion(value, key, stmt.at, interval);
                     }
                 }
                 If(cond, yes, no) => {
@@ -334,10 +378,10 @@ impl Analysis<'_> {
                 // Discard loop-carried assignments before and after the body.
                 path.invalidate(body);
                 path.slots[index] = None;
-                path.identities[index] = Some(path.fresh());
+                path.bindings[index] = Some(path.fresh());
             } else {
                 path.slots[index] = Some(Number::Int(i));
-                path.identities[index] = Identity::known(Number::Int(i));
+                path.bindings[index] = Some(path.literal(Number::Int(i)));
             }
             let normal = self.block(body, path, &mut edges);
             let may_break = edges.exit.is_some();

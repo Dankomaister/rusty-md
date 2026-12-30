@@ -51,11 +51,11 @@ fn harmonics([x,y,z]:[V;3],l_max:usize,h:&mut[V]) {
     } else {
         code.push_str(
             r#"
-fn harmonics([x,y,z]:Vec3,l_max:usize,h:&mut[f64]) {
+pub(crate) fn harmonics([x,y,z]:Vec3,l_max:usize,h:&mut[f64]) {
     let v=|a:f64|a;
     let mul=|a:f64,b:f64|a*b;
     let sub=|a:f64,b:f64|a-b;
-    let fma=|a:f64,b:f64,c:f64|a*b+c;
+    let fma=|a:f64,b:f64,c:f64| if FUSED {a.mul_add(b,c)} else {a*b+c};
 "#,
         );
     }
@@ -196,10 +196,10 @@ fn extra<const BACK:bool>(which:usize,s:&[V],g:&mut [V],scale:V)->V {
     } else {
         code.push_str(
             r#"
-fn extra<const BACK:bool>(which:usize,s:&[f64],g:&mut [f64],scale:f64)->f64 {
+pub(crate) fn extra<const BACK:bool>(which:usize,s:&[f64],g:&mut [f64],scale:f64)->f64 {
     let v=|a:f64|a;
     let mul=|a:f64,b:f64|a*b;
-    let fma=|a:f64,b:f64,c:f64|a*b+c;
+    let fma=|a:f64,b:f64,c:f64| if FUSED {a.mul_add(b,c)} else {a*b+c};
 "#,
         );
     }
@@ -290,12 +290,12 @@ fn angular_gradient([x,y,z]:[V;3], inverse:V, h:&[V], g:&[V], l_max:usize)->[V;3
     } else {
         code.push_str(
             r#"
-pub(super) fn angular_gradient([x,y,z]:Vec3,inverse:f64,h:&[f64],g:&[f64],l_max:usize)->Vec3 {
+pub(crate) fn angular_gradient([x,y,z]:Vec3,inverse:f64,h:&[f64],g:&[f64],l_max:usize)->Vec3 {
     let v=|a:f64|a;
     let mul=|a:f64,b:f64|a*b;
-    let fma=|a:f64,b:f64,c:f64|a*b+c;
-    let fms=|a:f64,b:f64,c:f64|a*b-c;
-    let neg=|a:f64,b:f64,c:f64|c-a*b;
+    let fma=|a:f64,b:f64,c:f64| if FUSED {a.mul_add(b,c)} else {a*b+c};
+    let fms=|a:f64,b:f64,c:f64| if FUSED {a.mul_add(b,-c)} else {a*b-c};
+    let neg=|a:f64,b:f64,c:f64| if FUSED {(-a).mul_add(b,c)} else {c-a*b};
     let (mut a,mut b,mut c)=(0.,0.,0.);
 "#,
         );
@@ -352,8 +352,14 @@ fn main() {
     let mut code = String::new();
     harmonics(&mut code, false);
     invariants(&mut code, false);
-    rotation(&mut code, false);
     let dir = std::env::var_os("OUT_DIR").unwrap();
+    // Inlining the CUDA rotation exposes the compile-time adjoint length
+    // and lets the compiler eliminate its thread-local stack allocation.
+    let mut device = code.clone();
+    device.push_str("#[inline(always)]\n");
+    rotation(&mut device, false);
+    std::fs::write(std::path::Path::new(&dir).join("device_angular.rs"), device).unwrap();
+    rotation(&mut code, false);
     std::fs::write(std::path::Path::new(&dir).join("angular.rs"), code).unwrap();
     let mut wide = String::new();
     harmonics(&mut wide, true);

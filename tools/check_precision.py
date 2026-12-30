@@ -12,6 +12,8 @@ import re
 import shutil
 import subprocess
 
+import cuda_selection as gpu
+
 REV = '9bc09df9fb96dc0bf3facad6b34ce02deeaf1ffa'
 MODEL = '5767ed67874e0c0c50caf08cb43e40a48fe988acdf146ef018b237d551db9f00'
 ROOT = Path('target/reference/precision').resolve()
@@ -62,7 +64,11 @@ def build(tree):
                         'nep_reference.cpp', *FILES, '-o', 'reference'], cwd=d, check=True)
 
 
-def check(program, fixtures, snapshots=()):
+def check(program, fixtures, snapshots=(), devices=None):
+    env = os.environ.copy()
+    if devices is not None:
+        gpu.ordinals(devices)
+        env["RMD_CUDA_REQUIRED"] = devices
     model = Path('assets/extra/GaAs/nep.txt')
     if hashlib.sha256(model.read_bytes()).hexdigest() != MODEL:
         raise RuntimeError('expected GaAs from tools/extra_models.py')
@@ -114,14 +120,24 @@ def check(program, fixtures, snapshots=()):
             if (mode != 'stock' or frame != xyz) and error > 1:
                 raise RuntimeError('roundoff control failed')
         for mode in ('in_cell', 'extended'):
-            subprocess.run([program, ROOT / mode / 'reference', '--study', 'extra:' + name,
-                            '1x1x1', 'nve:80', '0.6', '1', '0', '0'], cwd=ROOT, check=True)
+            output = subprocess.check_output(
+                [program, ROOT / mode / 'reference', '--study', 'extra:' + name,
+                 '1x1x1', 'nve:80', '0.6', '1', '0', '0'], cwd=ROOT, env=env, text=True)
+            if devices is not None:
+                line, = output.splitlines()
+                case, backend, count, label, *fields = gpu.fields(line)
+                if (case, count, label) != (name, "1", "frames"):
+                    raise ValueError(f"unexpected {mode} checker result {line}")
+                gpu.require(dict(backend=backend, **dict(x.split("=", 1) for x in fields)), devices)
+            print(output, end="", flush=True)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tree', type=Path, default=Path('target/reference/NEP_CPU'))
     parser.add_argument('--frames', type=Path, default=Path('target/check-frames'))
+    parser.add_argument('--devices', default=os.environ.get('RMD_CUDA_REQUIRED'),
+                        help='require the selected CUDA ordinals for every reference comparison')
     parser.add_argument('--fixtures', type=Path, default=Path('tests/fixtures/contacts'))
     parser.add_argument('--reuse', action='store_true', help='use existing reference executables')
     parser.add_argument('--inspect', type=Path, nargs='+', default=[],
@@ -129,4 +145,4 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if not args.reuse:
         build(args.tree)
-    check(args.frames.resolve(), args.fixtures, args.inspect)
+    check(args.frames.resolve(), args.fixtures, args.inspect, args.devices)

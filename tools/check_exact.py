@@ -147,6 +147,36 @@ def batched_translation(rng, trial):
     return residual, p, m, h, 0., 0.
 
 
+def translated_bond(rng, trial):
+    """Short physical bonds after cancellation of up to three lattice products."""
+    scale = math.ldexp(1., rng.randint(-470, 450))
+    diagonal = trial % 2 == 0
+    length = rng.choice((1, 1, 1, 3, 5, 8, 27, (1 << rng.randrange(1, 45)) - 1))
+    image = tuple(rng.randint(-length, length) for _ in range(3))
+    if not any(image):
+        image = (1, 0, 0)
+
+    def signed(x):
+        return x if rng.getrandbits(1) else -x
+
+    def element(i, j):
+        if i == j:
+            return signed(scale * rng.uniform(1., 1.5))
+        return 0. if diagonal else scale * rng.uniform(-0.15, 0.15)
+
+    h = [[element(i, j) for j in range(3)] for i in range(3)]
+    p = [scale * rng.uniform(-.08, .08) for _ in range(3)]
+    if trial % 7 == 0:
+        p[1] = math.ldexp(p[1], -rng.choice((35, 36, 37, 38, 39, 40, 41, 42, 43, 61)))
+    if trial % 5 == 0:
+        p[2] = 0.
+    q = []
+    for col in zip(*h):
+        offset = sum(n * integer(x) for n, x in zip(image, col))
+        q.append(rounded(integer(scale * rng.uniform(-.08, .08)) - offset))
+    return p, q, image, h, scale * (.0625 if trial % 11 == 0 else .375), 0.
+
+
 def oracle(a, b, images, lattice, cutoff, skin):
     d = [integer(y) - integer(x) for x, y in zip(a, b)]
     exceeds = 4 * sum(x*x for x in d) > integer(skin)**2
@@ -193,25 +223,38 @@ def main():
                         help="additional lattice cancellation cases")
     parser.add_argument("--grids", type=int, default=0,
                         help="additional shared lattice translations")
+    parser.add_argument("--bonds", type=int, default=0,
+                        help="additional translated pair displacements")
     parser.add_argument("--seed", type=int, default=72134)
+    parser.add_argument("--write", type=Path,
+                        help="write the oracle input for the CUDA test and exit")
     args = parser.parse_args()
-    total = args.cases + args.translations + args.grids
-    if args.cases < 0 or args.translations < 0 or args.grids < 0 or total == 0:
+    total = args.cases + args.translations + args.grids + args.bonds
+    if min(args.cases, args.translations, args.grids, args.bonds) < 0 or total == 0:
         parser.error("expected nonnegative counts and at least one case")
     rng = Random(args.seed)
     signs = Counter()
+
+    def emit(stream):
+        stream.write(struct.pack("<Q", total))
+        for draw, count in [(generate, args.cases), (translated, args.translations),
+                            (batched_translation, args.grids), (translated_bond, args.bonds)]:
+            for i in range(count):
+                sign, record = oracle(*draw(rng, i))
+                signs[sign] += 1
+                stream.write(record)
+
+    if args.write:
+        with args.write.open("xb") as stream:
+            emit(stream)
+        print(f"Wrote {total} exact arithmetic cases to {args.write}.")
+        return
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp, "check-exact")
         build(exe)
         with subprocess.Popen([exe], stdin=subprocess.PIPE) as check:
             with check.stdin as stream:
-                stream.write(struct.pack("<Q", total))
-                for draw, count in [(generate, args.cases), (translated, args.translations),
-                                    (batched_translation, args.grids)]:
-                    for i in range(count):
-                        sign, record = oracle(*draw(rng, i))
-                        signs[sign] += 1
-                        stream.write(record)
+                emit(stream)
         if check.returncode:
             raise SystemExit(check.returncode)
     print(f"{total} exact checks passed. Inside {signs[-1]}, "

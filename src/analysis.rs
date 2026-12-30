@@ -10,6 +10,8 @@ use crate::{
 };
 use cohort::Cohort;
 pub(crate) use rdf::Histogram;
+#[cfg(feature = "cuda")]
+use std::sync::{Arc, Mutex};
 
 /// A scientific measurement and its fixed parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -75,6 +77,8 @@ pub struct Reading {
 
 #[derive(Debug)]
 enum Accumulator {
+    #[cfg(feature = "cuda")]
+    Cuda(Arc<Mutex<crate::cuda::Measurement>>),
     Rdf(Box<Histogram>),
     Displacements(Cohort),
     Stress {
@@ -97,6 +101,34 @@ pub struct Measurement {
 }
 
 impl Measurement {
+    #[cfg(feature = "cuda")]
+    pub(crate) fn publication(&self) -> Option<crate::cuda::Publication> {
+        if let Accumulator::Cuda(meter) = &self.data {
+            Some(meter.lock().unwrap().publication())
+        } else {
+            None
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn update_device(&mut self, g: &crate::cuda::Resident) -> Result<()> {
+        let Accumulator::Cuda(meter) = &mut self.data else {
+            unreachable!()
+        };
+        meter.lock().unwrap().update_device(g, self.group.as_ref())
+    }
+    #[cfg(feature = "cuda")]
+    pub(crate) fn sampler(
+        &self,
+        g: &crate::cuda::Resident,
+        need: crate::simulation::Need,
+        index: usize,
+    ) -> Result<crate::cuda::Sampler> {
+        let Accumulator::Cuda(meter) = &self.data else {
+            unreachable!()
+        };
+        crate::cuda::Sampler::history(g, need, index, self.group.as_ref(), meter.clone())
+    }
     /// Set the reference time and, where needed, the initial positions or
     /// shear stress. Viscosity requires full observations at the origin and
     /// at each sample. Other analyses need only the atomic state.
@@ -113,34 +145,47 @@ impl Measurement {
 
     fn create(kind: Analysis, md: &Simulation, group: Option<Group>) -> Result<Self> {
         md.require_valid()?;
-        kind.validate(&md.system().cell)?;
-        let data = match kind {
-            Analysis::Rdf { bins, cutoff } => {
-                Accumulator::Rdf(Box::new(Histogram::new(bins, cutoff)))
-            }
-            Analysis::Msd | Analysis::Diffusion => {
-                let mask = group.as_ref().map(|g| g.mask(md.spatial()?)).transpose()?;
-                Accumulator::Displacements(Cohort::new(md, mask.as_deref().map(Vec::as_slice)))
-            }
-            Analysis::Viscosity { .. } => {
-                let members = group
-                    .as_ref()
-                    .map(|g| g.ids(md.spatial()?))
-                    .transpose()?
-                    .unwrap_or_default();
-                let initial = if members.is_empty() && group.is_some() {
-                    [0.; 3]
-                } else {
-                    shear(md, group.as_ref())?
-                };
-                Accumulator::Stress {
-                    initial,
-                    previous: initial,
-                    edits: md.statistics().particle_edits,
-                    members,
+        let host = || -> Result<Accumulator> {
+            kind.validate(&md.system().cell)?;
+            Ok(match kind {
+                Analysis::Rdf { bins, cutoff } => {
+                    Accumulator::Rdf(Box::new(Histogram::new(bins, cutoff)))
                 }
-            }
+                Analysis::Msd | Analysis::Diffusion => {
+                    let mask = group.as_ref().map(|g| g.mask(md.spatial()?)).transpose()?;
+                    Accumulator::Displacements(Cohort::new(md, mask.as_deref().map(Vec::as_slice)))
+                }
+                Analysis::Viscosity { .. } => {
+                    let members = group
+                        .as_ref()
+                        .map(|g| g.ids(md.spatial()?))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let initial = if members.is_empty() && group.is_some() {
+                        [0.; 3]
+                    } else {
+                        shear(md, group.as_ref())?
+                    };
+                    Accumulator::Stress {
+                        initial,
+                        previous: initial,
+                        edits: md.statistics().particle_edits,
+                        members,
+                    }
+                }
+            })
         };
+        #[cfg(feature = "cuda")]
+        let data = match md.gpu() {
+            Some(g) => Accumulator::Cuda(Arc::new(Mutex::new(crate::cuda::Measurement::new(
+                g,
+                kind,
+                group.as_ref(),
+            )?))),
+            None => host()?,
+        };
+        #[cfg(not(feature = "cuda"))]
+        let data = host()?;
         let width = if let Analysis::Rdf { bins, .. } = kind {
             bins
         } else {
@@ -176,6 +221,19 @@ impl Measurement {
     /// A failed integration leaves the last reading and accumulator intact.
     pub fn sample(&mut self, md: &Simulation) -> Result<&Reading> {
         md.require_valid()?;
+        #[cfg(feature = "cuda")]
+        if let Accumulator::Cuda(meter) = &mut self.data {
+            let g = md
+                .gpu()
+                .ok_or_else(|| Error("CUDA measurement requires its original trajectory".into()))?;
+            meter
+                .lock()
+                .unwrap()
+                .sample(g, self.group.as_ref(), &mut self.last)?;
+            return Ok(&self.last);
+        } else if md.gpu().is_some() {
+            return invalid("CPU measurement requires a CPU trajectory");
+        }
         let s = md.system();
         let now = md.time();
         let last = &mut self.last;
@@ -193,6 +251,8 @@ impl Measurement {
             return invalid("cannot sample an empty group");
         }
         match &mut self.data {
+            #[cfg(feature = "cuda")]
+            Accumulator::Cuda(_) => unreachable!(),
             Accumulator::Rdf(histogram) => {
                 let Analysis::Rdf { cutoff, .. } = self.kind else {
                     unreachable!()
@@ -299,7 +359,7 @@ fn shear(md: &Simulation, group: Option<&Group>) -> Result<Vec3> {
         .ok_or_else(|| Error("viscosity requires a current virial (full sampling)".into()))?;
     let kinetic = md
         .cpu()
-        .shear(md.system(), subset.as_ref().map(|v| v.mask.as_slice()));
+        .shear(md.system(), subset.as_ref().map(|v| v.mask()));
     Ok(std::array::from_fn(|k| {
         let (a, b) = [(0, 1), (0, 2), (1, 2)][k];
         0.5 * (w[a][b] + w[b][a]) + MASS_VELOCITY_TO_EV * kinetic[k]

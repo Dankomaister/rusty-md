@@ -1,7 +1,6 @@
 //! Standalone driver for old and new release libraries. See the protocol benchmarks.
-use rusty_md::{
-    Analysis, Atom, Backend, Measurement, Nep4, Potential, Sampling, Settings, Simulation, System,
-};
+mod bench_backend;
+use rusty_md::{Analysis, Atom, Measurement, Nep4, Potential, Sampling, Settings, System};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -9,14 +8,10 @@ fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [backend, workers, xyz, model, cutoff, bins, samples, mode] = &args[..] else {
         panic!(
-            "expected portable|avx512 WORKERS XYZ MODEL|lj CUTOFF BINS SAMPLES fixed|edit|warm-edit"
+            "expected portable|avx512|cuda[:ID,...] WORKERS XYZ MODEL|lj CUTOFF BINS SAMPLES fixed|edit|warm-edit"
         )
     };
-    let backend = match &**backend {
-        "portable" => Backend::Portable,
-        "avx512" => Backend::Avx512,
-        _ => panic!("expected portable or avx512"),
-    };
+    let backend = bench_backend::parse(backend);
     let workers = workers.parse().unwrap();
     let potential = if model == "lj" {
         Potential::LennardJones {
@@ -27,9 +22,8 @@ fn main() {
     } else {
         Nep4::read(model).unwrap().into()
     };
-    let mut system = System::read_xyz(xyz).unwrap();
-    system.thermalize(300., 4815).unwrap();
-    let mut md = Simulation::new(
+    let system = System::read_xyz(xyz).unwrap();
+    let mut md = bench_backend::thermal(
         system,
         potential,
         Settings {
@@ -38,6 +32,8 @@ fn main() {
             sampling: Sampling::None,
             ..Settings::default()
         },
+        300.,
+        4815,
     )
     .unwrap();
     let samples: usize = samples.parse().unwrap();

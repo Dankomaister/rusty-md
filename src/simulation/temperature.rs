@@ -38,7 +38,13 @@ impl Simulation {
     /// Currently configured temperature in K, or None in NVE. During a
     /// program this is the target applied to the last completed step.
     pub fn target_temperature(&self) -> Option<f64> {
-        self.state.options.ensemble.temperature()
+        self.try_target_temperature()
+            .expect("reading the thermostat target")
+    }
+
+    /// Request the current target in K, returning any device error.
+    pub fn try_target_temperature(&self) -> Result<Option<f64>> {
+        Ok(self.try_settings()?.ensemble.temperature())
     }
 
     /// Ramp linearly from the current NVT target to `end` K over
@@ -47,13 +53,15 @@ impl Simulation {
     /// to replace the program with a constant or change ensembles.
     pub fn set_temperature_ramp(&mut self, end: f64, duration: f64) -> Result<()> {
         let start = self
-            .target_temperature()
+            .options()
+            .ensemble
+            .temperature()
             .ok_or_else(|| Error("ramp requires NVT".into()))?;
         if !positive(duration) {
             return invalid("temperature ramp duration must be positive and finite");
         }
-        let dt = self.settings().dt;
-        self.settings()
+        let dt = self.options().dt;
+        self.options()
             .ensemble
             .with_temperature(end)?
             .validate_parameters(dt)?;
@@ -69,7 +77,11 @@ impl Simulation {
             duration
         };
         self.require_valid()?;
-        self.temperature = Some(Target::Ramp(Ramp {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu_mut() {
+            return g.set_ramp(end, duration);
+        }
+        self.host_mut().temperature = Some(Target::Ramp(Ramp {
             start,
             end,
             origin,
@@ -93,8 +105,8 @@ impl Simulation {
         self.set_spatial_temperature_function(inputs, move |state| {
             Ok(function(Frame {
                 sample: state.sample.unwrap(),
-                system: state.system,
-                forces: state.forces,
+                system: state.system(),
+                forces: state.forces(),
             }))
         })
     }
@@ -124,6 +136,12 @@ impl Simulation {
         function: impl Fn(SpatialState<'_>) -> Result<f64> + Send + 'static,
     ) -> Result<()> {
         self.require_valid()?;
+        #[cfg(feature = "cuda")]
+        if self.gpu().is_some() {
+            return invalid(
+                "CUDA cannot execute a host temperature closure. Use a device temperature expression",
+            );
+        }
         if self.target_temperature().is_none() {
             return invalid("temperature program requires NVT");
         }
@@ -131,7 +149,7 @@ impl Simulation {
         if need > available.max(self.target_need()) {
             return invalid("sample the required energy or virial before installing this target");
         }
-        self.temperature = Some(Target::Function(Function {
+        self.host_mut().temperature = Some(Target::Function(Function {
             need,
             location,
             evaluate: Box::new(function),
@@ -140,7 +158,11 @@ impl Simulation {
     }
 
     pub(super) fn target_need(&self) -> Need {
-        match &self.temperature {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu() {
+            return g.target_need;
+        }
+        match &self.host().temperature {
             None => Need::Forces,
             Some(Target::Ramp(_)) => Need::Kinetic,
             Some(Target::Function(f)) => f.need,
@@ -294,14 +316,20 @@ fn ordinary_temperature_captures_use_constant_segments() {
              }}"
         );
         let protocol = crate::Protocol::from_spec(spec.clone(), &body, "capture.rmd").unwrap();
-        let mut out = vec![];
-        let md = protocol
-            .execute(Backend::Portable, 1, &mut out)
-            .unwrap()
-            .simulation;
-        assert_eq!(out, b"150\n210\n");
-        assert!(md.temperature.is_none());
-        assert_eq!(md.statistics().force_evaluations, 10);
+        for backend in crate::test_hardware::backends() {
+            let mut out = vec![];
+            let md = protocol.execute(backend, 1, &mut out).unwrap().simulation;
+            assert_eq!(out, b"150\n210\n");
+            #[cfg(feature = "cuda")]
+            if let Some(g) = md.gpu() {
+                assert_eq!(g.driven, 0);
+            } else {
+                assert!(md.host().temperature.is_none());
+            }
+            #[cfg(not(feature = "cuda"))]
+            assert!(md.host().temperature.is_none());
+            assert_eq!(md.statistics().force_evaluations, 10);
+        }
     }
 }
 
@@ -314,10 +342,7 @@ fn driven_svr_matches_signed_conditional_law_at_absolute_steps() {
         sigma: 1.,
         cutoff: 2.,
     };
-    for backend in [Backend::Portable, Backend::Avx512] {
-        if !backend.is_available() {
-            continue;
-        }
+    for backend in crate::test_hardware::backends() {
         let mut gas =
             System::new(Cell::orthorhombic([40.; 3]).unwrap(), ["Ar"], vec![[0.; 3]]).unwrap();
         gas.thermalize(10., 17).unwrap();
@@ -339,8 +364,13 @@ fn driven_svr_matches_signed_conditional_law_at_absolute_steps() {
         })
         .unwrap();
         let temperature = |step: u64| 1300. + 1200. * (step as f64 * 1.7).sin();
-        md.set_temperature_function(TargetInputs::Kinetic, move |f| temperature(f.sample.step))
-            .unwrap();
+        if matches!(backend, Backend::Cuda(_)) {
+            md.set_temperature_expression("1300 + 1200*sin(step*1.7)", &[])
+                .unwrap();
+        } else {
+            md.set_temperature_function(TargetInputs::Kinetic, move |f| temperature(f.sample.step))
+                .unwrap();
+        }
         let decay = (-dt / tau).exp();
         let mut negatives = 0;
         for step in 10..500 {

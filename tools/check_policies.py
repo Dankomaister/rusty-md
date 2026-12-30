@@ -19,6 +19,7 @@ def main():
     parser.add_argument('--steps', type=int, default=4000)
     parser.add_argument('--repeats', type=int, default=5)
     parser.add_argument('--workers', type=int, default=1)
+    parser.add_argument('--devices', default='0', help='CUDA device list')
     parser.add_argument('--repeat', type=int, default=3, help='FCC cells per side')
     parser.add_argument('--backends', nargs='+', default=['portable', 'avx512'])
     args = parser.parse_args()
@@ -55,8 +56,9 @@ output xyz to movie.xyz
                 order = list(binaries)
                 rng.shuffle(order)
                 for label in order:
-                    cmd = [binaries[label], '--backend', backend, '--workers',
-                           str(args.workers), script]
+                    selection = (['--devices', args.devices] if backend == 'cuda'
+                                 else ['--workers', str(args.workers)])
+                    cmd = [binaries[label], '--backend', backend, *selection, script]
                     start = perf_counter_ns()
                     report = subprocess.check_output(cmd)
                     cost = (perf_counter_ns() - start) / (1000 * args.steps)
@@ -64,7 +66,8 @@ output xyz to movie.xyz
                     movie.unlink()
                     if checks.setdefault(key, digest) != digest:
                         raise ValueError(f'changed trajectory {key} {label}')
-                    writer.writerow([*key, args.workers, args.repeat**3 * 4, args.steps,
+                    workers = 1 if backend == 'cuda' else args.workers
+                    writer.writerow([*key, workers, args.repeat**3 * 4, args.steps,
                                      trial, label, cost, digest])
                     out.flush()
                     if trial:

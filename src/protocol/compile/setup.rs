@@ -86,6 +86,8 @@ pub(super) fn constant(args: &mut Args<'_>, names: &Symbols, unit: Unit) -> Resu
 }
 
 pub(super) struct Setup {
+    pub initialization: crate::Initialization,
+    pub original_cell: Option<crate::Cell>,
     pub system: Option<System>,
     pub potential: Option<Potential>,
     pub dt: f64,
@@ -104,6 +106,8 @@ impl Setup {
         let loc = At { line: 1, column: 1 };
         if let Some(s) = spec {
             return Self {
+                initialization: Default::default(),
+                original_cell: None,
                 system: Some(s.system),
                 potential: Some(s.potential),
                 dt: s.dt,
@@ -117,6 +121,8 @@ impl Setup {
             };
         }
         Self {
+            initialization: Default::default(),
+            original_cell: None,
             system: None,
             potential: None,
             dt: defaults.dt,
@@ -152,8 +158,21 @@ impl Setup {
     pub fn finish(self) -> Result<SimulationSpec> {
         self.ready().map_err(|e| self.at.annotate(e))?;
         let s = self.system.as_ref().unwrap();
-        let kinetic =
-            SimulationSpec::check_state(s, self.dt, self.skin).map_err(|e| self.at.annotate(e))?;
+        s.validate().map_err(|e| self.at.annotate(e))?;
+        if !positive(self.dt) || !self.skin.is_finite() || self.skin < 0. {
+            return Err(self
+                .at
+                .error("expected a positive finite timestep and a finite nonnegative skin"));
+        }
+        // Reject unrepresentable input rows without doing a kinetic reduction
+        // or generating any Maxwell draws during compilation.
+        if self.initialization.thermal.is_none()
+            && s.velocities.iter().zip(&s.masses).any(|(&v, &m)| {
+                !(0.5 * crate::MASS_VELOCITY_TO_EV * (m * crate::geometry::dot(v, v))).is_finite()
+            })
+        {
+            return Err(self.at.error("non-finite initial kinetic energy"));
+        }
         match *self.potential.as_ref().unwrap() {
             Potential::LennardJones {
                 epsilon,
@@ -179,8 +198,14 @@ impl Setup {
             }
         }
         self.ensemble
-            .validate(self.dt, kinetic, 3 * s.ids.len())
+            .validate_parameters(self.dt)
             .map_err(|e| self.bath_at.annotate(e))?;
+        if matches!(self.ensemble, Ensemble::Svr { .. })
+            && self.initialization.thermal.is_none()
+            && s.velocities.iter().flatten().all(|&x| x == 0.)
+        {
+            return Err(self.bath_at.error("SVR needs nonzero initial velocities"));
+        }
         Ok(SimulationSpec {
             system: self.system.unwrap(),
             potential: self.potential.unwrap(),
@@ -239,13 +264,20 @@ impl Compiler<'_> {
                                 *n = constant(args, &self.initial_values, Integer)?
                                     .integer("replication factor")?;
                             }
-                            s = s.replicate(reps)?;
+                            // Only static metadata is needed for validating later
+                            // analysis ranges and folding the volume expression.
+                            self.setup.original_cell = Some(s.cell);
+                            s.cell = s.replication_shape(reps)?.0;
+                            self.setup.initialization.repeats = Some(reps);
                         }
                         _ => return invalid(format!("unknown system parameter {key:?}")),
                     }
                 }
                 match (temp, seed) {
-                    (Some(t), Some(key)) => s.thermalize(t, key)?,
+                    (Some(t), Some(key)) => {
+                        s.check_variance(t)?;
+                        self.setup.initialization.thermal = Some((t, key));
+                    }
                     (None, None) => (),
                     _ => return invalid("thermalization requires both temperature and seed"),
                 }

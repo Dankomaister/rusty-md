@@ -27,6 +27,20 @@ NEW = {"production": "hold", "ramp": "carbon", "sine": "svr", "flat-nhc": "carbo
 FILES = ("thermo.txt", "rdf.txt", "msd.txt", "movie.xyz")
 
 
+def cli_args(backend, workers):
+    if backend.startswith("cuda:"):
+        return ["--backend", "cuda", "--devices", backend[5:]]
+    return ["--backend", backend, "--workers", str(workers)]
+
+
+def trial_key(backend, build, *case):
+    # Different kernel revisions may group floating-point operations
+    # differently. Require identical histories across all runs, APIs
+    # and observation policies within each device build.
+    key = backend, *case
+    return (*key, build) if backend.startswith("cuda:") else key
+
+
 def slab(path):
     # Five conventional bcc layers. The surface normal is periodic with a vacuum gap.
     a = 2.86
@@ -173,7 +187,7 @@ class Protocol:
             cmd = [build / "protocol-api", backend, workers, self.xyz, self.fit, str(self.dt),
                    self.thermostat, str(self.steps)]
         else:
-            cmd = [build / "rusty-md", "--backend", backend, "--workers", workers, self.key + ".rmd"]
+            cmd = [build / "rusty-md", *cli_args(backend, workers), self.key + ".rmd"]
         for file in FILES:
             (root / file).unlink(missing_ok=True)
         start = perf_counter_ns()
@@ -184,7 +198,7 @@ class Protocol:
         state = lines[0].split()
         assert int(state[0]) == self.steps + self.warm and int(state[1]) == self.count(self.steps)
         assert len(state) == 7 and all(isfinite(float(s)) for s in state)
-        key = backend, self.identity
+        key = trial_key(backend, build, self.identity)
         assert checks.setdefault(key, state) == state, (key, checks[key], state)
         if self.mode in {"analysis", "io"}:
             g, d, shell, msd = map(float, lines[1].split())
@@ -238,7 +252,8 @@ def main():
     parser.add_argument("build", type=Path, help="release directory with rusty-md and protocol-api")
     parser.add_argument("--before", type=Path, help="corresponding baseline release directory")
     parser.add_argument("--models", type=Path, required=True, help="parent of C, FeCH and FeC (or FeC_set_5)")
-    parser.add_argument("--backend", nargs="+", required=True, choices=["portable", "avx512"])
+    parser.add_argument("--backend", nargs="+", required=True, choices=["portable", "avx512", "cuda"])
+    parser.add_argument("--devices", default="0", help="CUDA device ordinal or list, e.g. 0,1")
     parser.add_argument("--cpus", required=True, help="comma-separated physical CPUs, one per worker")
     parser.add_argument("--cases", nargs="+", choices=sum(GROUPS, ()))
     parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES)
@@ -254,7 +269,6 @@ def main():
     if opt.steps < 1000 or opt.steps % 1000 or opt.repeats < 1:
         parser.error("use positive repeats and a positive multiple of 1000 steps")
     cpus = set(map(int, opt.cpus.split(",")))
-    workers = str(len(cpus))
     builds = {"after": opt.build.resolve()}
     if opt.before:
         builds["before"] = opt.before.resolve()
@@ -292,10 +306,13 @@ def main():
                         "bare_us_step bare_mad_us".split())
         raw = opt.raw.open("x") if opt.raw else None
         if raw:
-            print("case,backend,build,rep,wall_s,bare_s,bytes", file=raw)
+            raw_rows = csv.writer(raw, lineterminator="\n")
+            raw_rows.writerow("case backend build rep wall_s bare_s bytes".split())
         rng = Random(88421)
         checks = {}
-        for backend in opt.backend:
+        for name in opt.backend:
+            backend = f"cuda:{opt.devices}" if name == "cuda" else name
+            workers = "1" if name == "cuda" else str(len(cpus))
             for group in cases:
                 records = {case: {k: [] for k in builds if k == "after" or case.name not in NEW}
                            for case in group}
@@ -310,8 +327,8 @@ def main():
                             if rep:
                                 trials[k].append(row)
                                 if raw:
-                                    print(case.key, backend, k, rep, row[0], row[1] or "", row[2],
-                                          sep=",", file=raw, flush=True)
+                                    raw_rows.writerow([case.key, backend, k, rep, row[0], row[1] or "", row[2]])
+                                    raw.flush()
                 for case, trials in records.items():
                     for k, runs in trials.items():
                         base = []

@@ -82,7 +82,7 @@ impl Insertion {
                 *v += variance.sqrt() * rng.normal();
             }
         }
-        let s = state.system;
+        let s = state.system();
         let shape = self.region.resolve(state)?;
         let sampler = shape.sampler(&s.cell)?;
         let sphere = shape.sphere_parameters();
@@ -145,14 +145,40 @@ impl Insertion {
 }
 
 impl Simulation {
+    /// Draw one point uniformly in a fixed or live region on the selected
+    /// backend. The seed and draw number have the semantics of
+    /// [super::Region::sample]. This does not edit the trajectory, advance
+    /// its clock, or consume an insertion event.
+    pub fn sample_region(
+        &mut self,
+        region: &Geometry,
+        seed: u64,
+        draw: u64,
+        attempts: usize,
+    ) -> Result<Vec3> {
+        self.require_valid()?;
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu_mut() {
+            return g.sample_region(region, seed, draw, attempts);
+        }
+        region
+            .resolve(self.spatial()?)?
+            .sample(&self.system().cell, seed, draw, attempts)
+    }
+
     /// Insert one atom with an explicit event ordinal, independent of MD
     /// sampling and absolute step. A failure consumes no ID or random draw
     /// in any other event, and preserves the complete starting state.
     pub fn insert_in(&mut self, spec: &Insertion, event: u64) -> Result<Placement> {
-        self.place(spec, event, self.settings().sampling.at(self.step()))
+        self.place(spec, event, self.options().sampling.at(self.step()))
     }
 
     pub(crate) fn place(&mut self, spec: &Insertion, event: u64, need: Need) -> Result<Placement> {
+        self.require_valid()?;
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu_mut() {
+            return g.place(spec, event, need);
+        }
         let mut proposal = spec.propose(self.spatial()?, event)?;
         let atom = Atom {
             species: spec.species.clone(),

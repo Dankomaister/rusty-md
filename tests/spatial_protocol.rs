@@ -55,9 +55,9 @@ fn setup() -> Result<SimulationSpec> {
 
 fn run(body: &str, backend: Backend) -> Result<(rusty_md::protocol::Run, String)> {
     let p = Protocol::from_spec(setup()?, body, "script.rmd")?;
-    p.check(backend, 2)?;
+    p.check(backend, common::workers_for(backend, 2))?;
     let mut output = vec![];
-    let result = p.execute(backend, 2, &mut output)?;
+    let result = p.execute(backend, common::workers_for(backend, 2), &mut output)?;
     Ok((result, String::from_utf8(output).unwrap()))
 }
 
@@ -141,7 +141,10 @@ fn between_frame_insertion_matches_rust_with_or_without_output_and_run_splits() 
         for bath in ["nhc", "svr seed 172"] {
             let prefix=format!("ensemble {bath} temperature 1500 K tau 100 fs\n{FOLLOW}
                 modify insert C in feed seed 918 temperature 1500 K avoid element Fe 0.6 A avoid group carbon 0.35 A attempts 1000");
-            let mut md = setup.clone().start(backend, 3, Sampling::Full(1))?;
+            let mut md =
+                setup
+                    .clone()
+                    .start(backend, common::workers_for(backend, 3), Sampling::Full(1))?;
             md.set_ensemble(if bath == "nhc" {
                 Ensemble::NoseHoover {
                     temperature: 1500.,
@@ -162,6 +165,12 @@ fn between_frame_insertion_matches_rust_with_or_without_output_and_run_splits() 
                     Region::sphere(m.center, 0.5 * (5f64 / 3.).sqrt() * m.radius)
                 }
             });
+            let geometry = if matches!(backend, Backend::Cuda(_)) {
+                assert!(geometry.resolve(md.spatial()?).is_err());
+                md.geometry_expression("sphere center fe.com_x fe.com_y fe.com_z A radius (0.5 * sqrt(5 / 3) * fe.rg) A", &[("fe",fe.clone())])?
+            } else {
+                geometry
+            };
             let mut request = Insertion::new("C", geometry, 918)?;
             request.avoid = vec![
                 (fe, 0.6),
@@ -179,8 +188,8 @@ fn between_frame_insertion_matches_rust_with_or_without_output_and_run_splits() 
                   run 2 steps\nrun 1 step\nrun 0 steps\nrun 9 steps"]{
                 let script=format!("{prefix}{extra}");
                 let p=Protocol::from_spec(setup.clone(),&script,dir.0.join("s.rmd"))?;
-                p.check(backend,3)?;
-                let result=p.execute(backend,3,std::io::sink())?;
+                p.check(backend,common::workers_for(backend,3))?;
+                let result=p.execute(backend,common::workers_for(backend,3),std::io::sink())?;
                 assert_eq!(result.simulation.system(), md.system());
                 assert_eq!(result.simulation.forces(),md.forces());
                 assert_eq!(result.simulation.statistics().neighbor_builds,md.statistics().neighbor_builds);
@@ -235,7 +244,7 @@ fn event_peak_and_expression_use_the_same_committed_forces() -> Result<()> {
     let p = Protocol::from_spec(setup, &body, dir.0.join("s.rmd"))?;
     for backend in backends() {
         let mut out = vec![];
-        let r = p.execute(backend, 2, &mut out)?;
+        let r = p.execute(backend, common::workers_for(backend, 2), &mut out)?;
         let forces = r.simulation.forces();
         assert_eq!(forces.len(), 49);
         let expected = forces
@@ -267,7 +276,11 @@ fn translating_and_expanding_iron_moves_only_the_expected_parameters() -> Result
             s.system.positions[3][0] = carbon;
             let source = format!("{FOLLOW}\noutput print fe.com_x fe.com_y fe.com_z radius");
             let mut text = vec![];
-            Protocol::from_spec(s, &source, "test.rmd")?.execute(backend, 2, &mut text)?;
+            Protocol::from_spec(s, &source, "test.rmd")?.execute(
+                backend,
+                common::workers_for(backend, 2),
+                &mut text,
+            )?;
             let values: Vec<_> = String::from_utf8(text)
                 .unwrap()
                 .split_whitespace()
@@ -473,12 +486,17 @@ fn rust_and_script_share_spatial_feedback_and_selected_xyz() -> Result<()> {
             output xyz group active to active.xyz"
             );
             let protocol = Protocol::from_spec(spec.clone(), &code, temp.0.join("s.rmd"))?;
-            let script = protocol.execute(backend, 3, std::io::sink())?.simulation;
-            let mut md = spec.clone().start(backend, 3, Sampling::None)?;
+            let script = protocol
+                .execute(backend, common::workers_for(backend, 3), std::io::sink())?
+                .simulation;
+            let mut md =
+                spec.clone()
+                    .start(backend, common::workers_for(backend, 3), Sampling::None)?;
             let fe = Group::dynamic(Selection::Element("Fe".into()));
             let active = Group::dynamic(Selection::Within(2.5, fe.clone()));
             let target = {
                 let active = active.clone();
+                let fe = fe.clone();
                 move |s: rusty_md::spatial::SpatialState<'_>| {
                     Ok(1500. + fe.moments(s)?.radius + active.count(s)? as f64)
                 }
@@ -496,7 +514,18 @@ fn rust_and_script_share_spatial_feedback_and_selected_xyz() -> Result<()> {
                     seed: 81,
                 }
             })?;
-            md.set_spatial_temperature_function(TargetInputs::Kinetic, target)?;
+            if matches!(backend, Backend::Cuda(_)) {
+                assert!(
+                    md.set_spatial_temperature_function(TargetInputs::Kinetic, target)
+                        .is_err()
+                );
+                md.set_temperature_expression(
+                    "1500 + fe.rg + active.count",
+                    &[("fe", fe), ("active", active.clone())],
+                )?;
+            } else {
+                md.set_spatial_temperature_function(TargetInputs::Kinetic, target)?;
+            }
             let mut xyz = vec![];
             md.write_group_xyz(&active, &mut xyz)?;
             let mut empty = vec![];
@@ -523,7 +552,7 @@ fn rust_and_script_share_spatial_feedback_and_selected_xyz() -> Result<()> {
 fn feedback_and_output_at_one_step_see_their_own_sample_levels() -> Result<()> {
     use rusty_md::TargetInputs;
     for backend in backends() {
-        let mut md = setup()?.start(backend, 2, Sampling::Full(1))?;
+        let mut md = setup()?.start(backend, common::workers_for(backend, 2), Sampling::Full(1))?;
         md.set_ensemble(Ensemble::Svr {
             temperature: 1500.,
             tau: 100.,
@@ -536,10 +565,19 @@ fn feedback_and_output_at_one_step_see_their_own_sample_levels() -> Result<()> {
                 Selection::Ids(vec![7])
             })
         });
-        let view = live.clone();
-        md.set_spatial_temperature_function(TargetInputs::Kinetic, move |s| {
-            Ok(1500. + view.count(s)? as f64)
-        })?;
+        let live = if matches!(backend, Backend::Cuda(_)) {
+            assert!(live.count(md.spatial()?).is_err());
+            let g =
+                md.group_expression("id 7 or mass > (1000 * (not has_virial)) amu", &[], &[])?;
+            md.set_temperature_expression("1500 + view.count", &[("view", g.clone())])?;
+            g
+        } else {
+            let view = live.clone();
+            md.set_spatial_temperature_function(TargetInputs::Kinetic, move |s| {
+                Ok(1500. + view.count(s)? as f64)
+            })?;
+            live
+        };
         assert_eq!(live.count(md.spatial()?)?, 4);
         md.advance(1)?;
         assert_eq!(md.target_temperature(), Some(1501.));
@@ -592,6 +630,49 @@ fn guarded_selected_fields_follow_empty_populations_in_event_order() -> Result<(
                 .err()
                 .unwrap();
             assert!(e.to_string().contains("empty group"), "{action}: {e}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn live_placement_parameters_and_seed_counters_survive_growth() -> Result<()> {
+    for backend in backends() {
+        let mut reference = setup()?.start(backend, 1, Sampling::None)?;
+        let all = Group::dynamic(Selection::All);
+        for step in 1..=42u64 {
+            reference.advance(1)?;
+            let mut r = Insertion::new("C", Region::sphere([10.; 3], 3.)?, step % 19)?;
+            let x = step as f64;
+            r.mass = 12. + x / 100.;
+            r.velocity = [x / 10000., 0., 0.];
+            r.temperature = Some(900. + x);
+            r.attempts = 100 + step as usize;
+            r.avoid.push((all.clone(), 0.25 + x / 1000.));
+            reference.insert_in(&r, step.div_ceil(19))?;
+        }
+        let dir = Temp::new()?;
+        for log in ["", " log events.txt"] {
+            let code=format!("region feed sphere center 10 10 10 A radius 3 A
+                modify insert C in feed seed (step % 19) attempts (100 + step) mass (12 + step / 100) amu velocity (step / 10000) 0 0 A/fs temperature (900 + step) K avoid all (0.25 + step / 1000) A{log} every 1 step
+                run 9 steps
+                run 11 steps
+                run 22 steps");
+            let run = Protocol::from_spec(setup()?, &code, dir.0.join("events.rmd"))?.execute(
+                backend,
+                1,
+                std::io::sink(),
+            )?;
+            assert_eq!(reference.system(), run.simulation.system());
+            assert_eq!(reference.forces(), run.simulation.forces());
+            if !log.is_empty() {
+                assert_eq!(
+                    fs::read_to_string(dir.0.join("events.txt"))?
+                        .lines()
+                        .count(),
+                    42
+                );
+            }
         }
     }
     Ok(())

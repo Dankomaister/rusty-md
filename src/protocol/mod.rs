@@ -1,7 +1,7 @@
 //! Compile a portable MD protocol, then execute it on an explicit backend.
 //! See `docs/PROTOCOL.md` and the input files in `examples/`.
 mod compile;
-mod expr;
+pub(crate) mod expr;
 mod files;
 mod lexer;
 mod plan;
@@ -62,7 +62,10 @@ enum Binding {
 }
 type Symbols = BTreeMap<String, Binding>;
 
+#[derive(Default)]
 struct Environment {
+    #[cfg(feature = "cuda")]
+    device: expr::device::Bindings,
     vars: Vec<Number>,
     groups: Vec<Option<Group>>,
     regions: Vec<Option<Geometry>>,
@@ -82,6 +85,8 @@ impl Environment {
 // Boundary code owns accumulators. Only an expression's snapshot crosses
 // into the specialized integrator, where it must also be Send + Sync.
 struct Computation {
+    #[cfg(feature = "cuda")]
+    device: Option<crate::cuda::Publication>,
     track: RefCell<Track>,
     watch: RefCell<Weak<Mutex<Option<Reading>>>>,
 }
@@ -130,11 +135,15 @@ struct Context<'a> {
 }
 impl Context<'_> {
     fn count(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.md.gpu() {
+            return self.subset.map_or(g.n, |s| s.count);
+        }
         self.subset
             .map_or_else(|| self.md.system().ids.len(), |s| s.count)
     }
     fn mask(&self) -> Option<&[u8]> {
-        self.subset.map(|s| s.mask.as_slice())
+        self.subset.map(|s| s.mask())
     }
     fn sample(&self) -> Result<Option<crate::Sample>> {
         match self.subset {
@@ -273,6 +282,8 @@ type Block = Vec<Statement>;
 /// and never writes an output file. A protocol can be executed more than once.
 pub struct Protocol {
     spec: SimulationSpec,
+    initialization: crate::Initialization,
+    materialized: std::sync::OnceLock<SimulationSpec>,
     path: PathBuf,
     files: files::Files,
     setup: At,
@@ -316,9 +327,19 @@ impl Protocol {
             .map_err(|e| Error(format!("{}:{e}", path.display())))
     }
 
-    /// Inspect the common physical specification before execution.
+    /// Explicitly materialize a host copy of the physical specification.
+    /// Executing a protocol always initializes on its selected backend.
     pub fn specification(&self) -> &SimulationSpec {
-        &self.spec
+        if self.initialization == crate::Initialization::default() {
+            return &self.spec;
+        }
+        self.materialized.get_or_init(|| {
+            let mut spec = self.spec.clone();
+            self.initialization
+                .prepare(&mut spec.system)
+                .expect("validated setup");
+            spec
+        })
     }
 
     fn start(&self, backend: Backend, workers: usize) -> Result<Simulation> {
@@ -332,7 +353,7 @@ impl Protocol {
         };
         self.spec
             .clone()
-            .start(backend, workers, sampling)
+            .start_with(backend, workers, sampling, self.initialization)
             .map_err(|e| self.setup.error(e))
     }
 
@@ -345,11 +366,23 @@ impl Protocol {
             .map_err(|e| Error(format!("{}:{e}", self.path.display())))
     }
 
-    /// Execute on this backend, using `out` for standard output. Scheduled
-    /// operations and measurements persist for all runs in this invocation.
+    /// Execute all commands, returning the trajectory and exported readings.
+    /// On CUDA this explicitly downloads the last named results, including
+    /// any histograms. Use [Self::run] when only script output is needed.
     pub fn execute(&self, backend: Backend, workers: usize, mut out: impl Write) -> Result<Run> {
         self.start(backend, workers)
-            .and_then(|md| runtime::execute(self, md, &mut out))
+            .and_then(|md| runtime::execute(self, md, &mut out, true))
+            .map_err(|e| Error(format!("{}:{e}", self.path.display())))
+    }
+
+    /// Execute all commands and return the trajectory for continuation.
+    /// Script output, diagnostics and sampling are identical to [Self::execute].
+    /// Named results stay on the selected backend unless the script requests
+    /// them. A live feedback program retains any readings it still needs.
+    pub fn run(&self, backend: Backend, workers: usize, mut out: impl Write) -> Result<Simulation> {
+        self.start(backend, workers)
+            .and_then(|md| runtime::execute(self, md, &mut out, false))
+            .map(|run| run.simulation)
             .map_err(|e| Error(format!("{}:{e}", self.path.display())))
     }
 }

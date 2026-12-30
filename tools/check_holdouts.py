@@ -12,9 +12,13 @@ import csv
 from dataclasses import replace
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 
+import cuda_selection as gpu
 from shape_cases import build_reference
 from study import MATRIX, SUITES
 
@@ -49,18 +53,22 @@ def verify(case, backend, fields, workers, rows):
                 raise ValueError(f"{case.system} {backend} {key} {fields[name]} vs {r[key]}")
 
 
-def check_output(case, workers, rows, output):
+def check_output(case, workers, rows, output, devices=None):
+    allowed = {gpu.label(devices)} if devices else {"Portable", "Avx512"}
     seen = set()
     for line in output.splitlines():
-        name, backend, count, label, *fields = line.split()
-        if (name != case.system.split(":")[1] or backend not in ("Portable", "Avx512")
+        name, backend, count, label, *fields = gpu.fields(line)
+        if (name != case.system.split(":")[1] or backend not in allowed
                 or backend in seen or int(count) <= 0 or label != "frames"):
             raise ValueError(f"unexpected replay result {line}")
         seen.add(backend)
+        values = dict(x.split("=") for x in fields)
+        if devices:
+            gpu.require(dict(backend=backend, **values), devices)
         if rows is not None:
-            verify(case, backend, dict(x.split("=") for x in fields), workers, rows)
+            verify(case, backend, values, workers, rows)
     # Check that every requested backend ran, even on a different host.
-    expected = {"Portable"} if rows is None else {
+    expected = allowed if devices else {"Portable"} if rows is None else {
         r["backend"] for r in matching_rows(case, workers, rows)
     }
     if not expected:
@@ -72,7 +80,7 @@ def check_output(case, workers, rows, output):
 def settings(opts):
     if opts.matrix:
         for groups, budgets in MATRIX:
-            for n in budgets:
+            for n in ([1] if opts.devices else budgets):
                 if opts.workers in (None, n):
                     for group in groups:
                         yield group, n
@@ -82,9 +90,12 @@ def settings(opts):
         yield group, 8 if opts.workers is None else opts.workers
 
 
-def check(job, rows, matrix, checker="target/check-frames", count_failed=False, initial=None):
+def check(job, rows, matrix, checker="target/check-frames", count_failed=False, initial=None,
+          devices=None, diagnostics=None):
     group, workers, index, case, reference = job
     env = dict(os.environ, OMP_NUM_THREADS="1")
+    if devices:
+        env["RMD_CUDA_REQUIRED"] = devices
     pair = case.system.startswith(("lj:", "morse:", "gas:"))
     helper = "tools/lammps_frame.py" if pair else reference
     if matrix and group in ("diagnostic", "flight", "imbalance", "channels", "basis"):
@@ -104,19 +115,19 @@ def check(job, rows, matrix, checker="target/check-frames", count_failed=False, 
         args.append(case.params)
     if count_failed:
         env["RMD_COUNT_FAILED"] = "1"
-    result = subprocess.run(args, text=True, env=env, stdout=subprocess.PIPE)
+    result = subprocess.run(args, text=True, env=env, stdout=subprocess.PIPE, stderr=diagnostics)
     if not count_failed:
         result.check_returncode()
     output = result.stdout
-    check_output(case, workers, rows, output)
-    if initial and any(line.split()[2] != "1" for line in output.splitlines()):
+    check_output(case, workers, rows, output, devices)
+    if initial and any(gpu.fields(line)[2] != "1" for line in output.splitlines()):
         raise ValueError(f"{case.system} expected just the initial state")
     failures = 0
     if count_failed:
         # A failed comparison must still fail the complete suite. Any other
         # child error stops immediately, including a nonfinite value.
         for line in output.splitlines():
-            fields = dict(x.split("=") for x in line.split()[4:])
+            fields = dict(x.split("=") for x in gpu.fields(line)[4:])
             failures += int(fields["failed_frames"])
         if result.returncode != int(failures > 0):
             raise RuntimeError(f"unexpected checker exit {result.returncode} for {case.system}")
@@ -128,6 +139,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checker", type=Path, default=Path("target/check-frames"),
                         help="frame checker linked against the revision under test")
+    parser.add_argument("--devices", default=os.environ.get("RMD_CUDA_REQUIRED"),
+                        help="require the selected CUDA ordinals and one host worker")
     parser.add_argument("--count-failed", action="store_true",
                         help="count every out-of-tolerance frame before exiting with an error")
     parser.add_argument("--jobs", type=int, default=1,
@@ -149,6 +162,11 @@ def main():
     parser.add_argument("--reference", type=Path,
                         help="independent NEP executable for an optional suite")
     opts = parser.parse_args()
+    if opts.devices is not None:
+        gpu.ordinals(opts.devices)
+        if opts.workers not in (None, 1):
+            parser.error("CUDA frame replays require one host worker")
+        opts.workers = 1
     if opts.reference and (not opts.suite or opts.suite in ("layers", "basis", "channels") or
                            not all(c.system.startswith(("extra:", "nep:"))
                                    for c in SUITES[opts.suite])):
@@ -181,8 +199,23 @@ def main():
 
         # Each child uses a private scratch directory. Keep stdout in
         # study order even when later cases finish first.
+        diagnostics_lock = threading.Lock()
+
         def run(job):
-            return check(job, rows, opts.matrix, opts.checker, opts.count_failed, opts.initial)
+            args = (job, rows, opts.matrix, opts.checker, opts.count_failed, opts.initial,
+                    opts.devices)
+            if opts.jobs == 1:
+                return check(*args)
+            # A single formatted line can take multiple writes. Spool each
+            # process separately, including potentially long failure lists.
+            with tempfile.TemporaryFile(mode="w+", errors="replace") as log:
+                try:
+                    return check(*args, diagnostics=log)
+                finally:
+                    log.seek(0)
+                    with diagnostics_lock:
+                        shutil.copyfileobj(log, sys.stderr)
+                        sys.stderr.flush()
 
         total = 0
         with ThreadPoolExecutor(opts.jobs) as pool:

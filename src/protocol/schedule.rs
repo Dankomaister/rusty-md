@@ -109,12 +109,7 @@ impl Length {
         if let Some(period) = self.fixed {
             return Ok(period);
         }
-        Period::new(
-            self.value.eval(ctx)?,
-            self.unit,
-            ctx.md.settings().dt,
-            every,
-        )
+        Period::new(self.value.eval(ctx)?, self.unit, ctx.md.options().dt, every)
     }
 
     pub fn interval(&self, ctx: &Context<'_>) -> Result<Period> {
@@ -134,6 +129,8 @@ impl Environment {
     // actually reads. A full environment clone pins unrelated histograms.
     fn capture(&self, action: &Action) -> Self {
         let mut env = Self {
+            #[cfg(feature = "cuda")]
+            device: self.device.capture(),
             vars: self.vars.clone(),
             results: vec![None; self.results.len()],
             groups: vec![None; self.groups.len()],
@@ -202,6 +199,8 @@ pub(super) struct Event {
 
 #[derive(Default)]
 pub(super) struct Schedule {
+    #[cfg(feature = "cuda")]
+    pub queue: crate::cuda::Queue,
     pub events: Vec<Event>,
     // (nominal deadline, declaration order, demand immediately after event)
     due: Vec<(Deadline, usize, Need)>,
@@ -256,5 +255,64 @@ impl Schedule {
         self.due
             .iter()
             .map(|&(_, i, after)| (&self.events[i], after))
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Schedule {
+    // Queue the leading sample registrations, including at the end of a
+    // run or just before an edit or output. The first other action can
+    // change the state or expose a result, so the remaining registrations
+    // stay in order for the interpreter at the completion boundary.
+    pub fn defer(&mut self, md: &Simulation, step: u64, need: Need) -> Result<bool> {
+        let Some(g) = md.gpu() else {
+            return Ok(false);
+        };
+        let count = self
+            .due
+            .iter()
+            .take_while(|&&(_, i, _)| matches!(self.events[i].action, Action::Sample(..)))
+            .count();
+        if count == 0 || !self.queue.fits(count, self.events.len()) {
+            return Ok(false);
+        }
+        for &(_, i, _) in &self.due[..count] {
+            let e = &self.events[i];
+            if self
+                .queue
+                .ready(g, i)
+                .map_err(|error| e.at.annotate(error))?
+            {
+                continue;
+            }
+            let Action::Sample(slot, fields) = e.action else {
+                unreachable!()
+            };
+            let result = e.env.result(slot);
+            let plan = match &*result.track.borrow() {
+                Track::Measurement(m) => m.sampler(g, fields, i),
+                Track::Value { expr, group, .. } => {
+                    let ctx = Context {
+                        md,
+                        env: &e.env,
+                        subset: None,
+                    };
+                    crate::cuda::Sampler::value(
+                        g,
+                        fields,
+                        i,
+                        group.as_ref(),
+                        expr.device(&ctx),
+                        result.device.as_ref().unwrap().clone(),
+                    )
+                }
+            }
+            .map_err(|error| e.at.annotate(error))?;
+            self.queue.install(i, plan);
+        }
+        for (_, i, _) in self.due.drain(..count) {
+            self.queue.push(step, need, i);
+        }
+        Ok(self.due.is_empty())
     }
 }

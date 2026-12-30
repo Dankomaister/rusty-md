@@ -296,9 +296,20 @@ impl System {
     }
 
     /// Draw independent Maxwell velocities. No center-of-mass constraint or
-    /// subsequent rescaling is applied.
+    /// subsequent rescaling is applied. Each atom's ID chooses its draw,
+    /// independently of its position in the input or worker assignment.
     pub fn thermalize(&mut self, temperature: f64, seed: u64) -> Result<()> {
         self.validate()?;
+        self.check_variance(temperature)?;
+        for ((v, &m), &id) in self.velocities.iter_mut().zip(&self.masses).zip(&self.ids) {
+            let mut rng = Stream::initial(seed, id);
+            let sigma = (KB * temperature / (MASS_VELOCITY_TO_EV * m)).sqrt();
+            *v = std::array::from_fn(|_| sigma * rng.normal());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_variance(&self, temperature: f64) -> Result<()> {
         if !positive(temperature) {
             return invalid("expected positive temperature in K");
         }
@@ -308,11 +319,6 @@ impl System {
             .any(|&m| !positive(KB * temperature / (MASS_VELOCITY_TO_EV * m)))
         {
             return invalid("thermal velocity variance is not representable");
-        }
-        let mut rng = Stream::new(seed, 0);
-        for (v, &m) in self.velocities.iter_mut().zip(&self.masses) {
-            let sigma = (KB * temperature / (MASS_VELOCITY_TO_EV * m)).sqrt();
-            *v = std::array::from_fn(|_| sigma * rng.normal());
         }
         Ok(())
     }
@@ -327,10 +333,7 @@ impl System {
         0.5 * MASS_VELOCITY_TO_EV * partial.into_iter().sum::<f64>()
     }
 
-    /// Tile along the three lattice vectors, copying velocities and masses.
-    /// The original cell keeps its IDs. All replicas get fresh IDs.
-    pub fn replicate(&self, repeats: [usize; 3]) -> Result<Self> {
-        self.validate()?;
+    pub(crate) fn replication_shape(&self, repeats: [usize; 3]) -> Result<(Cell, usize)> {
         let count = repeats
             .iter()
             .try_fold(self.positions.len(), |n, k| n.checked_mul(*k))
@@ -339,6 +342,14 @@ impl System {
         let cell = Cell::new(std::array::from_fn(|a| {
             mul(self.cell.vectors()[a], repeats[a] as f64)
         }))?;
+        Ok((cell, count))
+    }
+
+    /// Tile along the three lattice vectors, copying velocities and masses.
+    /// The original cell keeps its IDs. All replicas get fresh IDs.
+    pub fn replicate(&self, repeats: [usize; 3]) -> Result<Self> {
+        self.validate()?;
+        let (cell, count) = self.replication_shape(repeats)?;
         let mut result = Self {
             cell,
             ids: Vec::with_capacity(count),

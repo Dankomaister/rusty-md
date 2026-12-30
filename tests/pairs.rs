@@ -87,7 +87,7 @@ fn periodic_pair_references_and_derivatives() {
         for law in laws() {
             let (u, f, w) = exhaustive(&s, &law);
             for backend in backends() {
-                for workers in [1, 3, 7] {
+                for &workers in worker_counts(backend, &[1, 3, 7]) {
                     let sim = Simulation::new(
                         s.clone(),
                         law.clone(),
@@ -324,7 +324,7 @@ fn check_endpoint(cell: Cell, p: [Vec3; 2], delta: f64, axis: usize, workers: us
                     law.clone(),
                     Settings {
                         backend,
-                        workers,
+                        workers: common::workers_for(backend, workers),
                         skin,
                         ..Settings::default()
                     },
@@ -370,7 +370,7 @@ fn translating_pair_crosses_the_boundary_at_fixed_cutoff() {
                     Settings {
                         skin,
                         backend,
-                        workers: 2,
+                        workers: common::workers_for(backend, 2),
                         ..Settings::default()
                     },
                 )
@@ -410,7 +410,7 @@ fn bin_roundoff_does_not_drop_a_pair_just_inside_the_cutoff() {
                 Settings {
                     backend,
                     skin: 0.,
-                    workers: 2,
+                    workers: common::workers_for(backend, 2),
                     ..Settings::default()
                 },
             )
@@ -499,7 +499,7 @@ fn irregular_cells_and_pair_parameter_sweep() {
                         law.clone(),
                         Settings {
                             backend,
-                            workers,
+                            workers: common::workers_for(backend, workers),
                             skin,
                             ..Settings::default()
                         },
@@ -551,12 +551,12 @@ fn periodic_borderline_forces_with_worker_local_images() {
                     law.clone(),
                     Settings {
                         backend,
-                        workers: 4,
+                        workers: common::workers_for(backend, 4),
                         ..Settings::default()
                     },
                 )
                 .unwrap();
-                assert!(sim.statistics().active_workers > 1);
+                common::assert_active(backend, sim.statistics().active_workers);
                 if drift > 0. {
                     assert_eq!(sim.sample().unwrap().potential, Some(0.));
                     sim.advance(1).unwrap();
@@ -613,7 +613,7 @@ fn bulk_nve_accounts_for_unshifted_cutoff_jumps() {
             _ => unreachable!(),
         }
         for backend in backends() {
-            for workers in [1, 4] {
+            for &workers in worker_counts(backend, &[1, 4]) {
                 let mut previous = f64::INFINITY;
                 for substeps in [1, 2] {
                     let mut sim = Simulation::new(
@@ -671,7 +671,7 @@ fn common_and_canceling_translations_preserve_the_cutoff() {
                 };
                 for backend in backends() {
                     for skin in [0., 0.6] {
-                        for workers in [1, 4] {
+                        for &workers in worker_counts(backend, &[1, 4]) {
                             // With skin, move to the test distance on
                             // the next step without rebuilding the list.
                             let dx = if skin == 0. { 0. } else { 0.015625 };
@@ -815,7 +815,7 @@ fn mixed_packet_boundaries_in_a_tilted_cell() {
                     }
                 }
                 for backend in backends() {
-                    for workers in [1, 3] {
+                    for &workers in worker_counts(backend, &[1, 3]) {
                         let sim = Simulation::new(
                             system.clone(),
                             law.clone(),
@@ -878,7 +878,7 @@ fn sparse_rows_enter_and_leave_the_buffer() {
             _ => unreachable!(),
         }
         for backend in backends() {
-            for workers in [1, 8] {
+            for &workers in worker_counts(backend, &[1, 8]) {
                 let opts = Settings {
                     backend,
                     workers,
@@ -934,13 +934,13 @@ fn sparse_rows_enter_and_leave_the_buffer() {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", feature = "cuda"))]
 #[test]
 fn exclusive_force_rows_cover_every_center_between_builds() {
     use rusty_md::Backend;
-    if !Backend::Avx512.is_available() {
+    let Some(backend) = required_or_available(Backend::Avx512) else {
         return;
-    }
+    };
     let many = std::env::var_os("RMD_MANY_WORKERS").is_some();
     let workers = if many { 33 } else { 5 };
     let repeats = if many { [2, 2, 1] } else { [1; 3] };
@@ -951,30 +951,35 @@ fn exclusive_force_rows_cover_every_center_between_builds() {
     system.thermalize(37., 9557).unwrap();
     for law in laws() {
         for skin in [0.08, 0.6] {
-            let start = |workers| {
+            let start = |backend, workers| {
                 Simulation::new(
                     system.clone(),
                     law.clone(),
                     Settings {
-                        workers,
+                        workers: workers_for(backend, workers),
                         skin,
-                        backend: Backend::Avx512,
+                        backend,
                         ..Settings::default()
                     },
                 )
                 .unwrap()
             };
-            let (mut serial, mut parallel) = (start(1), start(workers));
+            let mut serial = start(single_device(backend), 1);
+            let mut parallel = start(backend, workers);
             for step in 0..=32 {
                 if step != 0 {
                     serial.advance(1).unwrap();
                     parallel.advance(1).unwrap();
                 }
                 // Independent full rows have exactly the same addition
-                // order at any worker count, even after repartitioning.
+                // order at any worker or device count, even after repartitioning.
                 assert_eq!(parallel.forces(), serial.forces());
                 assert_eq!(parallel.system().velocities, serial.system().velocities);
-                assert_eq!(parallel.statistics().active_workers, workers);
+                let active = match backend {
+                    Backend::Cuda(d) => d.ordinals().count(),
+                    _ => workers,
+                };
+                assert_eq!(parallel.statistics().active_workers, active);
                 assert_eq!(
                     parallel.statistics().neighbor_builds,
                     serial.statistics().neighbor_builds
@@ -1034,13 +1039,13 @@ fn parallel_force_rows_at_strict_cutoffs_and_near_contact() {
             .collect();
         let sys = System::new(cell, ["Ar"; 256], positions).unwrap();
         for backend in backends() {
-            let start = |workers| {
+            let start = |backend, workers| {
                 Simulation::new(
                     sys.clone(),
                     law.clone(),
                     Settings {
                         backend,
-                        workers,
+                        workers: common::workers_for(backend, workers),
                         skin: 0.5,
                         dt: 0.01,
                         ..Settings::default()
@@ -1048,13 +1053,14 @@ fn parallel_force_rows_at_strict_cutoffs_and_near_contact() {
                 )
                 .unwrap()
             };
-            let (mut reference, mut parallel) = (start(1), start(5));
+            let mut reference = start(single_device(backend), 1);
+            let mut parallel = start(backend, 5);
             for step in 0..=2 {
                 if step != 0 {
                     reference.advance(1).unwrap();
                     parallel.advance(1).unwrap();
                 }
-                assert!(parallel.statistics().active_workers > 1);
+                common::assert_active(backend, parallel.statistics().active_workers);
                 assert_eq!(parallel.statistics().neighbor_builds, 1);
                 assert_eq!(reference.forces(), parallel.forces());
                 for (i, pair) in parallel.forces().as_chunks::<2>().0.iter().enumerate() {
@@ -1114,7 +1120,7 @@ fn sparse_periodic_contact_mixed_with_active_and_cutoff_rows() {
                     Settings {
                         backend,
                         dt: 1.,
-                        workers: 4,
+                        workers: common::workers_for(backend, 4),
                         skin: 0.5,
                         ..Settings::default()
                     },
@@ -1228,7 +1234,7 @@ fn subnormal_half_depths_survive_directed_pair_reduction() {
                 law.clone(),
                 Settings {
                     backend,
-                    workers: 4,
+                    workers: common::workers_for(backend, 4),
                     ..Settings::default()
                 },
             )
@@ -1236,7 +1242,7 @@ fn subnormal_half_depths_survive_directed_pair_reduction() {
         };
         let single = run(false);
         let full = run(true);
-        assert!(full.statistics().active_workers > 1);
+        common::assert_active(backend, full.statistics().active_workers);
         assert_eq!(single.sample(), full.sample());
         assert_eq!(single.forces(), full.forces());
         full
@@ -1315,7 +1321,7 @@ fn short_rows_with_two_images_of_one_owner() {
                 (step, exhaustive(&expected, &law), expected.positions)
             });
             for backend in backends() {
-                for workers in [1, 8] {
+                for &workers in worker_counts(backend, &[1, 8]) {
                     for skin in [0., 0.25] {
                         let opts = Settings {
                             backend,
@@ -1406,7 +1412,7 @@ fn shared_translation_in_a_layer_of_dimers() {
                 }
                 let mut initial = System::new(cell, vec!["Ar"; points.len()], points).unwrap();
                 initial.velocities.fill([0.01, 0., 0.]);
-                for workers in [1, 4] {
+                for &workers in worker_counts(backend, &[1, 4]) {
                     let mut sim = Simulation::new(
                         initial.clone(),
                         law.clone(),
@@ -1484,7 +1490,7 @@ fn periodic_collisions_between_two_compact_intervals() {
                 initial.clone(),
                 law.clone(),
                 Settings {
-                    workers: 3,
+                    workers: common::workers_for(backend, 3),
                     backend,
                     skin: 0.5,
                     ..Settings::default()

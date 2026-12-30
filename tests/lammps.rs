@@ -91,7 +91,7 @@ fn trajectory(
 #[test]
 fn pair_trajectories_and_four_link_thermostat() {
     for backend in backends() {
-        for workers in [1, 4] {
+        for &workers in common::worker_counts(backend, &[1, 4]) {
             for (name, law) in ["lj", "morse"].into_iter().zip(laws()) {
                 let micro = trajectory(name, law.clone(), "nve_1", backend, workers);
                 let coarse = trajectory(name, law.clone(), "nhc_1", backend, workers);

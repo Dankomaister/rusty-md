@@ -51,7 +51,11 @@ pub use profile::{Profile, WorkerProfile};
 mod analysis;
 #[cfg(target_arch = "x86_64")]
 mod avx512;
+#[cfg(feature = "cuda")]
+mod cuda;
 pub use analysis::{Analysis, Measurement, Reading};
+mod device;
+pub use device::CudaDevices;
 mod exact;
 mod force;
 mod geometry;
@@ -64,8 +68,8 @@ pub use protocol::Protocol;
 mod simulation;
 pub mod spatial;
 pub use simulation::{
-    Atom, Backend, Edit, Frame, Potential, Sample, Sampling, Settings, Simulation, SimulationSpec,
-    Statistics, TargetInputs,
+    Atom, Backend, Edit, Frame, Initialization, Potential, Sample, Sampling, Settings, Simulation,
+    SimulationSpec, Statistics, TargetInputs, TrialCondition,
 };
 mod neighbors;
 mod nep;
@@ -115,3 +119,8 @@ fn positive(x: f64) -> bool {
 #[cfg(test)]
 #[path = "../tests/common/corpus.rs"]
 mod corpus;
+
+#[cfg(test)]
+#[path = "../tests/common/hardware.rs"]
+#[allow(dead_code)]
+mod test_hardware;

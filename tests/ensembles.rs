@@ -172,7 +172,7 @@ fn morse_configurational_and_kinetic_temperatures() {
     crystal.thermalize(18., 1551).unwrap();
     for backend in backends() {
         for stochastic in [false, true] {
-            for workers in [1, 4] {
+            for &workers in common::worker_counts(backend, &[1, 4]) {
                 check(&starts, backend, workers, stochastic, false);
             }
             check(std::slice::from_ref(&crystal), backend, 1, stochastic, true);
@@ -199,7 +199,7 @@ fn periodic_nep_silicon_kinetic_distribution() {
     let model = Nep4::read(common::model("YC")).unwrap();
     let expected_sd = TARGET / 12.0_f64.sqrt();
     for backend in backends() {
-        for workers in [1, 3] {
+        for &workers in common::worker_counts(backend, &[1, 3]) {
             for stochastic in [false, true] {
                 let mut n = 0.;
                 let mut first = 0.;

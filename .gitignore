@@ -7,3 +7,11 @@ __pycache__/
 
 # Keep supplied models, configurations and optional downloads local.
 /assets/
+
+# cuda-oxide emits device intermediates alongside Cargo.toml.
+/.rusty_md.oxide-pipeline.lock
+/rusty_md*.ll
+/rusty_md*.ptx
+/rusty_md*.cubin
+/rusty_md*.oxart
+/.oxide-artifacts/

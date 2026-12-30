@@ -1,14 +1,14 @@
 mod spec;
 pub(crate) use spec::Need;
-pub use spec::SimulationSpec;
+pub use spec::{Initialization, SimulationSpec};
 mod edit;
 mod temperature;
 use crate::analysis::Histogram;
 use crate::spatial::{Revision, SpatialState};
 use crate::system::IdSource;
 use crate::team::Team;
-use edit::Decision;
-pub use edit::{Atom, Edit};
+pub(crate) use edit::Decision;
+pub use edit::{Atom, Edit, TrialCondition};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use temperature::Target;
@@ -34,18 +34,8 @@ pub enum Backend {
     /// x86-64 with AVX-512 F, DQ and VL, AVX2, FMA, POPCNT and OS support.
     /// Unavailable platforms reject setup.
     Avx512,
-}
-impl Backend {
-    /// Whether this CPU and OS can run the selected program.
-    pub fn is_available(self) -> bool {
-        match self {
-            Self::Portable => true,
-            #[cfg(target_arch = "x86_64")]
-            Self::Avx512 => crate::avx512::Avx512::detect().is_some(),
-            #[cfg(not(target_arch = "x86_64"))]
-            Self::Avx512 => false,
-        }
-    }
+    /// One NVIDIA GPU or a peer-connected set advancing one trajectory.
+    Cuda(crate::CudaDevices),
 }
 
 /// The capability chosen for a trajectory, also carried into observation
@@ -58,9 +48,13 @@ pub(crate) enum Cpu {
 }
 
 impl Cpu {
-    fn new(backend: Backend) -> Result<Self> {
+    pub(crate) fn new(backend: Backend) -> Result<Self> {
         match backend {
             Backend::Portable => Ok(Self::Portable),
+            Backend::Cuda(_) => {
+                backend.require_available()?;
+                invalid("a CPU program cannot execute a CUDA selection")
+            }
             #[cfg(target_arch = "x86_64")]
             Backend::Avx512 => crate::avx512::Avx512::detect()
                 .map(Self::Wide)
@@ -138,7 +132,7 @@ pub struct Settings {
     pub skin: f64,
     /// Team size including the caller. A phase may use a subset.
     pub workers: usize,
-    /// CPU implementation.
+    /// Execution backend. Use one host worker for CUDA.
     pub backend: Backend,
     /// Temperature control.
     pub ensemble: Ensemble,
@@ -210,7 +204,7 @@ pub struct Frame<'a> {
 /// Cumulative work counters including the initial evaluation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Statistics {
-    /// Timings from the `profile-workers` or `profile` feature.
+    /// CPU timings from `profile-workers` or `profile`. Zero on CUDA.
     #[cfg(feature = "profile-workers")]
     pub profile: crate::Profile,
     /// Accepted particle insertions and deletions.
@@ -246,14 +240,22 @@ struct State {
 // A single command can read membership without ever taking a sample.
 // Cache the isolated force evaluation only for the life of that command.
 pub(crate) struct Subset<'a> {
-    pub mask: std::sync::Arc<Vec<u8>>,
+    mask: Option<std::sync::Arc<Vec<u8>>>,
     pub count: usize,
     pub group: &'a crate::spatial::Group,
     need: Need,
     sample: std::cell::Cell<Option<Sample>>,
 }
 
-type Callback<'a> = dyn FnMut(Frame<'_>) + 'a;
+impl Subset<'_> {
+    pub fn mask(&self) -> &[u8] {
+        self.mask
+            .as_ref()
+            .expect("host mask requested for a device selection")
+    }
+}
+
+pub(crate) type Callback<'a> = dyn FnMut(Frame<'_>) + 'a;
 // A spatial query may run at a public observation boundary, or while
 // a prepared feedback program owns the evaluator. Both borrow the same
 // persistent team, and only for the duration of a parallel query.
@@ -266,7 +268,7 @@ pub(crate) enum Workers<'a> {
 impl Workers<'_> {
     pub fn with<R>(self, f: impl FnOnce(&mut Team) -> R) -> R {
         match self {
-            Self::Boundary(md) => f(&mut md.program.borrow().team().borrow_mut()),
+            Self::Boundary(md) => f(&mut md.host().program.borrow().team().borrow_mut()),
             Self::Feedback(team) => f(&mut team.borrow_mut()),
         }
     }
@@ -286,7 +288,7 @@ trait Program: Send {
         &mut self,
         candidate: &mut State,
         need: Need,
-        decide: Option<&mut Decision<'_>>,
+        decide: Option<Decision<'_>>,
     ) -> Result<bool>;
     #[cfg(test)]
     fn reverse_chain(&mut self) -> [[f64; 4]; 2];
@@ -307,6 +309,17 @@ trait Program: Send {
 /// A prepared, stateful trajectory. Reuse it for consecutive run segments.
 /// The worker team ends when the simulation is dropped.
 pub struct Simulation {
+    execution: Execution,
+    failed: bool,
+}
+
+enum Execution {
+    Host(Box<Host>),
+    #[cfg(feature = "cuda")]
+    Cuda(Box<crate::cuda::Resident>),
+}
+
+struct Host {
     state: State,
     // An isolated-group energy measurement borrows the regular trial
     // buffers through an immutable boundary. MD always has exclusive access.
@@ -316,10 +329,49 @@ pub struct Simulation {
     temperature: Option<Target>,
     ids: IdSource,
     candidate: Option<Box<State>>,
-    failed: bool,
 }
 
 impl Simulation {
+    fn host(&self) -> &Host {
+        match &self.execution {
+            Execution::Host(h) => h,
+            #[cfg(feature = "cuda")]
+            Execution::Cuda(_) => unreachable!("CPU-only operation in a CUDA program"),
+        }
+    }
+
+    fn host_mut(&mut self) -> &mut Host {
+        match &mut self.execution {
+            Execution::Host(h) => h,
+            #[cfg(feature = "cuda")]
+            Execution::Cuda(_) => unreachable!("CPU-only operation in a CUDA program"),
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn gpu(&self) -> Option<&crate::cuda::Resident> {
+        match &self.execution {
+            Execution::Host(_) => None,
+            Execution::Cuda(g) => Some(g),
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn gpu_mut(&mut self) -> Option<&mut crate::cuda::Resident> {
+        match &mut self.execution {
+            Execution::Host(_) => None,
+            Execution::Cuda(g) => Some(g),
+        }
+    }
+
+    pub(crate) fn options(&self) -> Settings {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu() {
+            return g.options;
+        }
+        self.host().state.options
+    }
+
     /// Validate inputs, select the specialized program, build the list and
     /// compute the initial force exactly once.
     pub fn new(system: System, potential: impl Into<Potential>, options: Settings) -> Result<Self> {
@@ -333,7 +385,12 @@ impl Simulation {
         .start(options.backend, options.workers, options.sampling)
     }
 
-    fn build(system: System, potential: Potential, options: Settings) -> Result<Self> {
+    fn build(
+        mut system: System,
+        potential: Potential,
+        options: Settings,
+        initial: Initialization,
+    ) -> Result<Self> {
         if options.workers == 0 || options.workers > crate::team::MAX_WORKERS {
             return invalid("workers must be in 1..=1024");
         }
@@ -343,7 +400,16 @@ impl Simulation {
         ) {
             return invalid("sampling interval must be nonzero");
         }
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda(devices) = options.backend {
+            let device = crate::cuda::Resident::new(system, potential, options, devices, initial)?;
+            return Ok(Self {
+                execution: Execution::Cuda(Box::new(device)),
+                failed: false,
+            });
+        }
         let cpu = Cpu::new(options.backend)?;
+        initial.prepare(&mut system)?;
         let mut state = State::new(system, options, cpu);
         state.prepare()?;
         macro_rules! pair_program {
@@ -387,13 +453,15 @@ impl Simulation {
             return invalid("non-finite initial force; check for overlapping atoms");
         }
         Ok(Self {
-            ids: IdSource::new(&state.system.ids),
-            candidate: None,
-            temperature: None,
-            state,
-            #[cfg(feature = "profile-workers")]
-            profiles: program.worker_profiles().to_vec(),
-            program: RefCell::new(program),
+            execution: Execution::Host(Box::new(Host {
+                ids: IdSource::new(&state.system.ids),
+                candidate: None,
+                temperature: None,
+                state,
+                #[cfg(feature = "profile-workers")]
+                profiles: program.worker_profiles().to_vec(),
+                program: RefCell::new(program),
+            })),
             failed: false,
         })
     }
@@ -415,121 +483,261 @@ impl Simulation {
     /// This also cancels any previous ramp or temperature function.
     pub fn set_ensemble(&mut self, ensemble: Ensemble) -> Result<()> {
         self.require_valid()?;
-        if ensemble != self.state.options.ensemble {
-            self.program.get_mut().switch(&mut self.state, ensemble)?;
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu_mut() {
+            return g.switch(ensemble);
+        }
+        if ensemble != self.options().ensemble {
+            let h = self.host_mut();
+            h.program.get_mut().switch(&mut h.state, ensemble)?;
             // A live Rust resolver can read the sample's bath energy even
             // when switching thermostats leaves the target unchanged.
             self.published();
         }
-        self.temperature = None;
+        self.host_mut().temperature = None;
         Ok(())
     }
 
     /// Advance exactly `steps`, invoking the callback at scheduled absolute
     /// steps. A numerical failure invalidates further runs of this trajectory.
     pub fn run(&mut self, steps: u64, mut observe: impl FnMut(Frame<'_>)) -> Result<()> {
-        self.segment(steps, None, &mut observe)
+        self.execute_segment(steps, None, Some(&mut observe))
     }
 
-    pub(crate) fn segment(
+    /// Deliver only scheduled scalar and tensor observations. On CUDA this
+    /// leaves the system and force arrays resident even on callback steps.
+    pub fn run_samples(&mut self, steps: u64, mut observe: impl FnMut(Sample)) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if self.gpu().is_some() {
+            let target = self.checked_target(steps)?;
+            let result = self.gpu_mut().unwrap().run_samples(target, observe);
+            self.failed = result.is_err();
+            return result;
+        }
+        self.run(steps, |frame| observe(frame.sample))
+    }
+
+    /// Request total kinetic energy at the current step, independently of
+    /// the output schedule. The reduction runs on the selected backend.
+    pub fn kinetic_energy(&self) -> Result<f64> {
+        self.require_valid()?;
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu() {
+            return g.kinetic();
+        }
+        Ok(self.system().kinetic_energy())
+    }
+
+    pub(crate) fn segment(&mut self, steps: u64, end: Option<Need>) -> Result<()> {
+        self.execute_segment(steps, end, None)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn sampled_segment(
         &mut self,
-        steps: u64,
-        end: Option<Need>,
-        observe: &mut Callback<'_>,
+        target: u64,
+        need: Need,
+        queue: &mut crate::cuda::Queue,
     ) -> Result<()> {
         self.require_valid()?;
+        if !(target as f64 * self.options().dt).is_finite() {
+            return invalid("trajectory time is not representable");
+        }
+        let result = self.gpu_mut().unwrap().advance_samples(target, need, queue);
+        self.failed = result.is_err();
+        result
+    }
+
+    fn checked_target(&self, steps: u64) -> Result<u64> {
+        self.require_valid()?;
         let target = self
-            .state
-            .step
+            .step()
             .checked_add(steps)
             .filter(|&t| t < u64::MAX)
             .ok_or_else(|| Error("step counter overflow".into()))?;
-        if !(target as f64 * self.state.options.dt).is_finite() {
+        if !(target as f64 * self.options().dt).is_finite() {
             return invalid("trajectory time is not representable");
         }
+        Ok(target)
+    }
+
+    fn execute_segment(
+        &mut self,
+        steps: u64,
+        end: Option<Need>,
+        observe: Option<&mut Callback<'_>>,
+    ) -> Result<()> {
+        let target = self.checked_target(steps)?;
         // Protocol boundaries request a single observation. Its absolute
         // step is also an interval with no intervening multiples.
         let sampling = match end {
-            None => self.state.options.sampling,
+            None => self.options().sampling,
             Some(Need::Forces) => Sampling::None,
             Some(Need::Kinetic) => Sampling::Kinetic(target),
             Some(Need::Energy) => Sampling::Energy(target),
             Some(Need::Full) => Sampling::Full(target),
         };
-        let result = self.program.get_mut().run(
-            &mut self.state,
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu_mut() {
+            let result = g.run(target, sampling, observe);
+            self.failed = result.is_err();
+            return result;
+        }
+        let h = self.host_mut();
+        let result = h.program.get_mut().run(
+            &mut h.state,
             target,
             sampling,
-            observe,
-            self.temperature.as_ref(),
+            observe.unwrap_or(&mut |_| {}),
+            h.temperature.as_ref(),
         );
         #[cfg(feature = "profile-workers")]
         self.update_profiles();
         self.failed = result.is_err();
         if self.failed {
-            self.state.sample = None;
+            self.host_mut().state.sample = None;
         }
         result
     }
     /// Run without a callback. The configured sampling schedule is preserved.
     pub fn advance(&mut self, steps: u64) -> Result<()> {
-        self.run(steps, |_| {})
+        self.execute_segment(steps, None, None)
     }
     /// Completed steps since setup.
     pub fn step(&self) -> u64 {
-        self.state.step
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu() {
+            return g.step;
+        }
+        self.host().state.step
     }
     /// Elapsed physical time in fs.
     pub fn time(&self) -> f64 {
-        self.step() as f64 * self.state.options.dt
+        self.step() as f64 * self.options().dt
     }
     /// Borrow the completed state for resolving geometry and groups. No
     /// observations or geometry are evaluated until explicitly requested.
     pub fn spatial(&self) -> Result<SpatialState<'_>> {
         self.require_valid()?;
-        Ok(self
-            .state
-            .spatial(self.state.sample, Workers::Boundary(self)))
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu() {
+            return Ok(SpatialState {
+                source: crate::spatial::Source::Device(g),
+                workers: Workers::Boundary(self),
+                step: g.step,
+                dt: g.options.dt,
+                skin: g.options.skin,
+                sample: None,
+                target: None,
+                builds: 0,
+                evaluations: 0,
+                revision: Revision {
+                    trajectory: g.trajectory,
+                    edits: g.edits,
+                    step: g.step,
+                    results: g.results,
+                    observed: g.observed,
+                    target: 0,
+                },
+            });
+        }
+        let state = &self.host().state;
+        Ok(state.spatial(state.sample, Workers::Boundary(self)))
     }
 
     pub(crate) fn cpu(&self) -> Cpu {
-        self.state.cpu
+        self.host().state.cpu
     }
 
     // Displacement origins follow IDs across edits. Reading this key does
     // not require constructing a spatial view or a thermodynamic sample.
     pub(crate) fn population_revision(&self) -> (u64, u64) {
-        (self.state.trajectory, self.state.stats.particle_edits)
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu() {
+            return (g.trajectory, g.edits);
+        }
+        let s = &self.host().state;
+        (s.trajectory, s.stats.particle_edits)
     }
 
     // A change in observables can drive a live region even at unchanged
     // step and population. No cache invalidation loop or work in Verlet.
     pub(crate) fn published(&mut self) {
-        self.state.results += 1;
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu_mut() {
+            g.results += 1;
+            return;
+        }
+        self.host_mut().state.results += 1;
     }
 
     /// Current unwrapped system. After a numerical failure these arrays
     /// are available for diagnosis only and may contain a partial step.
     pub fn system(&self) -> &System {
-        &self.state.system
+        self.try_system().expect("reading the current system")
+    }
+    /// Request the full system explicitly, returning any device error.
+    pub fn try_system(&self) -> Result<&System> {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu() {
+            return g.system();
+        }
+        Ok(&self.host().state.system)
     }
     /// Current forces in eV/Å.
     pub fn forces(&self) -> &[Vec3] {
-        &self.state.output.force
+        self.try_forces().expect("reading current forces")
+    }
+    /// Request current Cartesian forces, returning any device error.
+    pub fn try_forces(&self) -> Result<&[Vec3]> {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu() {
+            return g.forces();
+        }
+        Ok(&self.host().state.output.force)
     }
     /// Sample at the current step, or None between scheduled outputs.
     pub fn sample(&self) -> Option<Sample> {
-        self.state.sample
+        self.try_sample().expect("reading the current observation")
+    }
+    /// Read just the scheduled observation without fetching atom arrays.
+    pub fn try_sample(&self) -> Result<Option<Sample>> {
+        if self.failed {
+            return Ok(None);
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu() {
+            return g.sample();
+        }
+        Ok(self.host().state.sample)
     }
     pub(crate) fn rdf(&self, histogram: &mut Histogram, mask: Option<&[u8]>) -> Result<()> {
-        self.program.borrow().rdf(self.spatial()?, histogram, mask)
+        self.host()
+            .program
+            .borrow()
+            .rdf(self.spatial()?, histogram, mask)
     }
 
     /// Thermodynamic observables of the selected atoms in isolation in
     /// the original cell. Includes interactions only among selected atoms,
     /// using the same fitted model, worker team and trial buffers.
     pub fn group_sample(&self, group: &crate::spatial::Group) -> Result<Sample> {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu() {
+            self.require_valid()?;
+            return g.isolated(group, Need::Full);
+        }
         self.subset_sample(&self.subset(group, Need::Full)?)
+    }
+
+    /// Maximum force magnitude at this boundary, in eV/Å.
+    pub fn max_force(&self) -> Result<f64> {
+        self.require_valid()?;
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu() {
+            return g.max_force();
+        }
+        Ok(self.cpu().max_force(self.forces(), None))
     }
 
     /// Write one extended XYZ frame of the matching rows, including the
@@ -539,6 +747,14 @@ impl Simulation {
         group: &crate::spatial::Group,
         out: impl std::io::Write,
     ) -> Result<()> {
+        self.require_valid()?;
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu() {
+            return g
+                .selected_system(group)?
+                .write_frame(|| Ok(out), Some((self.step(), self.time())), None)
+                .map(drop);
+        }
         let mask = group.mask(self.spatial()?)?;
         self.system()
             .write_frame(|| Ok(out), Some((self.step(), self.time())), Some(&mask))
@@ -551,8 +767,16 @@ impl Simulation {
         need: Need,
     ) -> Result<Subset<'a>> {
         let view = self.spatial()?;
+        #[cfg(feature = "cuda")]
+        let mask = if self.gpu().is_some() {
+            None
+        } else {
+            Some(group.mask(view)?)
+        };
+        #[cfg(not(feature = "cuda"))]
+        let mask = Some(group.mask(view)?);
         Ok(Subset {
-            mask: group.mask(view)?,
+            mask,
             count: group.count(view)?,
             group,
             need,
@@ -564,10 +788,17 @@ impl Simulation {
         if let Some(sample) = scope.sample.get() {
             return Ok(sample);
         }
-        let (n, mask, need) = (scope.count, &scope.mask, scope.need);
+        let (n, need) = (scope.count, scope.need);
         if n == 0 {
             return invalid("thermodynamic sample of an empty group");
         }
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu() {
+            let sample = g.isolated(scope.group, need)?;
+            scope.sample.set(Some(sample));
+            return Ok(sample);
+        }
+        let mask = scope.mask();
         let kinetic = scope.group.kinetic(self.spatial()?)?;
         let mut sample = Sample {
             step: self.step(),
@@ -591,7 +822,7 @@ impl Simulation {
                 // Only isolated interactions require a compact system.
                 // Ordinary scalar, kinetic and XYZ reads use the mask.
                 let system = self.system().selected(mask, n);
-                let result = self.program.borrow_mut().subsystem(&system, need)?;
+                let result = self.host().program.borrow_mut().subsystem(&system, need)?;
                 sample.potential = Some(result.energy);
                 sample.virial = (need == Need::Full).then_some(result.virial);
             }
@@ -602,29 +833,58 @@ impl Simulation {
 
     /// Work counters covering all segments.
     pub fn statistics(&self) -> Statistics {
-        self.state.stats
+        self.try_statistics().expect("reading the work counters")
     }
-    /// Force work by active worker for the most recent evaluation.
+    /// Request only the work counters, returning any device error.
+    pub fn try_statistics(&self) -> Result<Statistics> {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu() {
+            return g.stats();
+        }
+        Ok(self.host().state.stats)
+    }
+    /// Force work by active CPU worker for the most recent evaluation.
+    /// Empty for CUDA. Use GPU activity records to time device work.
     #[cfg(feature = "profile-workers")]
     pub fn worker_profiles(&self) -> &[crate::WorkerProfile] {
-        &self.profiles
+        #[cfg(feature = "cuda")]
+        if self.gpu().is_some() {
+            return &[];
+        }
+        &self.host().profiles
     }
     /// Time spent wrapping atoms and assigning home bins when building the
     /// current MD neighbor list. Included in [`crate::Profile::binning`].
-    /// Zero for a direct Cartesian build. Unchanged when reusing the list.
+    /// Zero for a direct Cartesian build or CUDA. Unchanged on list reuse.
     #[cfg(feature = "profile-workers")]
     pub fn last_wrapping_time(&self) -> std::time::Duration {
-        self.program.borrow().last_wrapping_time()
+        #[cfg(feature = "cuda")]
+        if self.gpu().is_some() {
+            return std::time::Duration::ZERO;
+        }
+        self.host().program.borrow().last_wrapping_time()
     }
     #[cfg(feature = "profile-workers")]
     fn update_profiles(&mut self) {
-        self.profiles.clear();
-        self.profiles
-            .extend_from_slice(self.program.get_mut().worker_profiles());
+        let host = self.host_mut();
+        host.profiles.clear();
+        host.profiles
+            .extend_from_slice(host.program.get_mut().worker_profiles());
     }
-    /// Effective run settings.
+    /// Effective run settings. Use [Self::try_settings] to handle a
+    /// device error when reading a driven temperature.
     pub fn settings(&self) -> Settings {
-        self.state.options
+        self.try_settings()
+            .expect("reading the current thermostat target")
+    }
+    /// Request the effective settings. For a CUDA temperature program
+    /// this reads just the target if it is not already cached.
+    pub fn try_settings(&self) -> Result<Settings> {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu() {
+            return g.current_options();
+        }
+        Ok(self.options())
     }
 }
 
@@ -745,7 +1005,7 @@ impl<K: Kernel> Program for Verlet<K> {
         &mut self,
         candidate: &mut State,
         need: Need,
-        decide: Option<&mut Decision<'_>>,
+        decide: Option<Decision<'_>>,
     ) -> Result<bool> {
         self.try_change(candidate, need, decide)
     }
@@ -900,12 +1160,15 @@ fn check_displacements(positions: &[Vec3], reference: &[Vec3], skin: f64, lower:
     })
 }
 
+pub(crate) fn next_trajectory() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 impl State {
     fn new(system: System, options: Settings, cpu: Cpu) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
             cpu,
-            trajectory: NEXT.fetch_add(1, Ordering::Relaxed),
+            trajectory: next_trajectory(),
             results: 0,
             system,
             options,
@@ -1060,12 +1323,10 @@ impl State {
         let target = self.options.ensemble.temperature();
         SpatialState {
             workers,
-            system: &self.system,
-            forces: &self.output.force,
+            source: crate::spatial::Source::Host(&self.system, &self.output.force, self.cpu),
             skin: self.options.skin,
             builds: self.stats.neighbor_builds,
             evaluations: self.stats.force_evaluations,
-            cpu: self.cpu,
             dt: self.options.dt,
             step: self.step,
             sample,

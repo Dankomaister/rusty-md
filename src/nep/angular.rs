@@ -2,10 +2,12 @@
 use super::Dimensions;
 use crate::Vec3;
 
+// Keep the portable arithmetic unchanged on targets without native FMA.
+const FUSED: bool = false;
 include!(concat!(env!("OUT_DIR"), "/angular.rs"));
 
 #[inline]
-pub(super) fn evaluate(u: Vec3, degree: usize, out: &mut [f64]) {
+pub(crate) fn evaluate(u: Vec3, degree: usize, out: &mut [f64]) {
     harmonics(u, degree, out);
 }
 

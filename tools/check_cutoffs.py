@@ -2,6 +2,8 @@
 
 Pass the directory created by cutoff_cases.py, a check_frames.rs executable
 and the external NEP_CPU executable. This checker handles triangular cells.
+Use --images-only to generate exact directed sets for the Rust test without
+requiring an external NEP implementation.
 """
 import argparse
 from fractions import Fraction
@@ -9,6 +11,8 @@ import os
 from pathlib import Path
 import re
 import subprocess
+
+import cuda_selection as gpu
 
 
 def images(path, skins):
@@ -66,37 +70,66 @@ def images(path, skins):
     return result
 
 
+def replay(args, command, env, steps):
+    output = subprocess.check_output([*command, str(steps)], env=env, text=True)
+    if args.devices:
+        line, = output.splitlines()
+        _, backend, count, label, *fields = gpu.fields(line)
+        gpu.require(dict(backend=backend, **dict(x.split("=") for x in fields)), args.devices)
+        if label != "frames" or int(count) != steps + 1:
+            raise RuntimeError(f"expected {steps + 1} frames, got {output!r}")
+    return output
+
+
 def check(args, path):
     skins = [0., 0.6]
     for skin, workers, edges in zip(skins, [1, 4], images(path, skins), strict=True):
         expected = len(edges)
-        if args.images:
+        if args.images or args.images_only:
             with (args.controls / "images" / f"{path.name}-{workers}").open("x") as f:
                 print(skin, workers, file=f)
                 for edge in edges:
                     print(*edge, file=f)
+        if args.images_only:
+            print(path.name, skin, "directed oracle edges", expected, flush=True)
+            continue
         dt = 0.0001 if path.name.endswith("-tilted") else 1.
         cmd = [args.frames, args.reference, "--study", "--dt", str(dt),
                f"nep:{path.resolve()}", "1x1x1", "nve", str(skin), str(workers), "0"]
         env = dict(os.environ, RMD_FRAME_SWEEP="1")
-        initial = subprocess.check_output([*cmd, "0"], env=env, text=True)
+        if args.devices:
+            env["RMD_CUDA_REQUIRED"] = args.devices
+        initial = replay(args, cmd, env, 0)
         rows = [int(n) for n in re.findall(r' entries=(\d+)', initial)]
         if not rows or any(n != expected for n in rows):
             raise AssertionError((path, skin, expected, rows))
         print(path.name, skin, workers, "initial directed edges", expected, flush=True)
-        subprocess.run([*cmd, str(args.steps)], env=env, check=True)
+        print(replay(args, cmd, env, args.steps), end="", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("controls", type=Path)
-    parser.add_argument("frames", type=Path)
-    parser.add_argument("reference", type=Path)
+    parser.add_argument("frames", type=Path, nargs="?")
+    parser.add_argument("reference", type=Path, nargs="?")
     parser.add_argument("--steps", type=int, default=15)
     parser.add_argument("--images", action="store_true",
                         help="also save directed image sets for the extended Rust image test")
+    parser.add_argument("--images-only", action="store_true",
+                        help="generate directed sets without running the independent force check")
+    parser.add_argument("--devices", default=os.environ.get("RMD_CUDA_REQUIRED"),
+                        help="require the listed CUDA devices for the moving-frame check")
     options = parser.parse_args()
-    if options.images:
+    if options.devices is not None:
+        gpu.ordinals(options.devices)
+    if not options.images_only and (options.frames is None or options.reference is None):
+        parser.error("frames and reference are required unless --images-only is set")
+    if options.images_only and (options.frames is not None or options.reference is not None):
+        parser.error("--images-only does not run frames or reference")
+    if options.images or options.images_only:
         (options.controls / "images").mkdir()
-    for model in sorted((options.controls / "nep").iterdir()):
+    models = sorted((options.controls / "nep").iterdir())
+    if not models:
+        parser.error("no model directories found")
+    for model in models:
         check(options, model)

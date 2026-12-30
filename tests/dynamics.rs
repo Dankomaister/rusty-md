@@ -15,7 +15,7 @@ fn unchanged_segments_are_bitwise_continuous() {
                             backend,
                             ensemble,
                             skin: 0.15,
-                            workers: 3,
+                            workers: common::workers_for(backend, 3),
                             sampling,
                             ..Settings::default()
                         },
@@ -81,7 +81,7 @@ fn worker_and_backend_equivalence() {
                 ..Settings::default()
             });
             for backend in backends() {
-                for workers in [1, 2, 5] {
+                for &workers in common::worker_counts(backend, &[1, 2, 5]) {
                     let sim = simulate(Settings {
                         ensemble,
                         backend,
@@ -125,6 +125,7 @@ fn half_skin_threshold_and_unwrapped_motion() {
         laws()[0].clone(),
         Settings {
             skin: 0.5,
+            backend: common::required_cuda().unwrap_or(rusty_md::Backend::Portable),
             ..Settings::default()
         },
     )
@@ -246,7 +247,7 @@ fn canonical_kinetic_statistics() {
         },
     ] {
         for backend in backends() {
-            for workers in [1, 3] {
+            for &workers in common::worker_counts(backend, &[1, 3]) {
                 let mut sim = Simulation::new(
                     s.clone(),
                     laws()[0].clone(),
@@ -285,29 +286,30 @@ fn canonical_kinetic_statistics() {
 
 #[test]
 fn reject_invalid_setups_and_overlaps() {
+    let defaults = Settings {
+        backend: common::required_cuda().unwrap_or(rusty_md::Backend::Portable),
+        ..Default::default()
+    };
     for settings in [
-        Settings {
-            dt: 0.,
-            ..Settings::default()
-        },
+        Settings { dt: 0., ..defaults },
         Settings {
             skin: f64::NAN,
-            ..Settings::default()
+            ..defaults
         },
         Settings {
             workers: 0,
-            ..Settings::default()
+            ..defaults
         },
         Settings {
             sampling: Sampling::Full(0),
-            ..Settings::default()
+            ..defaults
         },
         Settings {
             ensemble: Ensemble::NoseHoover {
                 temperature: 300.,
                 tau: 1e-8,
             },
-            ..Settings::default()
+            ..defaults
         },
         Settings {
             ensemble: Ensemble::Svr {
@@ -315,7 +317,7 @@ fn reject_invalid_setups_and_overlaps() {
                 tau: 1.,
                 seed: 0,
             },
-            ..Settings::default()
+            ..defaults
         },
     ] {
         assert!(Simulation::new(argon(), laws()[0].clone(), settings).is_err());
@@ -341,12 +343,12 @@ fn reject_invalid_setups_and_overlaps() {
             cutoff: 2.,
         },
     ] {
-        assert!(Simulation::new(argon(), law, Settings::default()).is_err());
+        assert!(Simulation::new(argon(), law, defaults).is_err());
     }
     let mut s = argon();
     s.positions[0] = s.positions[1];
     for law in laws() {
-        assert!(Simulation::new(s.clone(), law, Settings::default()).is_err());
+        assert!(Simulation::new(s.clone(), law, defaults).is_err());
     }
     assert!(
         Simulation::new(
@@ -356,7 +358,7 @@ fn reject_invalid_setups_and_overlaps() {
                 sigma: -1.,
                 cutoff: 5.
             },
-            Settings::default()
+            defaults
         )
         .is_err()
     );
@@ -417,7 +419,7 @@ fn chain_follows_independent_ideal_gas_ode() {
                     tau,
                 },
                 backend,
-                workers: 3,
+                workers: common::workers_for(backend, 3),
                 sampling: Sampling::Kinetic(1),
                 ..Settings::default()
             },
@@ -443,17 +445,14 @@ fn numerical_failures_and_counter_overflow_are_reported() {
     )
     .unwrap();
     // SVR cannot choose a direction from an all-zero initial velocity.
-    assert!(
-        Simulation::new(
-            system.clone(),
-            laws()[0].clone(),
-            Settings {
-                ensemble: ensembles()[2],
-                ..Settings::default()
-            }
-        )
-        .is_err()
-    );
+    for backend in backends() {
+        let options = Settings {
+            backend,
+            ensemble: ensembles()[2],
+            ..Settings::default()
+        };
+        assert!(Simulation::new(system.clone(), laws()[0].clone(), options).is_err());
+    }
     system.velocities[1][0] = -10.;
     for backend in backends() {
         for sampling in [Sampling::None, Sampling::Full(1)] {
@@ -478,20 +477,26 @@ fn numerical_failures_and_counter_overflow_are_reported() {
     }
     let small = f64::from_bits(1);
     assert!(system.thermalize(small, 88).is_err());
-    assert!(
-        Simulation::new(
-            system,
-            laws()[0].clone(),
-            Settings {
-                ensemble: Ensemble::NoseHoover {
-                    temperature: 1e90,
-                    tau: 1e115
-                },
-                ..Settings::default()
-            }
-        )
-        .is_err()
-    );
+    for backend in backends() {
+        let spec = rusty_md::SimulationSpec::new(system.clone(), laws()[0].clone());
+        let initial = rusty_md::Initialization {
+            repeats: None,
+            thermal: Some((small, 88)),
+        };
+        assert!(
+            spec.start_with(backend, 1, Sampling::None, initial)
+                .is_err()
+        );
+        let options = Settings {
+            backend,
+            ensemble: Ensemble::NoseHoover {
+                temperature: 1e90,
+                tau: 1e115,
+            },
+            ..Settings::default()
+        };
+        assert!(Simulation::new(system.clone(), laws()[0].clone(), options).is_err());
+    }
 }
 
 #[test]
@@ -642,7 +647,7 @@ fn compression_and_expansion_change_force_participation() {
     for backend in backends() {
         let options = Settings {
             backend,
-            workers: 8,
+            workers: common::workers_for(backend, 8),
             sampling: Sampling::Full(100),
             ..Settings::default()
         };
@@ -678,7 +683,13 @@ fn compression_and_expansion_change_force_participation() {
             }
         }
         let end = sim.statistics();
-        assert!(max_workers > initial.active_workers && max_workers > end.active_workers);
+        if matches!(backend, rusty_md::Backend::Cuda(_)) {
+            for active in [initial.active_workers, max_workers, end.active_workers] {
+                common::assert_active(backend, active);
+            }
+        } else {
+            assert!(max_workers > initial.active_workers && max_workers > end.active_workers);
+        }
         let mut whole = Simulation::new(system.clone(), law.clone(), options).unwrap();
         whole.advance(24_000).unwrap();
         assert_eq!(whole.system(), sim.system());
@@ -710,7 +721,7 @@ fn svr_ideal_gas_kinetic_distribution_and_relaxation() {
                 dt: 2.5,
                 skin: 500.,
                 backend,
-                workers: 2,
+                workers: common::workers_for(backend, 2),
                 sampling: Sampling::Kinetic(1),
                 ensemble: Ensemble::Svr {
                     temperature: TARGET,
@@ -785,7 +796,7 @@ fn dimers_cross_between_sparse_and_dense_lists() {
         for backend in backends() {
             let options = Settings {
                 backend,
-                workers: 4,
+                workers: common::workers_for(backend, 4),
                 skin: 3.,
                 sampling: Sampling::Full(20),
                 ..Settings::default()
@@ -858,7 +869,7 @@ fn empty_list_matches_inactive_periodic_neighbors() {
                             Settings {
                                 ensemble,
                                 backend,
-                                workers: 3,
+                                workers: common::workers_for(backend, 3),
                                 skin,
                                 sampling,
                                 ..Settings::default()

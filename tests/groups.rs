@@ -17,7 +17,7 @@ fn gas(s: System, backend: Backend) -> Result<Simulation> {
         },
         Settings {
             backend,
-            workers: 3,
+            workers: common::workers_for(backend, 3),
             ..Settings::default()
         },
     )
@@ -111,6 +111,15 @@ fn live_and_captured_groups_track_edits_and_reuse_geometry() -> Result<()> {
                 Region::sphere(fe.moments(state)?.center, 1.)
             }
         });
+        let cuda = matches!(backend, Backend::Cuda(_));
+        let geometry = if cuda {
+            md.geometry_expression(
+                "sphere center fe.com_x fe.com_y fe.com_z A radius 1 A",
+                &[("fe", fe.clone())],
+            )?
+        } else {
+            geometry
+        };
         let inside = Group::dynamic(Selection::Inside(geometry.clone()));
         let state = md.spatial()?;
         assert_eq!(near.ids(state)?, [7]);
@@ -118,7 +127,7 @@ fn live_and_captured_groups_track_edits_and_reuse_geometry() -> Result<()> {
         assert_eq!(at_start.ids(state)?, [99, -202]);
         assert_eq!(inside.count(state)?, 2);
         geometry.resolve(state)?;
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), if cuda { 0 } else { 1 });
         let id = md.insert(Atom::new("Fe", [0.9, 0., 0.])?)?;
         assert_eq!(id, 100);
         assert_eq!(fixed.ids(md.spatial()?)?, [99, -202]);
@@ -127,9 +136,9 @@ fn live_and_captured_groups_track_edits_and_reuse_geometry() -> Result<()> {
         md.delete(99)?;
         assert_eq!(fixed.ids(md.spatial()?)?, [-202]);
         assert_eq!(inside.ids(md.spatial()?)?, [-202, 100]);
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(calls.load(Ordering::Relaxed), if cuda { 0 } else { 3 });
         md.advance(400)?;
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(calls.load(Ordering::Relaxed), if cuda { 0 } else { 3 });
         let heavy = Group::dynamic(Selection::Property(AtomProperty::Mass, Comparison::Gt, 30.));
         let low_id = Group::dynamic(Selection::Id(Comparison::Lt, 0));
         let extra = Group::dynamic(Selection::And(
@@ -157,6 +166,11 @@ fn live_geometry_sees_a_bath_change_at_unchanged_target_and_step() -> Result<()>
             let chain = state.sample().unwrap().bath_energy.is_some();
             Region::sphere([0.; 3], if chain { 3. } else { 1. })
         });
+        let region = if matches!(backend, Backend::Cuda(_)) {
+            md.geometry_expression("sphere center 0 0 0 A radius (1 + 2 * has_chain) A", &[])?
+        } else {
+            region
+        };
         let inside = Group::dynamic(Selection::Inside(region));
         let nhc = Ensemble::NoseHoover {
             temperature: 35.,
@@ -178,6 +192,53 @@ fn live_geometry_sees_a_bath_change_at_unchanged_target_and_step() -> Result<()>
 }
 
 #[test]
+fn direct_draws_reuse_only_the_current_geometry_and_recover_after_exhaustion() -> Result<()> {
+    use rusty_md::Ensemble;
+
+    let cell = Cell::orthorhombic([20.; 3])?;
+    for backend in backends() {
+        let mut s = System::new(cell, ["Fe", "Fe"], vec![[0.; 3], [2., 0., 0.]])?;
+        s.velocities[0][0] = 0.01;
+        let mut md = gas(s, backend)?;
+        let source = md.geometry_expression(
+            "block lo (fe.count + 3 * has_chain) step 0 A \
+             hi (fe.count + 3 * has_chain + 1) (step + 1) 1 A",
+            &[("fe", iron())],
+        )?;
+        let check = |md: &mut Simulation, x: f64, y: f64| -> Result<()> {
+            let fixed = Region::block([x, y, 0.], [x + 1., y + 1., 1.])?;
+            let expected = fixed.sample(&cell, 113, 42, 1)?;
+            let before = md.try_statistics()?;
+            for attempts in [1, 1, 0, 1] {
+                let result = md.sample_region(&source, 113, 42, attempts);
+                if attempts == 0 {
+                    let error = result.unwrap_err();
+                    assert!(error.to_string().contains("no point"), "{error}");
+                } else {
+                    assert_eq!(result?, expected);
+                }
+            }
+            assert_eq!(md.try_statistics()?, before);
+            Ok(())
+        };
+        check(&mut md, 2., 0.)?;
+        md.set_ensemble(Ensemble::NoseHoover {
+            temperature: 35.,
+            tau: 100.,
+        })?;
+        check(&mut md, 5., 0.)?;
+        md.set_ensemble(Ensemble::Nve)?;
+        let id = md.insert(Atom::new("Fe", [3., 2., 1.])?)?;
+        check(&mut md, 3., 0.)?;
+        md.delete(id)?;
+        check(&mut md, 2., 0.)?;
+        md.advance(1)?;
+        check(&mut md, 2., 1.)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn shared_geometry_keeps_external_snapshots_and_resolves_once_per_state() -> Result<()> {
     let cell = Cell::orthorhombic([40.; 3])?;
     for backend in backends() {
@@ -190,6 +251,12 @@ fn shared_geometry_keeps_external_snapshots_and_resolves_once_per_state() -> Res
                 Region::sphere([state.step() as f64, 0., 0.], 0.5)
             }
         });
+        let cuda = matches!(backend, Backend::Cuda(_));
+        let moving = if cuda {
+            md.geometry_expression("sphere center step 0 0 A radius 0.5 A", &[])?
+        } else {
+            moving
+        };
         let fixed: Geometry = Region::block([-1.; 3], [12.; 3])?.into();
         let clipped = moving.intersect(fixed.clone());
         let inverse = clipped.clone().complement();
@@ -202,7 +269,10 @@ fn shared_geometry_keeps_external_snapshots_and_resolves_once_per_state() -> Res
             region.resolve(md.spatial()?)?;
             md.advance(1)?;
         }
-        assert_eq!(calls.load(Ordering::Relaxed), snapshots.len());
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            if cuda { 0 } else { snapshots.len() }
+        );
         for (i, snapshot) in snapshots.iter().enumerate() {
             for j in 0..snapshots.len() {
                 assert_eq!(snapshot.contains([40. + j as f64, 0., 0.], &cell)?, i == j);
@@ -251,7 +321,11 @@ fn recursive_live_callbacks_fail_without_locking_themselves() -> Result<()> {
                 .count(md.spatial()?)
                 .unwrap_err()
                 .to_string()
-                .contains("cyclic")
+                .contains(if matches!(backend, Backend::Cuda(_)) {
+                    "host geometry closure"
+                } else {
+                    "cyclic"
+                })
         );
     }
     Ok(())
@@ -296,6 +370,12 @@ fn placement_retries_freeze_geometry_and_preserve_unrelated_state() -> Result<()
                     Region::sphere(m.center, 0.5 * (5f64 / 3.).sqrt() * m.radius)
                 }
             });
+            let cuda = matches!(backend, Backend::Cuda(_));
+            let tube = if cuda {
+                a.geometry_expression("sphere center fe.com_x fe.com_y fe.com_z A radius (0.5 * sqrt(5 / 3) * fe.rg) A",&[("fe",fe.clone())])?
+            } else {
+                tube
+            };
             let mut ins = Insertion::new("C", tube, 189)?;
             ins.temperature = Some(1500.);
             ins.attempts = 128;
@@ -305,7 +385,7 @@ fn placement_retries_freeze_geometry_and_preserve_unrelated_state() -> Result<()
             let stats = a.statistics();
             let e = a.insert_in(&ins, 1).unwrap_err();
             assert!(e.to_string().contains("128 attempts"), "{e}");
-            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(calls.load(Ordering::Relaxed), if cuda { 0 } else { 1 });
             assert_eq!(stats, a.statistics());
             assert_eq!(a.system(), b.system());
             assert_eq!(a.forces(), b.forces());
@@ -329,6 +409,36 @@ fn placement_retries_freeze_geometry_and_preserve_unrelated_state() -> Result<()
             assert_eq!(a.system().ids, [4]);
             assert_eq!(a.statistics().particle_edits, 2);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_maxwell_parameters_preserve_the_next_id_and_draws() -> Result<()> {
+    use rusty_md::spatial::Insertion;
+    for backend in backends() {
+        let mut s = System::new(Cell::orthorhombic([40.; 3])?, ["Fe"], vec![[20.; 3]])?;
+        s.ids[0] = 37;
+        let mut trial = gas(s.clone(), backend)?;
+        let mut clean = gas(s, backend)?;
+        let mut ins = Insertion::new("C", Region::sphere([1.; 3], 2.)?, 0x51_451)?;
+        let stats = trial.try_statistics()?;
+        for t in [-10., 0., f64::from_bits(1), f64::INFINITY, f64::NAN] {
+            ins.temperature = Some(t);
+            let e = trial.insert_in(&ins, 11).unwrap_err();
+            assert!(e.to_string().contains("representable temperature"), "{e}");
+            assert_eq!(trial.try_statistics()?, stats);
+            assert_eq!(trial.try_system()?, clean.try_system()?);
+            assert_eq!(trial.try_forces()?, clean.try_forces()?);
+        }
+        ins.temperature = Some(1500.);
+        let ok = trial.insert_in(&ins, 11)?;
+        assert_eq!(ok.id, 38);
+        assert_eq!(ok, clean.insert_in(&ins, 11)?);
+        trial.advance(10)?;
+        clean.advance(10)?;
+        assert_eq!(trial.try_system()?, clean.try_system()?);
+        assert_eq!(trial.try_sample()?, clean.try_sample()?);
     }
     Ok(())
 }
@@ -402,7 +512,7 @@ fn isolated_group_virial_matches_a_fresh_calculation_without_perturbing_md() -> 
             s.thermalize(30., 517)?;
             let settings = Settings {
                 backend,
-                workers: 3,
+                workers: common::workers_for(backend, 3),
                 dt: 0.1,
                 ..Settings::default()
             };
@@ -592,6 +702,159 @@ fn skew_fractional_spans_use_the_lattice_even_when_the_inverse_loses_bits() -> R
             ],
         )?;
         assert!(iron().moments(gas(s, cpu)?.spatial()?).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn isolated_rows_preserve_multiple_images_and_sparse_ids_across_rebuilds() -> Result<()> {
+    // Uneven row lengths and a negatively oriented cell. At the single
+    // selected atom only its periodic copies can contribute to the force law.
+    let cell = Cell::new([[5., 0., 0.], [1., 5.5, 0.], [-0.5, 0.25, -5.75]])?;
+    let symbols = ["Y", "Si", "C", "O"];
+    const N: usize = 39;
+    let mut system = System::new(
+        cell,
+        (0..N).map(|i| symbols[i % 4]),
+        (0..N)
+            .map(|i| {
+                [
+                    1.25 * (i % 4) as f64 + (i % 2) as f64 * 10.,
+                    1.25 * ((i / 4) % 4) as f64,
+                    1.5 * (i / 16) as f64,
+                ]
+            })
+            .collect(),
+    )?;
+    for (i, id) in system.ids.iter_mut().enumerate() {
+        *id = 17 * i as i64 - 333;
+        system.velocities[i] = [if i % 3 == 1 { -0.25 } else { 0.25 }, 0., 0.];
+    }
+    for backend in backends() {
+        for law in [
+            Potential::LennardJones {
+                epsilon: 0.021,
+                sigma: 1.,
+                cutoff: 6.25,
+            },
+            Potential::Morse {
+                depth: 0.13,
+                alpha: 1.,
+                equilibrium: 1.75,
+                cutoff: 6.25,
+            },
+            rusty_md::Nep4::read("tests/fixtures/angular/nep.txt")?.into(),
+        ] {
+            let settings = Settings {
+                backend,
+                workers: common::workers_for(backend, 3),
+                dt: 0.01,
+                skin: 0.1,
+                ..Settings::default()
+            };
+            let mut md = Simulation::new(system.clone(), law.clone(), settings)?;
+            let (abs, rel) = if matches!(law, Potential::Nep4(_)) {
+                (1e-8, 1e-10)
+            } else {
+                (5e-13, 5e-13)
+            };
+            for (steps, every) in [(0, N), (2, 3), (7, 1), (14, 2), (4, 5)] {
+                md.advance(steps)?;
+                let stats = md.try_statistics()?;
+                let mut selected = md.try_system()?.clone();
+                for i in (0..N).rev().filter(|i| i % every != 0) {
+                    selected.ids.remove(i);
+                    selected.species.remove(i);
+                    selected.positions.remove(i);
+                    selected.velocities.remove(i);
+                    selected.masses.remove(i);
+                }
+                let ids = selected.ids.iter().rev().copied().collect();
+                let group = Group::dynamic(Selection::Ids(ids));
+                let fresh = Simulation::new(selected, law.clone(), settings)?
+                    .try_sample()?
+                    .unwrap();
+                let actual = md.group_sample(&group)?;
+                close(actual.kinetic, fresh.kinetic, 1e-12, 1e-12);
+                close(
+                    actual.potential.unwrap(),
+                    fresh.potential.unwrap(),
+                    abs,
+                    rel,
+                );
+                for (x, y) in actual
+                    .virial
+                    .unwrap()
+                    .into_iter()
+                    .flatten()
+                    .zip(fresh.virial.unwrap().into_iter().flatten())
+                {
+                    close(x, y, abs, rel);
+                }
+                assert_eq!(md.try_statistics()?.neighbor_builds, stats.neighbor_builds);
+                assert_eq!(
+                    md.try_statistics()?.force_evaluations,
+                    stats.force_evaluations
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_group_reads_interleave_with_isolation_capture_and_edits() -> Result<()> {
+    for backend in backends() {
+        for n in [1, 33, 513] {
+            let mut s = System::new(
+                Cell::orthorhombic([4096.; 3])?,
+                vec!["Fe"; n],
+                (0..n).map(|i| [3. * i as f64, 0., 0.]).collect(),
+            )?;
+            for i in 0..n {
+                s.ids[i] = if i % 2 == 0 {
+                    i64::MIN + i as i64
+                } else {
+                    i64::MAX - i as i64
+                };
+                s.velocities[i] = [0.125, 0., 0.];
+            }
+            let initial = s.ids.clone();
+            let mut md = gas(s, backend)?;
+            let current = iron();
+            let all = Group::dynamic(Selection::All);
+            let fixed = current.capture(md.spatial()?)?;
+            let first = current.moments(md.spatial()?)?;
+            for group in [&all, &current, &fixed] {
+                assert_eq!(group.ids(md.spatial()?)?, initial);
+                let sample = md.group_sample(group)?;
+                let state = md.spatial()?;
+                close(group.temperature(state)?, sample.temperature, 1e-10, 1e-12);
+                close(group.kinetic(state)?, sample.kinetic, 1e-12, 1e-12);
+                assert_eq!(group.count(state)?, n);
+                assert_eq!(group.ids(state)?, initial);
+            }
+            md.advance(1)?;
+            close(
+                current.moments(md.spatial()?)?.center[0],
+                first.center[0] + 0.125,
+                1e-11,
+                0.,
+            );
+            let fresh = md.insert(Atom::new("Fe", [0., 6., 0.])?)?;
+            let state = md.spatial()?;
+            assert_eq!(current.count(state)?, n + 1);
+            assert_eq!(fixed.ids(state)?, initial);
+            assert_eq!(all.ids(state)?.last(), Some(&fresh));
+            assert_eq!(md.delete_group(&fixed)?, n);
+            let state = md.spatial()?;
+            assert!(fixed.ids(state)?.is_empty());
+            assert!(fixed.temperature(state).is_err());
+            assert_eq!(current.ids(state)?, [fresh]);
+            assert_eq!(current.kinetic(state)?, 0.);
+            assert_eq!(current.temperature(state)?, 0.);
+            assert_eq!(current.moments(state)?.center, [0., 6., 0.]);
+        }
     }
     Ok(())
 }

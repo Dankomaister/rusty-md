@@ -74,7 +74,7 @@ fn run(
     let steps = 400 / stride as u64;
     let options = Settings {
         dt,
-        workers,
+        workers: common::workers_for(backend, workers),
         backend,
         sampling: Sampling::Energy(1),
         ensemble: Ensemble::NoseHoover {

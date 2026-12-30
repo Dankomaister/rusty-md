@@ -55,7 +55,7 @@ impl Expr {
                     op.apply(
                         x(f)?,
                         y.as_ref().map(|v| v(f)).transpose()?,
-                        Some((f.system, f.forces, None)),
+                        Some((f.system(), f.forces(), None)),
                     )
                 })
             }

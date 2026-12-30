@@ -26,6 +26,7 @@ import sys
 import tarfile
 import tempfile
 
+import cuda_selection as gpu
 from benchmark import Case, FE, LJ, MORSE, measure
 from dilute import cluster_cases, density_cases
 from motifs import mixture_cases, motif_cases, shift_cases
@@ -236,7 +237,12 @@ def build(rev, layouts):
                                            "Cargo.toml", "Cargo.lock", "tools/bench.rs"])
         with tarfile.open(fileobj=io.BytesIO(archive)) as files:
             files.extractall(tmp, filter="data")
-        driver = Path("tools/bench.rs").read_text()
+        # Historical CPU revisions predate the device setup and scalar
+        # callback APIs. Use the reviewed 0.2.1 driver for that interface.
+        driver = (Path("tools/bench.rs").read_text() if Path(tmp, "src/device.rs").exists()
+                  else subprocess.check_output(
+                      ["git", "show", "7768e437bad8b92242a9860e434146187a464154:tools/bench.rs"],
+                      text=True))
         # The two numerical baselines predate the lighter tracing
         # feature. Both gates stay off in these throughput builds.
         if "profile-workers" not in Path(tmp, "Cargo.toml").read_text():
@@ -297,7 +303,7 @@ def slower_cases(path, labels, cpus, within=0., include=None):
             raise ValueError("confirmation requires the original CPU placements")
         case = Case(row["case"], int(row["steps"]), row["ensemble"], float(row["skin"]),
                     row["output"], row["tile"], row["pair"], int(row["warmup"]))
-        return case, n, row["backend"].lower(), row["cpus"]
+        return case, n, gpu.argument(row["backend"]), row["cpus"]
 
     times = {}
     with open(path, newline="") as stream:
@@ -343,7 +349,8 @@ def main():
                         help="compare revisions at N shuffled text layouts using ELF LLD")
     parser.add_argument("--binary", nargs=2, action="append", default=[], metavar=("LABEL", "PATH"))
     parser.add_argument("--workers", type=int, nargs="+")
-    parser.add_argument("--backend", choices=("portable", "avx512"), nargs="+")
+    parser.add_argument("--backend", choices=("portable", "avx512", "cuda"), nargs="+")
+    parser.add_argument("--devices", help="CUDA ordinal or list, e.g. 0 or 0,1. Use --binary for CUDA")
     parser.add_argument("--cpus", help="comma-separated physical CPUs, first p used at budget p")
     parser.add_argument("--placement", action="append", metavar="CPUS",
                         help="repeat to compare explicit CPU lists, one worker per CPU")
@@ -372,16 +379,27 @@ def main():
     if opts.factor <= 0 or not isfinite(opts.factor):
         parser.error("factor must be finite and positive")
     backends = opts.backend or ["portable", "avx512"]
+    device = gpu.requested(parser, opts.devices, backends)
+    if device and (not opts.binary or opts.rev):
+        parser.error("use --binary LABEL PATH for each release built by tools/cuda-oxide.sh")
+    if backends == ["cuda"] and opts.workers not in (None, [1]):
+        parser.error("CUDA needs one host worker")
     plan = MATRIX if opts.matrix else [(opts.suite, opts.workers or [8])]
     groups = []
     for suites, workers in plan:
         placements = [(len(p.split(",")), p) for p in (opts.placement or [])]
-        if not placements:
+        cpu = [b for b in backends if b != "cuda"]
+        if not placements and cpu:
             placements = [(n, ",".join(cpus[:n])) for n in workers]
+        if device and opts.placement and any(n != 1 for n, _ in placements):
+            parser.error("give CUDA one host CPU per explicit placement")
         if suites and any(n < 1 or (cpus and len(cpus) < n) for n, _ in placements):
             parser.error("positive workers and enough CPUs if pinning")
+        runs = [(n, b, p) for n, p in placements for b in cpu]
+        if device:
+            runs.extend((1, device, p) for p in (opts.placement or [",".join(cpus[:1])]))
         groups.append([(replace(c, steps=max(1, round(c.steps * opts.factor))), n, b, p)
-                       for s in suites for c in SUITES[s] for n, p in placements for b in backends])
+                       for s in suites for c in SUITES[s] for n, b, p in runs])
     jobs = [job for group in groups for job in group]
     if len(set(jobs)) != len(jobs):
         parser.error("duplicate benchmark settings")

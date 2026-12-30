@@ -1,20 +1,17 @@
 //! Boundary costs. A fresh completed state before each observation prevents
 //! cache hits. Measure the same physical trajectory and candidate stream.
+mod bench_backend;
 use rusty_md::spatial::{AtomProperty, Comparison, Group, Insertion, Region, Selection};
-use rusty_md::{Backend, Cell, Potential, Settings, Simulation, System};
+use rusty_md::{Cell, Potential, Settings, System};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 fn main() -> rusty_md::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [backend, workers, n, samples, shape] = &args[..] else {
-        panic!("portable|avx512 WORKERS ATOMS SAMPLES (compact|tilted)[-images]")
+        panic!("portable|avx512|cuda[:ID,...] WORKERS ATOMS SAMPLES (compact|tilted)[-images]")
     };
-    let backend = match backend.as_str() {
-        "portable" => Backend::Portable,
-        "avx512" => Backend::Avx512,
-        _ => panic!("expected portable or avx512"),
-    };
+    let backend = bench_backend::parse(backend);
     let n: usize = n.parse().unwrap();
     let samples: usize = samples.parse().unwrap();
     let side = (n as f64).cbrt().ceil() as usize;
@@ -41,13 +38,12 @@ fn main() -> rusty_md::Result<()> {
             }
         })
         .collect();
-    let mut system = System::new(
+    let system = System::new(
         cell,
         (0..n).map(|i| if i % 7 == 0 { "Ne" } else { "Ar" }),
         points,
     )?;
-    system.thermalize(25., 57)?;
-    let mut md = Simulation::new(
+    let mut md = bench_backend::thermal(
         system,
         Potential::LennardJones {
             epsilon: 0.,
@@ -60,6 +56,8 @@ fn main() -> rusty_md::Result<()> {
             dt: 0.1,
             ..Settings::default()
         },
+        25.,
+        57,
     )?;
     let ar = Group::dynamic(Selection::Element("Ar".into()));
     let ne = Group::dynamic(Selection::Element("Ne".into()));

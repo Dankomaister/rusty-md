@@ -1,0 +1,26 @@
+# Synthetic numerical stress case for measurements and live feedback.
+# The interaction and accelerated exchange rate have no physical meaning.
+system xyz ../examples/argon-fcc.xyz repeat 3 3 3 skin 0.6 A temperature 60 K seed 4815
+potential lj epsilon 0.005 eV sigma 2.2 A cutoff 6.7 A
+timestep 0.5 fs
+group original element Ar
+group dynamic marker id 1 or id 2
+region focus sphere center marker.com_x marker.com_y marker.com_z A radius (2 + 0.1 * marker.rg) A periodic
+region cell block lo 0 0 0 A hi 16.2 16.2 16.2 A
+group dynamic near inside focus
+compute value temperature as t every 1 step
+compute value (pressure + total) group original as isolated every 5 steps
+compute viscosity temperature 60 K group original as shear every 7 steps
+compute rdf bins 24 cutoff 7 A as g every 3 steps
+compute msd group original as d every 9 steps
+compute diffusion group original as dif every 9 steps
+compute value (atoms == 0 or temperature > 0) group near as valid every 2 steps
+ensemble svr temperature (60 + (t.samples and t < 63) + 0.1 * near.count) K tau 100 fs seed 874
+modify insert Ne in cell seed 918 temperature 60 K avoid all 2.3 A attempts 1000 every 50 steps
+compute value last_id as newest every 50 steps
+modify delete select element Ne every 100 steps
+output print step atoms newest t isolated shear g[12] d dif valid every 1000 steps
+run 25000 steps
+ensemble nhc temperature (60 + (isolated > 0) + g[12] + 0.1 * near.count) K tau 100 fs
+run 25000 steps
+output print step atoms newest t.samples isolated.samples shear.samples g.samples d.samples dif.samples valid.samples

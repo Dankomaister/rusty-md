@@ -9,7 +9,7 @@ type Total = [u64; 6 * N];
 // A signed leading word and its binary scale. The full determinant
 // can exceed the binary64 exponent range even if its ratio is small.
 fn leading(terms: Terms) -> (f64, i32) {
-    let value = Fixed::normalize(terms);
+    let value = Fixed::normalize(&terms);
     let w = &value.words;
     let Some(i) = w.iter().rposition(|&x| x != 0) else {
         return (0., 0);
@@ -51,10 +51,16 @@ pub(crate) fn reduced(a: Vec3, b: Vec3, h: &crate::Tensor, image: Vec3) -> Vec3 
 // of a half period. Walk toward zero only while the exact distance shrinks.
 #[cold]
 pub(crate) fn nearest_axis(a: f64, b: f64, period: f64, image: f64) -> f64 {
+    closest_axis(a, b, period, image).0
+}
+
+// Also retain the integer translation for strict contact comparisons.
+pub(crate) fn closest_axis(a: f64, b: f64, period: f64, image: f64) -> (f64, f64) {
     let delta = |n| super::Coordinate::sum(&[(b, 1), (a, -1), (period, n)]);
     let mut n = image as i64;
     let mut best = delta(n);
     loop {
+        let previous = n;
         n += if best.negative == period.is_sign_negative() {
             -1
         } else {
@@ -62,7 +68,7 @@ pub(crate) fn nearest_axis(a: f64, b: f64, period: f64, image: f64) -> f64 {
         };
         let next = delta(n);
         if next.words.iter().rev().cmp(best.words.iter().rev()).is_ge() {
-            return best.rounded();
+            return (best.rounded(), previous as f64);
         }
         best = next;
     }
@@ -85,11 +91,11 @@ pub(crate) fn nearer(a: Vec3, b: Vec3, h: &crate::Tensor, trial: Vec3, best: Vec
         .is_lt()
 }
 
-fn add_square(sum: &mut Total, v: Terms) {
+fn add_square(sum: &mut Total, v: &Terms) {
     Fixed::normalize(v).add_square(sum);
 }
 
-fn within(sum: Total, limit: Terms) -> bool {
+fn within(sum: &Total, limit: &Terms) -> bool {
     let mut bound = [0; 6 * N];
     add_square(&mut bound, limit);
     sum.iter().rev().cmp(bound.iter().rev()).is_le()
@@ -155,11 +161,11 @@ impl Point<'_> {
             for (p, n) in self.relative(c) {
                 volume_term(&mut q, n, [p[i], a, b]);
             }
-            add_square(&mut sum, q);
+            add_square(&mut sum, &q);
         }
         let mut limit = [0; 3 * N];
         volume_term(&mut limit, 1, axes);
-        within(sum, limit)
+        within(&sum, &limit)
     }
 
     // Add k (p - q) · (a - b), expanding all differences before rounding.
@@ -175,7 +181,7 @@ impl Point<'_> {
     fn behind(self, q: Vec3, a: Vec3, b: Vec3) -> bool {
         let mut v = [0; 3 * N];
         self.axial(&mut v, 1., q, a, b);
-        Fixed::normalize(v).negative
+        Fixed::normalize(&v).negative
     }
 
     #[cold]
@@ -210,10 +216,10 @@ impl Point<'_> {
                         }
                     }
                 }
-                add_square(&mut sum, q);
+                add_square(&mut sum, &q);
             }
         }
-        within(sum, radius)
+        within(&sum, &radius)
     }
 }
 

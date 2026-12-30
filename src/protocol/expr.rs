@@ -1,8 +1,13 @@
 //! Numeric expressions. Names become slots or direct reads. The MD loop
 //! never sees the expression tree, symbol table or parser.
+mod capture;
+#[cfg(feature = "cuda")]
+pub(super) mod device;
+pub(crate) mod math;
 mod target;
 use super::{Binding, Context, Environment, Handle, Reading, Symbols, space::GroupField};
 use crate::{Error, KB, Result, System, Vec3, invalid, simulation::Need};
+pub(super) use capture::Captures;
 use std::cmp::Ordering;
 use std::fmt;
 use std::sync::Arc;
@@ -85,7 +90,8 @@ impl Number {
 use super::SpatialState;
 
 #[derive(Clone, Copy)]
-enum Field {
+#[repr(u32)]
+pub(crate) enum Field {
     Step,
     Time,
     Timestep,
@@ -103,6 +109,17 @@ enum Field {
     Potential,
     Total,
     Pressure,
+    HasChain,
+    HasVirial,
+    Wxx,
+    Wxy,
+    Wxz,
+    Wyx,
+    Wyy,
+    Wyz,
+    Wzx,
+    Wzy,
+    Wzz,
 }
 
 impl Field {
@@ -133,7 +150,16 @@ impl Field {
         match self {
             Self::Temperature | Self::Kinetic => Need::Kinetic,
             Self::Potential | Self::Total => Need::Energy,
-            Self::Pressure => Need::Full,
+            Self::Pressure
+            | Self::Wxx
+            | Self::Wxy
+            | Self::Wxz
+            | Self::Wyx
+            | Self::Wyy
+            | Self::Wyz
+            | Self::Wzx
+            | Self::Wzy
+            | Self::Wzz => Need::Full,
             _ => Need::Forces,
         }
     }
@@ -143,7 +169,7 @@ impl Field {
         md: &SpatialState<'_>,
         scope: Option<&crate::simulation::Subset<'_>>,
     ) -> Result<Number> {
-        let s = md.system;
+        let s = md.system();
         let missing = || Error("requested observable missing at this step".into());
         let sample = || md.sample.ok_or_else(missing);
         Number::real(match self {
@@ -154,15 +180,13 @@ impl Field {
             Self::Builds => return Ok(Number::Int(md.builds as i128)),
             Self::Evaluations => return Ok(Number::Int(md.evaluations as i128)),
             Self::Edits => return Ok(Number::Int(md.revision.edits as i128)),
-            Self::MaxForce => md
-                .cpu
-                .max_force(md.forces, scope.map(|x| x.mask.as_slice())),
+            Self::MaxForce => md.cpu().max_force(md.forces(), scope.map(|x| x.mask())),
             Self::Atoms => return Ok(Number::Int(scope.map_or(s.ids.len(), |x| x.count) as i128)),
             Self::LastId => {
                 let id = match scope {
                     None => s.ids.last(),
                     Some(x) => x
-                        .mask
+                        .mask()
                         .iter()
                         .rposition(|&keep| keep != 0)
                         .map(|i| &s.ids[i]),
@@ -182,6 +206,28 @@ impl Field {
             },
             Self::Potential => sample()?.potential.ok_or_else(missing)?,
             Self::Total => sample()?.total_energy().ok_or_else(missing)?,
+            Self::HasChain => {
+                return Ok(Number::boolean(
+                    md.sample.is_some_and(|s| s.bath_energy.is_some()),
+                ));
+            }
+            Self::HasVirial => {
+                return Ok(Number::boolean(
+                    md.sample.is_some_and(|s| s.virial.is_some()),
+                ));
+            }
+            Self::Wxx
+            | Self::Wxy
+            | Self::Wxz
+            | Self::Wyx
+            | Self::Wyy
+            | Self::Wyz
+            | Self::Wzx
+            | Self::Wzy
+            | Self::Wzz => {
+                let i = self as usize - Self::Wxx as usize;
+                sample()?.virial.ok_or_else(missing)?[i / 3][i % 3]
+            }
             Self::Pressure => {
                 let t = sample()?;
                 let w = t.virial.ok_or_else(missing)?;
@@ -218,8 +264,9 @@ pub(super) fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Binary {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u32)]
+pub(crate) enum Binary {
     Add,
     Sub,
     Mul,
@@ -306,12 +353,12 @@ impl Binary {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Function {
-    One(fn(f64) -> f64),
-    Two(fn(f64, f64) -> f64),
+    One(u32),
+    Two(u32),
     Abs,
-    Round(fn(f64) -> f64),
+    Round(u32),
     Min,
     Max,
     Id,
@@ -327,31 +374,31 @@ impl Function {
     fn parse(name: &str) -> Result<Self> {
         use Function::*;
         Ok(match name {
-            "sqrt" => One(f64::sqrt),
-            "cbrt" => One(f64::cbrt),
-            "exp" => One(f64::exp),
-            "ln" | "log" => One(f64::ln),
-            "log10" => One(f64::log10),
-            "log2" => One(f64::log2),
-            "sin" => One(f64::sin),
-            "cos" => One(f64::cos),
-            "tan" => One(f64::tan),
-            "asin" => One(f64::asin),
-            "acos" => One(f64::acos),
-            "atan" => One(f64::atan),
-            "sinh" => One(f64::sinh),
-            "cosh" => One(f64::cosh),
-            "tanh" => One(f64::tanh),
+            "sqrt" => One(math::SQRT),
+            "cbrt" => One(math::CBRT),
+            "exp" => One(math::EXP),
+            "ln" | "log" => One(math::LN),
+            "log10" => One(math::LOG10),
+            "log2" => One(math::LOG2),
+            "sin" => One(math::SIN),
+            "cos" => One(math::COS),
+            "tan" => One(math::TAN),
+            "asin" => One(math::ASIN),
+            "acos" => One(math::ACOS),
+            "atan" => One(math::ATAN),
+            "sinh" => One(math::SINH),
+            "cosh" => One(math::COSH),
+            "tanh" => One(math::TANH),
             "abs" => Abs,
-            "floor" => Round(f64::floor),
-            "ceil" => Round(f64::ceil),
-            "round" => Round(f64::round),
-            "trunc" => Round(f64::trunc),
+            "floor" => Round(math::FLOOR),
+            "ceil" => Round(math::CEIL),
+            "round" => Round(math::ROUND),
+            "trunc" => Round(math::TRUNC),
             "min" => Min,
             "max" => Max,
-            "pow" => Two(f64::powf),
-            "atan2" => Two(f64::atan2),
-            "hypot" => Two(f64::hypot),
+            "pow" => Two(math::POWF),
+            "atan2" => Two(math::ATAN2),
+            "hypot" => Two(math::HYPOT),
             "id" => Id,
             "mass" => Mass,
             "x" => Position(0),
@@ -377,8 +424,8 @@ impl Function {
     fn apply(self, x: Number, y: Option<Number>, md: Option<AtomView<'_>>) -> Result<Number> {
         use Function::*;
         match self {
-            One(f) => Number::real(f(x.float())),
-            Two(f) => Number::real(f(x.float(), y.unwrap().float())),
+            One(f) => Number::real(math::evaluate(f, x.float(), 0.)),
+            Two(f) => Number::real(math::evaluate(f, x.float(), y.unwrap().float())),
             Abs => match x {
                 Number::Int(i) => i
                     .checked_abs()
@@ -388,7 +435,7 @@ impl Function {
             },
             Round(f) => match x {
                 Number::Int(_) => Ok(x),
-                Number::Real(r) => Number::real(f(r)),
+                Number::Real(r) => Number::real(math::evaluate(f, r, 0.)),
             },
             Min | Max => {
                 let y = y.unwrap();
@@ -514,6 +561,25 @@ pub(super) struct Expr {
 }
 
 impl Expr {
+    pub fn rust_fields(names: &mut Symbols) -> Result<()> {
+        use Field::*;
+        for (name, f) in [
+            ("has_chain", HasChain),
+            ("has_virial", HasVirial),
+            ("virial_xx", Wxx),
+            ("virial_xy", Wxy),
+            ("virial_xz", Wxz),
+            ("virial_yx", Wyx),
+            ("virial_yy", Wyy),
+            ("virial_yz", Wyz),
+            ("virial_zx", Wzx),
+            ("virial_zy", Wzy),
+            ("virial_zz", Wzz),
+        ] {
+            names.insert(name.into(), Binding::Alias(Self::make(Node::Live(f))?));
+        }
+        Ok(())
+    }
     pub fn need(&self) -> Need {
         self.inputs.trajectory(None)
     }
@@ -758,6 +824,13 @@ impl Expr {
     }
 
     pub fn eval(&self, ctx: &Context<'_>) -> Result<Number> {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = ctx.md.gpu() {
+            if let Node::Literal(n) = *self.node {
+                return Ok(n);
+            }
+            return self.evaluate_device(g, ctx);
+        }
         Ok(match &*self.node {
             Node::Literal(x) => *x,
             Node::Slot(i) => ctx.env.vars[*i],

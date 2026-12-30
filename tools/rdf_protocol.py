@@ -10,7 +10,7 @@ from random import Random
 import subprocess
 from time import perf_counter_ns
 
-from protocol_bench import Protocol, slab
+from protocol_bench import Protocol, cli_args, slab, trial_key
 
 
 def exchange(case, rdf):
@@ -61,12 +61,12 @@ def measure(binary, backend, workers, root, case, interval, checks):
     thermo, xyz, rdf = [root / f for f in ("thermo.txt", "movie.xyz", "rdf.txt")]
     for path in (thermo, xyz, rdf):
         path.unlink(missing_ok=True)
-    cmd = [binary, "--backend", backend, "--workers", str(workers), source.name]
+    cmd = [binary, *cli_args(backend, workers), source.name]
     start = perf_counter_ns()
     state = subprocess.check_output(cmd, cwd=root)
     ns = perf_counter_ns() - start
-    # Compare dynamics with/without RDF as well as across the interleaved builds.
-    key = case.name, backend, workers
+    # Compare dynamics with/without RDF in every interleaved build.
+    key = trial_key(backend, binary, case.name, workers)
     last = state.split()
     assert len(last) == 7 and all(isfinite(float(x)) for x in last)
     assert int(last[0]) == case.steps and int(last[1]) == case.count(case.steps)
@@ -118,7 +118,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new directory for inputs and measurements")
     parser.add_argument("--cpus", required=True, help="comma-separated physical CPU numbers")
     parser.add_argument("--workers", type=int, nargs="+", default=[1, 4, 8])
-    parser.add_argument("--backend", required=True, nargs="+", choices=["portable", "avx512"])
+    parser.add_argument("--backend", required=True, nargs="+", choices=["portable", "avx512", "cuda"])
+    parser.add_argument("--devices", default="0", help="CUDA device ordinal or list, e.g. 0,1")
     parser.add_argument("--cases", nargs="+", choices=["carbon", "sparse", "growth", "stress", "exchange"],
                         default=["carbon", "sparse", "growth"])
     parser.add_argument("--steps", default=1000, type=int)
@@ -132,13 +133,17 @@ def main():
         parser.error("steps must be a positive multiple of 1000 and the interval must divide 500")
     if "exchange" in opt.cases and opt.interval != 5:
         parser.error("exchange samples after each alternating carbon edit, use --interval 5")
-    if min(opt.workers + [opt.repeats]) < 1 or max(opt.workers) > len(cpus) or len(set(cpus)) != len(cpus):
+    cpu_backends = [b for b in opt.backend if b != "cuda"]
+    workers = opt.workers if cpu_backends else [1]
+    if min(workers + [opt.repeats]) < 1 or max(workers) > len(cpus) or len(set(cpus)) != len(cpus):
         parser.error("give each worker a distinct core and request positive counts")
     root = opt.out.resolve()
     root.mkdir(parents=True)
     slab(root / "slab.xyz")
     builds = [p.resolve() / "rusty-md" for p in opt.builds]
-    trials = list(product(opt.cases, opt.backend, opt.workers))
+    trials = list(product(opt.cases, cpu_backends, workers))
+    if "cuda" in opt.backend:
+        trials.extend((case, f"cuda:{opt.devices}", 1) for case in opt.cases)
     variants = list(product((0, opt.interval), range(len(builds))))
     checks = {}
     rng = Random(32717)

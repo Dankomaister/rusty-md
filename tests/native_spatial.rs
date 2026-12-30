@@ -41,7 +41,7 @@ fn gas(system: System, backend: Backend, workers: usize) -> Result<Simulation> {
         },
         Settings {
             backend,
-            workers,
+            workers: common::workers_for(backend, workers),
             ..Settings::default()
         },
     )
@@ -539,6 +539,62 @@ fn insertion_contacts_use_the_shortest_lattice_translation_in_packets_and_tails(
 }
 
 #[test]
+fn last_atom_can_reject_a_proposal_without_changing_later_draws() -> Result<()> {
+    let cell = Cell::new([[64., 0., 0.], [7., 64., 0.], [-5., 4., -64.]])?;
+    let shift = cell.cartesian([1., -2., 1.]);
+    let regions = [
+        Region::block([1.; 3], [5.; 3])?,
+        Region::ellipsoid([3.; 3], [1., 2., 1.5])?.intersect(Region::plane([3.; 3], [1., 0., 0.])?),
+    ];
+    for backend in backends() {
+        for region in &regions {
+            let mut request = Insertion::new("C", region.clone(), 381)?;
+            request.temperature = Some(350.);
+            request.avoid = vec![
+                (Group::dynamic(Selection::All), 0.),
+                (Group::dynamic(Selection::Element("Fe".into())), 0.25),
+                (Group::dynamic(Selection::Element("Xe".into())), 1.),
+            ];
+            let remote = System::new(cell, ["Fe"], vec![[25.; 3]])?;
+            let first = gas(remote, backend, 1)?.insert_in(&request, 7)?;
+            // Only a periodic image of the last row blocks this proposal.
+            // Move that vote through partial and whole warps, then through
+            // repeated sweeps of the same block.
+            let mut target: Vec3 = std::array::from_fn(|i| first.position[i] + shift[i]);
+            target[0] += 0.125;
+            let mut expected = None;
+            for n in [31, 32, 33, 64, 96, 128, 160, 192, 224, 255, 256, 257, 513] {
+                let mut points = (0..n - 1)
+                    .map(|i| [i % 8, i / 8 % 8, i / 64].map(|x| 15. + x as f64))
+                    .collect::<Vec<_>>();
+                points.push(target);
+                let species = std::iter::repeat_n("Ar", n - 1).chain(["Fe"]);
+                let system = System::new(cell, species, points)?;
+                let mut md = gas(system.clone(), backend, 1)?;
+                request.attempts = first.attempts;
+                let failure = md.insert_in(&request, 7).unwrap_err();
+                assert!(failure.to_string().contains("failed to place"), "{failure}");
+                assert_eq!(md.system(), &system);
+                request.attempts = 128;
+                let placed = md.insert_in(&request, 7)?;
+                assert!(placed.attempts > first.attempts);
+                assert_eq!(placed.id, n as i64 + 1);
+                assert_eq!(placed.velocity, first.velocity);
+                assert_eq!(placed.closest[2], None);
+                let distance = closest(&cell, target, placed.position);
+                assert!(distance >= 0.25);
+                for value in &placed.closest[..2] {
+                    close(value.unwrap(), distance, 1e-14, 1e-14);
+                }
+                let actual = (placed.attempts, placed.position);
+                assert_eq!(*expected.get_or_insert(actual), actual, "{backend:?} n={n}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn skew_prism_uses_closed_determinant_faces_in_packets_and_tails() -> Result<()> {
     let cubic = Cell::orthorhombic([60.; 3])?;
     let edges = [[4.2, 3.9, 6.1], [4.2, 3.97, 6.1], [5.4, -1.4, -1.6]];
@@ -703,6 +759,16 @@ fn repeated_thin_solid_counts_both_rounded_placement_endpoints() -> Result<()> {
     for x in [-32768_f64, 32768.] {
         let r = Region::block([x, 1., 1.], [x.next_up(), 2., 2.])?.periodic()?;
         // Rounding produces either endpoint. Both have exactly one preimage.
+        for backend in backends() {
+            let mut md = gas(System::new(cell, ["Ar"], vec![[8.; 3]])?, backend, 1)?;
+            let mut ins = Insertion::new("Ar", r.clone(), 31 ^ 0x504f534954494f4e)?;
+            ins.attempts = 1;
+            for draw in 0..64 {
+                let placed = md.insert_in(&ins, draw)?;
+                assert_eq!(placed.position, r.sample(&cell, 31, draw, 1)?);
+                md.delete(placed.id)?;
+            }
+        }
         for draw in 0..64 {
             let p = r.sample(&cell, 31, draw, 1)?;
             assert!(r.contains(p, &cell)?);
@@ -737,6 +803,254 @@ fn periodic_derived_boxes_enclose_faces_between_representable_coordinates() -> R
                 p <= edge,
                 "{repeated:?} {p:?}"
             );
+            let group = Group::dynamic(Selection::Inside(repeated.clone().into()));
+            for backend in backends() {
+                let md = gas(System::new(cell, ["Ar"], vec![[p, 1., 1.]])?, backend, 1)?;
+                assert_eq!(
+                    group.count(md.spatial()?)?,
+                    usize::from(p <= edge),
+                    "{backend:?} {repeated:?} {p:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bounded_plane_compositions_resolve_on_the_selected_backend() -> Result<()> {
+    let c = Cell::orthorhombic([8.; 3])?;
+    let simplex = Region::plane([0.; 3], [1., 0., 0.])?
+        .intersect(Region::plane([0.; 3], [0., 1., 0.])?)
+        .intersect(Region::plane([0.; 3], [0., 0., 1.])?)
+        .intersect(Region::plane([1., 0., 0.], [-1.; 3])?);
+    let slab = |axis: usize, start: f64| -> Result<_> {
+        let mut n = [0.; 3];
+        n[axis] = 1.;
+        Ok(Region::plane([start; 3], n)?.difference(Region::plane([start + 1.; 3], n)?))
+    };
+    let cubes = slab(0, 0.)?
+        .union(slab(0, 2.)?)
+        .intersect(slab(1, 0.)?.union(slab(1, 2.)?))
+        .intersect(slab(2, 0.)?);
+    for backend in backends() {
+        let system = System::new(
+            c,
+            ["Ar"; 3],
+            vec![[0.25, 0.25, 0.5], [8., 0.5, 0.25], [2.5, 2.5, 0.25]],
+        )?;
+        let mut md = gas(system.clone(), backend, 3)?;
+        let stats = md.statistics();
+        let mut hits = [0; 4];
+        let mut sum = 0.;
+        for (r, expected) in [(&simplex, 2), (&cubes, 3)] {
+            let periodic = Group::dynamic(Selection::Inside(r.clone().periodic()?.into()));
+            assert_eq!(periodic.count(md.spatial()?)?, expected);
+            let shape = r.clone().into();
+            for draw in 0..4096 {
+                let p = md.sample_region(&shape, 17, draw, 200)?;
+                assert_eq!(p, r.sample(&c, 17, draw, 200)?);
+                if expected == 2 {
+                    assert!(p.into_iter().all(|x| x >= 0.) && p.iter().sum::<f64>() <= 1.);
+                    sum += p[0];
+                } else {
+                    assert!(
+                        p.into_iter()
+                            .all(|x| (0. ..1.).contains(&x) || (2. ..3.).contains(&x))
+                    );
+                    assert!(p[2] < 1.);
+                    hits[usize::from(p[0] >= 2.) + 2 * usize::from(p[1] >= 2.)] += 1;
+                }
+            }
+        }
+        assert!((sum / 4096. - 0.25).abs() < 0.02);
+        assert!(
+            hits.into_iter().all(|n: i32| (n - 1024).abs() < 130),
+            "{hits:?}"
+        );
+        assert_eq!(md.statistics(), stats);
+        assert_eq!(md.system(), &system);
+    }
+    Ok(())
+}
+
+#[test]
+fn tilted_planes_keep_translated_vertices_in_the_periodic_search() -> Result<()> {
+    // The boundary lines are x = 1 + 1.1 |y - y0| and x = 3 - 1.1 |y - y0|.
+    // Every tested point has just one possible image. Check both inequalities
+    // with integer products, without projecting or inverting the planes.
+    let units = |x: f64| (x * (1_u64 << 53) as f64) as i128;
+    for y in [16777216., -16777216., 2_f64.powi(40), -2_f64.powi(40)] {
+        let o = [1., y, 1.];
+        let far = [3., y, 1.];
+        let face = |p, x, a| Region::plane(p, [x, a, 0.]);
+        let base = face(o, 1., 1.1)?
+            .intersect(face(o, 1., -1.1)?)
+            .intersect(face(far, -1., 1.1)?)
+            .intersect(face(far, -1., -1.1)?)
+            .intersect(Region::plane(o, [0., 0., 1.])?)
+            .intersect(Region::plane([1., y, 2.], [0., 0., -1.])?);
+        let repeated = base.clone().periodic()?;
+        let g = Group::dynamic(Selection::Inside(repeated.clone().into()));
+        for cell in [
+            Cell::orthorhombic([16.; 3])?,
+            Cell::new([[16., 3., 0.], [0., 16., 0.], [0., 2., 16.]])?,
+            Cell::new([[16., 3., 0.], [0., 16., 0.], [0., 2., -16.]])?,
+        ] {
+            for shift in [[0.; 3], cell.cartesian([1., -1., 2.])] {
+                let mut points = Vec::new();
+                for x in [1., 3.] {
+                    let p = x + shift[0];
+                    let q = y + shift[1];
+                    for j in [q.next_down(), q, q.next_up()] {
+                        for i in [p.next_down(), p, p.next_up()] {
+                            points.push([i, j, x * 0.5 + 0.5 + shift[2]]);
+                        }
+                    }
+                }
+                points.swap(4, 16);
+                points.swap(13, 17);
+                let mut ids = Vec::new();
+                for (i, p) in points.iter().enumerate() {
+                    let x = units(p[0]) - units(shift[0]);
+                    let dy = (units(p[1]) - units(shift[1]) - units(y)).abs();
+                    let expected =
+                        (x - units(1.)).min(units(3.) - x) * units(1.) >= dy * units(1.1);
+                    if expected {
+                        ids.push(i as i64 + 1);
+                    }
+                    if shift == [0.; 3] {
+                        assert_eq!(base.contains(*p, &cell)?, expected);
+                    }
+                    assert_eq!(repeated.contains(*p, &cell)?, expected, "{p:?} {shift:?}");
+                }
+                let s = System::new(cell, ["Ar"; 18], points)?;
+                for backend in backends() {
+                    let md = gas(s.clone(), backend, 1)?;
+                    assert_eq!(g.ids(md.spatial()?)?, ids, "{backend:?} {y} {shift:?}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn oblique_clips_keep_their_volume_with_extreme_normal_scales() -> Result<()> {
+    // All three weights of both elimination rounds matter. Products of
+    // four normals can overflow or underflow while the region is unchanged.
+    let c = Cell::new([[32., 0., 0.], [3., 32., 0.], [-5., 4., -32.]])?;
+    let normals = [[8, 3, -2], [-1, 8, 2], [2, -3, 8]];
+    for y in [2_f64.powi(35), -2_f64.powi(35)] {
+        let low = [4., y, 8.];
+        let high = low.map(|x| x + 2.);
+        let inside = |p: Vec3| {
+            let unit = |x: f64| (x * (1_u64 << 53) as f64) as i128;
+            normals.iter().all(|n| {
+                let height = |q: Vec3| {
+                    (0..3)
+                        .map(|k| n[k] * (unit(q[k]) - unit(low[k])))
+                        .sum::<i128>()
+                };
+                (0..=height(high)).contains(&height(p))
+            })
+        };
+        let mut points = vec![
+            low.map(|x| x + 1.),
+            low.map(|x| x - 1.),
+            high.map(|x| x + 1.),
+        ];
+        for point in [low, high] {
+            for k in 0..3 {
+                for x in [point[k].next_down(), point[k].next_up()] {
+                    let mut p = point;
+                    p[k] = x;
+                    points.push(p);
+                }
+            }
+            points.push(point);
+        }
+        let ids: Vec<_> = points
+            .iter()
+            .enumerate()
+            .filter(|&(_, p)| inside(*p))
+            .map(|(i, _)| i as i64 + 1)
+            .collect();
+        let sys = System::new(c, ["Ar"; 17], points)?;
+        for power in [-450, 0, 450] {
+            let slab = |n: [i128; 3]| -> Result<_> {
+                let w = n.map(|x| x as f64 * 2_f64.powi(power));
+                Ok(Region::plane(low, w)?.intersect(Region::plane(high, w.map(|x| -x))?))
+            };
+            let r = slab(normals[0])?
+                .intersect(slab(normals[1])?)
+                .intersect(slab(normals[2])?);
+            let g = Group::dynamic(Selection::Inside(r.clone().periodic()?.into()));
+            let geometry = r.clone().into();
+            for backend in backends() {
+                let mut md = gas(sys.clone(), backend, 1)?;
+                assert_eq!(g.ids(md.spatial()?)?, ids, "{backend:?} {power}");
+                for draw in 0..8 {
+                    let p = md.sample_region(&geometry, 29, draw, 256)?;
+                    assert_eq!(p, r.sample(&c, 29, draw, 256)?);
+                    assert!(inside(p), "{backend:?} {power} {p:?}");
+                }
+                let spec = Insertion::new("C", r.clone(), 31)?;
+                assert!(inside(md.insert_in(&spec, 17)?.position));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn live_projection_tracks_changes_and_does_not_cache_failed_resolution() -> Result<()> {
+    let c = Cell::new([[64., 0., 0.], [61., 64., 0.], [-60., -51., -64.]])?;
+    let shift = c.cartesian([3., -2., 1.]);
+    let y = 2_f64.powi(35);
+    let points = (0..9)
+        .map(|i| [4. + i as f64 + shift[0], y + shift[1], 8. + shift[2]])
+        .collect();
+    let sys = System::new(c, ["Ar"; 9], points)?;
+    for backend in backends() {
+        let mut md = gas(sys.clone(), backend, 1)?;
+        let plane = |x: usize, t: f64, z: usize, [a, b, d]: Vec3| {
+            md.geometry_expression(
+                &format!("plane point ({x} + step % 7) {t} {z} A normal {a} {b} {d}"),
+                &[],
+            )
+        };
+        let slab = |n: Vec3| -> Result<_> {
+            Ok(plane(4, y, 8, n)?.intersect(plane(6, y + 2., 10, n.map(|x| -x))?))
+        };
+        let r = slab([1.3, 0.12, -0.3])?
+            .intersect(slab([-0.3, 1.1, 0.42])?)
+            .intersect(slab([0.25, -0.2, 1.3])?);
+        let g = Group::dynamic(Selection::Inside(r.clone().periodic()?));
+        let clip = md.geometry_expression("plane point 0 0 0 A normal 1 1 0", &[])?;
+        // Fixed CPU operands can fail at construction. A device program
+        // diagnoses the same unbounded intersection at first use.
+        let invalid = clip
+            .clone()
+            .intersect(clip)
+            .periodic()
+            .map(|r| Group::dynamic(Selection::Inside(r)));
+        for step in 0..15 {
+            // At y=y0 and z=8 the first two lower faces point in opposite
+            // x directions. Only their common vertex is in the region.
+            let expected = 1 + step % 7;
+            let ids = g.ids(md.spatial()?)?;
+            assert_eq!(ids, [expected], "{backend:?} at {step}");
+            let err = match &invalid {
+                Ok(group) => group.count(md.spatial()?).unwrap_err(),
+                Err(e) => e.clone(),
+            };
+            assert!(err.to_string().contains("bounded region"), "{err}");
+            let draw = md.sample_region(&r, 173, step as u64, 256)?;
+            let again = md.sample_region(&r, 173, step as u64, 256)?;
+            assert_eq!(draw, again);
+            assert_eq!(g.ids(md.spatial()?)?, ids);
+            md.advance(1)?;
         }
     }
     Ok(())

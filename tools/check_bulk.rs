@@ -2,7 +2,8 @@
 //! Independent velocity starts are the replication units. Repeated samples
 //! from a trajectory are correlated, especially for strong chain coupling.
 //! Set RMD_BULK_CONFIRM=1 to run 64 more starts with separate seeds.
-use rusty_md::{Backend, Cell, Ensemble, KB, Potential, Sampling, Settings, Simulation, System};
+mod validation_backend;
+use rusty_md::{Backend, Cell, Ensemble, KB, Potential, Sampling, Settings, System};
 
 const TARGET: f64 = 300.;
 const N: usize = 3000;
@@ -39,7 +40,7 @@ fn lattice() -> rusty_md::Result<System> {
         [2.95, 0., 2.95],
         [2.95, 2.95, 0.],
     ];
-    System::new(cell, ["Ar"; 4], points)?.replicate([15, 10, 5])
+    System::new(cell, ["Ar"; 4], points)
 }
 
 fn measure(
@@ -48,9 +49,7 @@ fn measure(
     stochastic: bool,
     replica: usize,
 ) -> rusty_md::Result<[f64; 7]> {
-    let mut system = lattice()?;
-    assert_eq!(system.positions.len(), N);
-    system.thermalize(75., 4815 + replica as u64)?;
+    let system = lattice()?;
     let ensemble = if stochastic {
         Ensemble::Svr {
             temperature: TARGET,
@@ -75,7 +74,14 @@ fn measure(
         ensemble,
         ..Settings::default()
     };
-    let mut md = Simulation::new(system, potential, settings)?;
+    let mut md = validation_backend::start(
+        system,
+        potential,
+        settings,
+        Some([15, 10, 5]),
+        Some((75., 4815 + replica as u64)),
+    )?;
+    assert_eq!(md.system().positions.len(), N);
     md.advance(20_000)?;
     let mut sums = [0.; 7];
     let mut count = 0;
@@ -106,10 +112,7 @@ fn main() -> rusty_md::Result<()> {
     let expected = POINTS.map(probability);
     println!("Canonical width {width:.6} K and CDF {expected:.8?}");
     let mut passed = true;
-    for backend in [Backend::Portable, Backend::Avx512] {
-        if !backend.is_available() {
-            continue;
-        }
+    for backend in validation_backend::backends() {
         for (tau, stochastic) in [(10., false), (100., false), (100., true)] {
             let method = if stochastic { "SVR" } else { "NHC" };
             let mut rows = vec![[0.; 7]; starts];

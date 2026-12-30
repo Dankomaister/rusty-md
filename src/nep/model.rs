@@ -55,6 +55,11 @@ impl std::fmt::Debug for Nep4 {
     }
 }
 impl Nep4 {
+    #[cfg(feature = "cuda")]
+    pub(crate) fn parameters(&self) -> &[f64] {
+        &self.0.weights
+    }
+
     /// Load a UTF-8 NEP file. Model neighbor counts are only hints.
     pub fn read(path: impl AsRef<Path>) -> Result<Self> {
         std::fs::read_to_string(path)?.parse()

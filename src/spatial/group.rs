@@ -1,6 +1,6 @@
 use super::{Geometry, Resolve, Revision, SpatialState};
 use crate::geometry::{add, dot, mul, sub};
-use crate::simulation::Cpu;
+use crate::simulation::{Cpu, Need};
 use crate::{
     AtomId, Error, KB, MASS_VELOCITY_TO_EV, Result, System, Vec3, exact, invalid, positive,
 };
@@ -133,9 +133,15 @@ struct Membership {
     rule: Rule,
     population_only: bool,
     cache: Mutex<Cache>,
+    #[cfg(feature = "cuda")]
+    device: Mutex<Option<crate::cuda::Prepared>>,
 }
 
 enum Rule {
+    #[cfg(feature = "cuda")]
+    Device(crate::cuda::Formula),
+    #[cfg(feature = "cuda")]
+    Snapshot(Arc<crate::cuda::Snapshot>),
     Selection(Selection),
     Live(Box<Resolve<Selection>>),
 }
@@ -143,11 +149,43 @@ enum Rule {
 /// A shareable selection, memoized across consumers at unchanged inputs.
 /// Static groups are represented by captured IDs, never row indices.
 #[derive(Clone)]
-pub struct Group(Arc<Membership>);
+pub struct Group(Arc<Membership>, pub(crate) Need);
 
 impl std::fmt::Debug for Group {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Group").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Group {
+    pub(crate) fn device(program: crate::cuda::Formula) -> Self {
+        Self(
+            Arc::new(Membership {
+                rule: Rule::Device(program),
+                population_only: false,
+                cache: Mutex::default(),
+                device: Mutex::default(),
+            }),
+            Need::Forces,
+        )
+    }
+    pub(crate) fn identity(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+    pub(crate) fn device_cache(&self) -> std::sync::MutexGuard<'_, Option<crate::cuda::Prepared>> {
+        self.0.device.lock().unwrap()
+    }
+    pub(crate) fn compile(&self, b: &mut crate::cuda::Builder<'_>) -> Result<usize> {
+        let _guard = super::Visit::enter(self.identity())?;
+        match &self.0.rule {
+            Rule::Selection(s) => b.selection(s),
+            Rule::Snapshot(s) => b.snapshot(s),
+            Rule::Device(x) => x.lower(b),
+            Rule::Live(_) => {
+                invalid("CUDA cannot execute a host group closure. Use a device expression")
+            }
+        }
     }
 }
 
@@ -156,6 +194,12 @@ impl Group {
     /// after an edit. Coordinates and forces can change every step.
     pub fn dynamic(mut selection: Selection) -> Self {
         use Selection::*;
+        let need = match &selection {
+            Inside(g) => g.1,
+            Group(g) | Not(g) | Within(_, g) => g.1,
+            And(a, b) | Or(a, b) => a.1.max(b.1),
+            _ => Need::Forces,
+        };
         let population_only = match &mut selection {
             Ids(ids) => {
                 ids.sort_unstable();
@@ -167,33 +211,59 @@ impl Group {
             And(a, b) | Or(a, b) => a.0.population_only && b.0.population_only,
             _ => false,
         };
-        Self(Arc::new(Membership {
-            rule: Rule::Selection(selection),
-            population_only,
-            cache: Mutex::default(),
-        }))
+        Self(
+            Arc::new(Membership {
+                rule: Rule::Selection(selection),
+                population_only,
+                cache: Mutex::default(),
+                #[cfg(feature = "cuda")]
+                device: Mutex::default(),
+            }),
+            need,
+        )
     }
 
     /// Evaluate a changing numeric threshold or ID at the point of use.
     pub fn live(f: impl Fn(SpatialState<'_>) -> Result<Selection> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(Membership {
-            rule: Rule::Live(Box::new(f)),
-            population_only: false,
-            cache: Mutex::default(),
-        }))
+        Self(
+            Arc::new(Membership {
+                rule: Rule::Live(Box::new(f)),
+                population_only: false,
+                cache: Mutex::default(),
+                #[cfg(feature = "cuda")]
+                device: Mutex::default(),
+            }),
+            Need::Forces,
+        )
     }
 
     /// Freeze matching IDs at this boundary. Subsequent insertions cannot
     /// join the group, even after a deletion or a change in atom order.
     pub fn capture(&self, state: SpatialState<'_>) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = state.device() {
+            return Ok(Self(
+                Arc::new(Membership {
+                    rule: Rule::Snapshot(g.capture(self)?),
+                    population_only: true,
+                    cache: Mutex::default(),
+                    device: Mutex::default(),
+                }),
+                Need::Forces,
+            ));
+        }
         Ok(Self::dynamic(Selection::Ids(self.ids(state)?)))
     }
 
     /// Current selected IDs in resident atom order.
     pub fn ids(&self, state: SpatialState<'_>) -> Result<Vec<AtomId>> {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = state.device() {
+            return g.ids(self);
+        }
         let mask = self.mask(state)?;
         Ok(state
-            .system
+            .system()
             .ids
             .iter()
             .zip(mask.iter())
@@ -214,8 +284,12 @@ impl Group {
             // a partial mask visible under the previous revision.
             cache.revision = None;
             let mask = Arc::make_mut(&mut cache.mask);
-            mask.resize(state.system.ids.len(), 0);
+            mask.resize(state.system().ids.len(), 0);
             match &self.0.rule {
+                #[cfg(feature = "cuda")]
+                Rule::Snapshot(_) | Rule::Device(_) => {
+                    return invalid("group belongs to a CUDA device");
+                }
                 Rule::Selection(s) => s.select(state, mask)?,
                 Rule::Live(f) => {
                     let mut rule = f(state)?;
@@ -236,11 +310,19 @@ impl Group {
     }
 
     pub(crate) fn mask(&self, state: SpatialState<'_>) -> Result<Mask> {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = state.device() {
+            return g.group_mask(self);
+        }
         Ok(self.members(state)?.mask.clone())
     }
 
     /// Number of current members, zero for an empty selection.
     pub fn count(&self, state: SpatialState<'_>) -> Result<usize> {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = state.device() {
+            return Ok(g.summary(self, crate::cuda::GroupField::Count)?.n);
+        }
         Ok(self.members(state)?.count)
     }
 
@@ -248,6 +330,17 @@ impl Group {
     /// must be strictly less than half a cell, so no spanning cluster
     /// or half-cell tie is silently assigned a center.
     pub fn moments(&self, state: SpatialState<'_>) -> Result<MassMoments> {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = state.device() {
+            return {
+                let s = g.summary(self, crate::cuda::GroupField::Moments)?;
+                Ok(MassMoments {
+                    mass: s.mass,
+                    center: s.center,
+                    radius: s.radius,
+                })
+            };
+        }
         let mut cache = self.members(state)?;
         let mut key = state.revision;
         if self.0.population_only {
@@ -263,7 +356,7 @@ impl Group {
             i
         } else {
             let i = state
-                .system
+                .system()
                 .ids
                 .iter()
                 .enumerate()
@@ -273,31 +366,46 @@ impl Group {
                 .ok_or_else(|| {
                     Error("center of mass or gyration requested for an empty group".into())
                 })?;
-            let anchor = (i, 4. * state.system.cell.image_bounds([0.; 3]).1);
+            let anchor = (i, 4. * state.system().cell.image_bounds([0.; 3]).1);
             cache.anchor = Some(anchor);
             anchor
         };
         let moments =
-            accumulate::<false>(state, &cache.mask, state.system.positions[first], error)?;
+            accumulate::<false>(state, &cache.mask, state.system().positions[first], error)?;
         cache.moments = Some((key, moments));
         Ok(moments)
     }
 
     /// Translational kinetic energy in eV, including center-of-mass motion.
     pub fn kinetic(&self, state: SpatialState<'_>) -> Result<f64> {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = state.device() {
+            return Ok(g.summary(self, crate::cuda::GroupField::Kinetic)?.kinetic);
+        }
         let mut cache = self.members(state)?;
         if let Some((key, k)) = cache.kinetic
             && key == state.revision
         {
             return Ok(k);
         }
-        let k = state.cpu.kinetic(state.system, &cache.mask);
+        let k = state.cpu().kinetic(state.system(), &cache.mask);
         cache.kinetic = Some((state.revision, k));
         Ok(k)
     }
 
     /// Kinetic temperature with three degrees of freedom per member.
     pub fn temperature(&self, state: SpatialState<'_>) -> Result<f64> {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = state.device() {
+            return {
+                let s = g.summary(self, crate::cuda::GroupField::Temperature)?;
+                if s.n == 0 {
+                    invalid("temperature requested for an empty group")
+                } else {
+                    Ok(s.temperature)
+                }
+            };
+        }
         let n = self.count(state)?;
         if n == 0 {
             return invalid("temperature requested for an empty group");
@@ -309,7 +417,7 @@ impl Group {
 impl Selection {
     fn select(&self, state: SpatialState<'_>, out: &mut [u8]) -> Result<()> {
         use Selection::*;
-        let s = state.system;
+        let s = state.system();
         match self {
             All => out.fill(1),
             Element(name) => {
@@ -318,7 +426,7 @@ impl Selection {
                 }
             }
             Id(op, value) => {
-                let start = match state.cpu {
+                let start = match state.cpu() {
                     Cpu::Portable => 0,
                     #[cfg(target_arch = "x86_64")]
                     Cpu::Wide(token) => {
@@ -352,7 +460,7 @@ impl Selection {
                 {
                     return invalid("invalid property comparison or axis");
                 }
-                let start = match state.cpu {
+                let start = match state.cpu() {
                     Cpu::Portable => 0,
                     #[cfg(target_arch = "x86_64")]
                     Cpu::Wide(token) => {
@@ -365,7 +473,7 @@ impl Selection {
                 let out = &mut out[start..];
                 let t = *threshold;
                 let v = s.velocities[start..].iter();
-                let f = state.forces[start..].iter();
+                let f = state.forces()[start..].iter();
                 let masses = s.masses[start..].iter().copied();
                 let norm = |&x: &Vec3| dot(x, x).sqrt();
                 match *prop {
@@ -492,7 +600,7 @@ fn accumulate<const PRECISE: bool>(
     origin: Vec3,
     error: f64,
 ) -> Result<MassMoments> {
-    let s = state.system;
+    let s = state.system();
     let anchor = Anchor {
         origin,
         grid: Default::default(),
@@ -504,7 +612,7 @@ fn accumulate<const PRECISE: bool>(
             offset(s, &anchor, p)
         }
     };
-    let mut sums = match state.cpu {
+    let mut sums = match state.cpu() {
         _ if PRECISE => Sums::default(),
         Cpu::Portable => Sums::default(),
         #[cfg(target_arch = "x86_64")]
@@ -539,7 +647,7 @@ fn accumulate<const PRECISE: bool>(
     }
     let mass: f64 = sums.mass.into_iter().sum();
     let mean = mul(sums.first.map(|x| x.into_iter().sum()), mass.recip());
-    let mut variance = match state.cpu {
+    let mut variance = match state.cpu() {
         _ if PRECISE => [0.; 8],
         Cpu::Portable => [0.; 8],
         #[cfg(target_arch = "x86_64")]

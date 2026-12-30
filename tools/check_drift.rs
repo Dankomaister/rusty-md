@@ -1,7 +1,8 @@
 //! NVE or four-link NHC timestep refinement from Maxwell velocities or a stored state.
 //! The base step defaults to 1 fs. --near-jump always refines in NVE.
 //! Compile with rustc as described in docs/VALIDATION.md.
-use rusty_md::{Backend, Ensemble, Nep4, Sample, Sampling, Settings, Simulation, System};
+mod validation_backend;
+use rusty_md::{Ensemble, Nep4, Sample, Sampling, Settings, Simulation, System};
 use std::path::Path;
 
 // Locate one coarse integration event in physical time. Rebuild the
@@ -87,12 +88,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let folder = Path::new(directory);
     let model = Nep4::read(folder.join("nep.txt"))?;
-    let system = if let Some(path) = initial.strip_prefix("xyz:") {
-        System::read_xyz(path)?
+    let (system, thermal) = if let Some(path) = initial.strip_prefix("xyz:") {
+        (System::read_xyz(path)?, None)
     } else {
-        let mut gas = System::read_xyz(folder.join("model.xyz"))?;
-        gas.thermalize(initial.parse()?, 4815)?;
-        gas
+        (
+            System::read_xyz(folder.join("model.xyz"))?,
+            Some((initial.parse()?, 4815)),
+        )
     };
     let n = system.positions.len() as f64;
     let base_steps: u64 = duration.parse()?;
@@ -104,19 +106,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !fs.is_finite() || fs <= 0. || longest.is_none_or(|steps| steps == u64::MAX) {
         return Err("invalid duration or subdivision count".into());
     }
-    for backend in [Backend::Portable, Backend::Avx512] {
-        if !backend.is_available() {
-            continue;
-        }
+    for backend in validation_backend::backends() {
         let mut settings = Settings {
             backend,
+            workers: validation_backend::workers(backend, defaults.workers),
             ..defaults
         };
         // A restart holds only positions and velocities. When the search
         // used the extended energy, isolate the atomic motion for refinement.
         let restart;
         let initial = if let Some(search) = search {
-            restart = near_jump(&system, &model, settings, search)?;
+            let seeded =
+                validation_backend::start(system.clone(), model.clone(), settings, None, thermal)?;
+            restart = near_jump(seeded.system(), &model, settings, search)?;
             settings.ensemble = Ensemble::Nve;
             &restart
         } else {
@@ -126,8 +128,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let split = 1_u64 << level;
             let steps = base_steps * split;
             let dt = settings.dt / split as f64;
-            let mut md =
-                Simulation::new(initial.clone(), model.clone(), Settings { dt, ..settings })?;
+            let mut md = validation_backend::start(
+                initial.clone(),
+                model.clone(),
+                Settings { dt, ..settings },
+                None,
+                if search.is_some() { None } else { thermal },
+            )?;
             let initial_sample = md.sample().unwrap();
             let start = hamiltonian(&initial_sample, settings.ensemble);
             let mut peak_temp = initial_sample.temperature;

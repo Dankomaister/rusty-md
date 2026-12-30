@@ -66,6 +66,20 @@ pub(crate) const SIN: [f64; 19] = coefficients(FRAC_PI_2, [0., 1., 0., -1.]);
 /// at 1/2. Evaluate two independent chains in x⁴ for each function.
 #[inline]
 pub(crate) fn cutoff(t: f64) -> (f64, f64) {
+    cutoff_variant::<false>(t)
+}
+
+/// Select explicit binary64 fused products for the device polynomials
+/// and chain updates. Retain the original operation order on the host.
+/// No global contraction flag affects geometric predicates.
+#[inline(always)]
+pub(crate) fn multiply_add<const FUSED: bool>(a: f64, b: f64, c: f64) -> f64 {
+    if FUSED { a.mul_add(b, c) } else { a * b + c }
+}
+
+#[inline]
+pub(crate) fn cutoff_variant<const FUSED: bool>(t: f64) -> (f64, f64) {
+    let mad = multiply_add::<FUSED>;
     let x = PI * (t - 0.5);
     let x2 = x * x;
     let x4 = x2 * x2;
@@ -73,10 +87,10 @@ pub(crate) fn cutoff(t: f64) -> (f64, f64) {
         let mut even = coeff[16];
         let mut odd = coeff[14];
         for k in (0..3).rev() {
-            even = even * x4 + coeff[4 * k + 4];
-            odd = odd * x4 + coeff[4 * k + 2];
+            even = mad(even, x4, coeff[4 * k + 4]);
+            odd = mad(odd, x4, coeff[4 * k + 2]);
         }
-        x4 * even + (x2 * odd + coeff[0])
+        mad(x4, even, mad(x2, odd, coeff[0]))
     };
     let c = eval(&COS);
     let s = eval(&SIN[1..]);
@@ -160,15 +174,20 @@ mod tests {
     }
     #[test]
     fn scalar_cutoff_accuracy() {
-        let mut worst = [0.0_f64; 2];
-        for i in 0..=1_000_000 {
-            let t = f64::from(i) / 1e6;
-            let (s, c) = (PI * t).sin_cos();
-            let (v, dv) = cutoff(t);
-            worst[0] = worst[0].max((v - 0.5 * (1. + c)).abs());
-            worst[1] = worst[1].max((dv + FRAC_PI_2 * s).abs());
+        for (fused, function) in [
+            (false, cutoff as fn(f64) -> (f64, f64)),
+            (true, cutoff_variant::<true>),
+        ] {
+            let mut worst = [0.0_f64; 2];
+            for i in 0..=1_000_000 {
+                let t = f64::from(i) / 1e6;
+                let (s, c) = (PI * t).sin_cos();
+                let (v, dv) = function(t);
+                worst[0] = worst[0].max((v - 0.5 * (1. + c)).abs());
+                worst[1] = worst[1].max((dv + FRAC_PI_2 * s).abs());
+            }
+            eprintln!("scalar cutoff fused={fused} max absolute errors {worst:?}");
+            assert!(worst[0] < 6e-16 && worst[1] < 2e-15);
         }
-        eprintln!("scalar cutoff max absolute errors {worst:?}");
-        assert!(worst[0] < 6e-16 && worst[1] < 2e-15);
     }
 }

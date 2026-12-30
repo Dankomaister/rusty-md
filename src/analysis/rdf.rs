@@ -71,12 +71,12 @@ impl Grid {
         self.list.rebuild(
             &mut self.builder,
             team,
-            &state.system.cell,
-            &state.system.positions,
+            &state.system().cell,
+            &state.system().positions,
             &Radius {
                 cutoff,
                 #[cfg(target_arch = "x86_64")]
-                cpu: state.cpu,
+                cpu: state.cpu(),
             },
             0.,
         )
@@ -149,7 +149,7 @@ impl Histogram {
         minimum: f64,
         mask: Option<&[u8]>,
     ) -> Result<()> {
-        let system = state.system;
+        let system = state.system();
         let n = system.ids.len();
         if n < 2 {
             return invalid("RDF needs at least two atoms");
@@ -186,7 +186,7 @@ impl Histogram {
             shells,
             bins,
         };
-        let cpu = state.cpu;
+        let cpu = state.cpu();
         let real = list.owners.len() == n;
         // A directed list contributes only neighbors with greater owner
         // indices. Pair ranges from opposite ends to share the early rows
@@ -370,7 +370,7 @@ impl Histogram {
         mask: Option<&[u8]>,
     ) -> Result<()> {
         use crate::geometry::INVERSE_PAD;
-        let s = state.system;
+        let s = state.system();
         let h = s.cell.vectors();
         let cutoff = self.cutoff;
         let bins = self.bins;
@@ -410,7 +410,7 @@ impl Histogram {
             shells,
             bins,
         };
-        let cpu = state.cpu;
+        let cpu = state.cpu();
         let pairs = |i: usize| i as u64 * i.saturating_sub(1) as u64 / 2;
         Self::accumulate(
             &mut self.parts,

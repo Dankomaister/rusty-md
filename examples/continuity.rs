@@ -3,21 +3,22 @@
 //! Uses the 1 fs timing convention. Assess convergence for production use.
 mod support;
 use rusty_md::{
-    Ensemble, KB, MASS_VELOCITY_TO_EV, Nep4, Potential, Sampling, Settings, Simulation, System,
+    Ensemble, Initialization, KB, MASS_VELOCITY_TO_EV, Nep4, Potential, Sampling, Simulation,
+    SimulationSpec, System,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     let backend = support::backend(&mut args)?;
     let case = args.next().unwrap_or_else(|| "lj".into());
     let steps: u64 = args.next().map(|s| s.parse()).transpose()?.unwrap_or(5000);
     let workers = args.next().map(|s| s.parse()).transpose()?.unwrap_or(1);
     if steps < 400 || args.next().is_some() {
-        return Err("usage: continuity --backend portable|avx512 [lj|NEP_DIRECTORY] [STEPS >= 400] [WORKERS]".into());
+        return Err("usage: continuity --backend portable|avx512|cuda [--devices IDS] [lj|NEP_DIRECTORY] [STEPS >= 400] [WORKERS]".into());
     }
-    let (mut system, potential, temperature) = if case == "lj" {
+    let (system, potential, temperature) = if case == "lj" {
         (
             System::read_xyz("tests/fixtures/synthetic/models/orthorhombic/Ar_500.xyz")?,
             Potential::LennardJones {
@@ -35,26 +36,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             300.,
         )
     };
-    system.thermalize(temperature, 4815)?;
-    let settings = Settings {
-        backend,
-        workers,
+    let spec = SimulationSpec {
+        system,
+        potential,
         dt: 1.,
         skin: 0.6,
-        sampling: Sampling::Energy(100),
         ensemble: Ensemble::Svr {
             temperature,
             tau: 100.,
             seed: 507,
         },
     };
-    let prepare = || Simulation::new(system.clone(), potential.clone(), settings);
+    let prepare = || {
+        spec.clone().start_with(
+            backend,
+            workers,
+            Sampling::Energy(100),
+            Initialization {
+                repeats: None,
+                thermal: Some((temperature, 4815)),
+            },
+        )
+    };
+    let system = &spec.system;
     let mut whole = prepare()?;
     let mut samples = Vec::new();
     whole.advance(50)?;
     let builds = whole.statistics().neighbor_builds;
-    whole.run(steps, |f| samples.push(f.sample))?;
+    whole.run_samples(steps, |sample| samples.push(sample))?;
 
+    // The validation replay requests complete frames so the example can
+    // independently check kinetic energy and per-species statistics.
     let mut replay = prepare()?;
     let mut expected = samples.iter();
     let mut error = 0f64;
@@ -99,7 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{case} {backend:?} {steps} steps, {} builds, {} entries, final K {:.12} eV",
         stats.neighbor_builds - builds,
         stats.buffered_entries,
-        whole.system().kinetic_energy()
+        whole.kinetic_energy()?
     );
     println!(
         "  {count} samples in second half, T {mean:.5} K, SD {sd:.5} K, max |ΔK| {error:.3e} eV"

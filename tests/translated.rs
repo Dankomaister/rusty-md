@@ -25,9 +25,9 @@ fn local(p: Vec3, n: [i64; 3], cell: Cell) -> Vec3 {
 }
 
 fn check(backend: Backend, element: &str, law: Potential) {
-    if !backend.is_available() {
+    let Some(backend) = common::required_or_available(backend) else {
         return;
-    }
+    };
     let trials = if std::env::var_os("RMD_TRANSLATION_SWEEP").is_some() {
         38
     } else {
@@ -61,7 +61,7 @@ fn check(backend: Backend, element: &str, law: Potential) {
             for workers in [1, 3] {
                 let options = Settings {
                     backend,
-                    workers,
+                    workers: common::workers_for(backend, workers),
                     dt: 0.05,
                     skin: 0.6,
                     ..Settings::default()
@@ -296,4 +296,139 @@ fn virial_of_translated_square_layers() {
             }
         }
     }
+}
+
+#[test]
+fn distant_single_image_keeps_the_nearest_bond_and_shell() -> rusty_md::Result<()> {
+    use rusty_md::spatial::{Group, Selection};
+    use rusty_md::{Analysis, Measurement};
+
+    // 8n is exactly representable. Subtracting -127/32 from it rounds
+    // the separation to 8n + 4, spuriously halfway between two images.
+    let n = ((1_u64 << 46) + 7) as f64;
+    let r = 127. / 32.;
+    let cutoff = 255. / 64.;
+    for backend in common::backends() {
+        for sign in [-1., 1.] {
+            let cell = Cell::orthorhombic([8.; 3])?;
+            let xyz = vec![[sign * 8. * n, 0., 0.], [-sign * r, 0., 0.]];
+            let law = Potential::Morse {
+                depth: 0.25,
+                alpha: 1.,
+                equilibrium: r,
+                cutoff,
+            };
+            let md = Simulation::new(
+                System::new(cell, ["Ar"; 2], xyz)?,
+                law,
+                Settings {
+                    backend,
+                    skin: 0.,
+                    ..Settings::default()
+                },
+            )?;
+            close(md.sample().unwrap().potential.unwrap(), -0.25, 1e-14, 1e-14);
+            let all = Group::dynamic(Selection::All);
+            for (bound, count) in [(r.next_down(), 0), (r, 2)] {
+                let near = Group::dynamic(Selection::Within(bound, all.clone()));
+                assert_eq!(near.count(md.spatial()?)?, count);
+            }
+            let mut rdf = Measurement::new(Analysis::Rdf { bins: 255, cutoff }, &md)?;
+            let bins = &rdf.sample(&md)?.values;
+            assert_eq!(bins.iter().filter(|&&x| x != 0.).count(), 1);
+            assert!(bins[254] > 0.);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn short_image_at_morse_equilibrium_has_zero_stress() -> rusty_md::Result<()> {
+    // The second position is a lattice vector, so the exact displacement
+    // is (-3.8, 0, 0). Subtracting the positions before cancelling that
+    // single image can lose the low bits of the equilibrium distance.
+    let length = 1_048_576.;
+    for tilt in [0., 0.125] {
+        let a = [length, tilt, 0.];
+        let h = Cell::new([a, [0., length, 0.], [0., 0., length]])?;
+        let system = System::new(h, ["Ar"; 2], vec![[3.8, 0., 0.], a])?;
+        let law = Potential::Morse {
+            depth: 0.0108,
+            alpha: 1.55,
+            equilibrium: 3.8,
+            cutoff: 8.5,
+        };
+        for backend in common::backends() {
+            let run = Simulation::new(
+                system.clone(),
+                law.clone(),
+                Settings {
+                    backend,
+                    ..Settings::default()
+                },
+            )?;
+            let frame = run.try_sample()?.unwrap();
+            close(frame.potential.unwrap(), -0.0108, 5e-13, 5e-13);
+            for w in frame.virial.unwrap().into_iter().flatten() {
+                close(w, 0., 5e-13, 5e-13);
+            }
+            for &f in run.try_forces()?.iter().flatten() {
+                close(f, 0., 2e-13, 2e-13);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn short_image_at_mixed_offsets() -> rusty_md::Result<()> {
+    // All relative image indices are small. The lattice products are
+    // large enough that dropping any of their low bits matters.
+    let cell = Cell::new([
+        [1_048_576.19, 0.125, -0.5],
+        [-0.39, 1_048_576.24, 0.67],
+        [0.42, 0.21, 1_048_576.72],
+    ])?;
+    let images = std::array::from_fn(|i| {
+        let j = i as i64;
+        [j % 7 - 3, j % 3 - 1, (j * 3) % 5 - 2]
+    });
+    let models = [
+        (
+            "Ar",
+            Potential::LennardJones {
+                epsilon: 0.08,
+                sigma: 1.83,
+                cutoff: 7.1,
+            },
+        ),
+        (
+            "Ar",
+            Potential::Morse {
+                depth: 0.11,
+                alpha: 1.28,
+                equilibrium: 2.47,
+                cutoff: 7.1,
+            },
+        ),
+        ("C", Nep4::read(common::model("C"))?.into()),
+        ("C", Nep4::read(common::model("YC"))?.into()),
+    ];
+    for backend in common::backends() {
+        for (element, law) in &models {
+            compare(
+                &images,
+                cell,
+                element,
+                law,
+                Settings {
+                    backend,
+                    dt: 0.05,
+                    skin: 0.6,
+                    ..Settings::default()
+                },
+            );
+        }
+    }
+    Ok(())
 }

@@ -38,9 +38,9 @@ impl SpatialState<'_> {
             out.fill(0);
             return Ok(());
         }
-        let search = Search::new(self.system, targets, radius);
+        let search = Search::new(self.system(), targets, radius);
         let work = targets.len().saturating_mul(out.len());
-        let cpu = self.cpu;
+        let cpu = self.cpu();
         self.select_rows(out, work, |first, rows| {
             let prefix = match cpu {
                 Cpu::Portable => 0,
@@ -64,9 +64,9 @@ impl SpatialState<'_> {
         distances: &mut [f64],
         direct_radius2: f64,
     ) -> Result<bool> {
-        let s = self.system;
+        let s = self.system();
         distances.fill(f64::INFINITY);
-        let (prefix, mut overlap) = match self.cpu {
+        let (prefix, mut overlap) = match self.cpu() {
             Cpu::Portable => (0, false),
             #[cfg(target_arch = "x86_64")]
             Cpu::Wide(token) => {

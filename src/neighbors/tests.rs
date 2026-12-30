@@ -878,11 +878,11 @@ fn vector_binning_matches_scalar_in_tilted_and_distant_cells() {
                 assert_eq!(old.offsets, new.offsets);
                 assert_eq!(old.edges, new.edges);
                 assert_eq!(old.contacts, new.contacts);
-                for i in 0..new.images.len() {
+                for (i, &image) in new.images.iter().enumerate() {
                     assert_eq!(old.shifts[i].0, new.shifts[i].0);
                     assert_eq!(old.coords[i].0, new.coords[i].0);
                     if new.rebased && i < n {
-                        let refq = crate::exact::reference_point(p[i], new.images[i], &h);
+                        let refq = crate::exact::reference_point(p[i], image, &h);
                         assert_eq!(refq, new.coords[i].0[..3]);
                         at += 1;
                     }

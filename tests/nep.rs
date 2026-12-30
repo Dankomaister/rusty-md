@@ -56,6 +56,37 @@ fn independent_nep_cpu_references() {
 }
 
 fn check_reference(name: &str, model: Nep4, system: System, dir: &std::path::Path) {
+    check_reference_at(name, &model, &system, dir, Settings::default().skin, None);
+}
+
+#[test]
+fn angular_contributions_span_many_periodic_image_batches() {
+    // All five lists have the same 44 active directed angular bonds.
+    // Exhaustive enumeration of the seven-site triclinic fixture gives
+    // 994..=1124 entries per row at skin 16, with active angular entries
+    // across nine successive 128-edge batches. Exercise packing, prefix
+    // sums, partial warps and repeated reuse of the block's scratch.
+    let (model, system) = config("angular");
+    for (skin, count) in [(0., 90), (5., 840), (8., 1764), (12., 4068), (16., 7538)] {
+        check_reference_at(
+            "angular",
+            &model,
+            &system,
+            references("angular"),
+            skin,
+            Some(count),
+        );
+    }
+}
+
+fn check_reference_at(
+    name: &str,
+    model: &Nep4,
+    system: &System,
+    dir: &std::path::Path,
+    skin: f64,
+    expected: Option<usize>,
+) {
     let reference: Vec<f64> = std::fs::read_to_string(dir.join(format!("{name}.ref")))
         .unwrap()
         .split_whitespace()
@@ -63,17 +94,25 @@ fn check_reference(name: &str, model: Nep4, system: System, dir: &std::path::Pat
         .collect();
     assert_eq!(reference.len(), 10 + 3 * system.positions.len());
     for backend in backends() {
-        for workers in [1, 4] {
+        for &workers in worker_counts(backend, &[1, 4]) {
             let sim = Simulation::new(
                 system.clone(),
                 model.clone(),
                 Settings {
+                    skin,
                     workers,
                     backend,
                     ..Settings::default()
                 },
             )
             .unwrap();
+            if let Some(count) = expected {
+                assert_eq!(
+                    sim.statistics().buffered_entries,
+                    count,
+                    "{backend:?} at skin {skin}"
+                );
+            }
             let sample = sim.sample().unwrap();
             let virial = sample.virial.unwrap();
             let actual: Vec<_> = std::iter::once(sample.potential.unwrap())
@@ -120,7 +159,7 @@ fn segmented_verlet_all_ensembles() {
         system.thermalize(65., 1259).unwrap();
         for ensemble in ensembles() {
             for backend in backends() {
-                let setup = |workers, sampling| {
+                let setup = |backend, workers, sampling| {
                     Simulation::new(
                         system.clone(),
                         model.clone(),
@@ -129,15 +168,15 @@ fn segmented_verlet_all_ensembles() {
                             ensemble,
                             dt: 0.1,
                             skin: 0.007,
-                            workers,
+                            workers: common::workers_for(backend, workers),
                             sampling,
                         },
                     )
                     .unwrap()
                 };
-                let mut whole = setup(3, Sampling::Full(3));
-                let mut split = setup(3, Sampling::Full(3));
-                let mut serial = setup(1, Sampling::Energy(15));
+                let mut whole = setup(backend, 3, Sampling::Full(3));
+                let mut split = setup(backend, 3, Sampling::Full(3));
+                let mut serial = setup(single_device(backend), 1, Sampling::Energy(15));
                 let start = whole.sample().unwrap().total_energy().unwrap();
                 let mut continuous = Vec::new();
                 whole.run(15, |f| continuous.push(f.sample)).unwrap();
@@ -211,7 +250,16 @@ fn segmented_verlet_all_ensembles() {
 #[test]
 fn species_permutation_and_missing_elements() {
     let (model, mut s) = config("angular");
-    let run = |s| Simulation::new(s, model.clone(), Settings::default());
+    let run = |s| {
+        Simulation::new(
+            s,
+            model.clone(),
+            Settings {
+                backend: required_cuda().unwrap_or_default(),
+                ..Settings::default()
+            },
+        )
+    };
     let direct = run(s.clone()).unwrap();
     let n = s.ids.len();
     for i in 0..n / 2 {
@@ -256,7 +304,7 @@ fn interleaved_species_keep_force_owners_across_batches() {
             ..Settings::default()
         };
         for backend in backends() {
-            for workers in [1, 5] {
+            for &workers in worker_counts(backend, &[1, 5]) {
                 let mut reference = Simulation::new(
                     original.clone(),
                     model.clone(),
@@ -342,7 +390,7 @@ fn zbl_resolves_nonzero_gaps_at_a_periodic_overlap() {
                     minimal(true),
                     Settings {
                         backend,
-                        workers: 2,
+                        workers: common::workers_for(backend, 2),
                         ..Settings::default()
                     },
                 )
@@ -423,7 +471,7 @@ fn external_leapfrog_trajectories() {
             .collect();
         assert_eq!(fields.next(), None);
         for backend in backends() {
-            for workers in [1, 5] {
+            for &workers in worker_counts(backend, &[1, 5]) {
                 let mut sim = Simulation::new(
                     system.clone(),
                     model.clone(),
@@ -571,7 +619,7 @@ fn buffered_nep_environments_can_turn_on_and_off_without_a_rebuild() {
                 gas.velocities[i] = u.map(|x| -sign * x * (0.008 + 0.001 * (i % 4) as f64));
             }
             for backend in backends() {
-                for workers in [1, 3] {
+                for &workers in worker_counts(backend, &[1, 3]) {
                     let mut md = Simulation::new(
                         gas.clone(),
                         model.clone(),
@@ -628,7 +676,7 @@ fn buffered_nep_environments_can_turn_on_and_off_without_a_rebuild() {
 fn compare_fresh(model: &Nep4, system: &System, steps: u64, counts: &[usize]) {
     use rusty_md::Sampling;
     for backend in backends() {
-        for &workers in counts {
+        for &workers in worker_counts(backend, counts) {
             let mut md = Simulation::new(
                 system.clone(),
                 model.clone(),
@@ -663,7 +711,7 @@ fn cluster_nve_energy_and_momentum_over_rebuilds() {
     };
     let p0 = momentum(&s);
     for backend in backends() {
-        for workers in [1, 4] {
+        for &workers in worker_counts(backend, &[1, 4]) {
             let mut last = None;
             for subdivide in [1, 2, 4] {
                 let mut sim = Simulation::new(
@@ -732,7 +780,7 @@ fn independent_teams_can_move_between_callers_and_share_a_fit() {
             fit.clone(),
             Settings {
                 dt: 0.5,
-                workers: i + 1,
+                workers: common::workers_for(choices[i % choices.len()], i + 1),
                 backend: choices[i % choices.len()],
                 skin: 0.07,
                 ensemble: Ensemble::Svr {
@@ -795,7 +843,7 @@ fn supplied_fits_virtual_work() {
                     model.clone(),
                     Settings {
                         backend,
-                        workers: 3,
+                        workers: common::workers_for(backend, 3),
                         ..Settings::default()
                     },
                 )
@@ -843,7 +891,7 @@ fn diagnostic_profiles_cover_each_force_assignment() {
     let (model, system) = config("FeC_set_5");
     for backend in backends() {
         let options = Settings {
-            workers: 4,
+            workers: common::workers_for(backend, 4),
             backend,
             ..Settings::default()
         };
@@ -855,6 +903,16 @@ fn diagnostic_profiles_cover_each_force_assignment() {
             }
             let stats = sim.statistics();
             let work = sim.worker_profiles();
+            if let rusty_md::Backend::Cuda(devices) = backend {
+                // A CUDA rank is a device, with its own stream. Never
+                // present host worker timings as measurements of GPU work.
+                assert_eq!(stats.active_workers, devices.ordinals().count());
+                assert_eq!(stats.force_evaluations, step + 1);
+                assert!(stats.buffered_entries > 0);
+                assert_eq!(stats.profile, rusty_md::Profile::default());
+                assert!(work.is_empty() && sim.last_wrapping_time().is_zero());
+                continue;
+            }
             assert_eq!(work.len(), stats.active_workers);
             assert_eq!(
                 work.iter().map(|w| w.centers).sum::<usize>(),
@@ -912,7 +970,7 @@ fn isolated_sites_keep_their_network_energy() {
     system.velocities.fill([-0.07, 0., 0.]);
     let expected = 17. * (0.5 - 2. * 0.25_f64.tanh());
     for backend in backends() {
-        for workers in [1, 3] {
+        for &workers in worker_counts(backend, &[1, 3]) {
             let settings = Settings {
                 backend,
                 workers,
@@ -957,7 +1015,7 @@ fn small_activations_preserve_the_radial_energy_and_force() {
             let u = 1. + (FRAC_PI_4 * r).cos();
             let du = -FRAC_PI_4 * (FRAC_PI_4 * r).sin();
             for backend in backends() {
-                for workers in [1, 3] {
+                for &workers in worker_counts(backend, &[1, 3]) {
                     let settings = Settings {
                         backend,
                         workers,
@@ -1015,7 +1073,7 @@ ANN 1 0
     let mut initial = System::new(cell, species.map(|t| ["C", "Si"][t]), pos).unwrap();
     initial.velocities[..N].fill([0.025, 0., 0.]);
     for backend in backends() {
-        for workers in [1, 4] {
+        for &workers in worker_counts(backend, &[1, 4]) {
             let options = Settings {
                 backend,
                 workers,
@@ -1113,7 +1171,7 @@ fn mixed_angular_packets_follow_face_and_cutoff_crossings() {
             if outward {
                 check_derivatives(&system, model.clone().into(), backend, &[0, 2, 4, 50], 1e-8);
             }
-            for workers in [1, 3] {
+            for &workers in worker_counts(backend, &[1, 3]) {
                 let mut md = Simulation::new(
                     system.clone(),
                     model.clone(),
@@ -1221,7 +1279,7 @@ fn angular_masks_overlap_after_reusing_a_partial_packet() {
             &[0, 2, 7, 9, 12],
             1e-8,
         );
-        for workers in [1, 3] {
+        for &workers in worker_counts(backend, &[1, 3]) {
             let mut md = Simulation::new(
                 system.clone(),
                 model.clone(),
@@ -1283,7 +1341,7 @@ fn short_species_groups_grow_and_shrink_during_reuse() {
             *v = u.map(|x| -sign * 0.012 * x);
         }
         for backend in backends() {
-            for workers in [1, 3] {
+            for &workers in worker_counts(backend, &[1, 3]) {
                 let mut sim = Simulation::new(
                     start.clone(),
                     model.clone(),
@@ -1480,4 +1538,282 @@ fn masked_batches_respect_species_and_do_not_repeat_zbl() {
             assert_eq!(md.statistics().neighbor_builds, 1);
         }
     }
+}
+
+#[test]
+fn aggregate_workspace_grows_inside_a_replayed_run() -> rusty_md::Result<()> {
+    // At setup the largest row has 70 edges, but 52 rows are empty.
+    // At step 8 every row needs 122 edges. The largest row still fits
+    // its original 128 slots while the total channel storage must grow.
+    const N: usize = 123;
+    let cell = rusty_md::Cell::orthorhombic([4096., 16., 16.])?;
+    let xyz = (0..N)
+        .map(|k| {
+            let x = if k < 71 { 1024. } else { 16. * k as f64 };
+            [x, (k % 13) as f64 / 16., (k / 13) as f64 / 16.]
+        })
+        .collect();
+    let mut system = System::new(cell, ["C"; N], xyz)?;
+    for (p, v) in system.positions.iter().zip(&mut system.velocities) {
+        v[0] = (1024. - p[0]) / 8.;
+    }
+    let mut spec = rusty_md::SimulationSpec::new(system, minimal(false));
+    spec.skin = 0.;
+    spec.dt = 1.;
+    for backend in backends() {
+        let start = || spec.clone().start(backend, 1, rusty_md::Sampling::Full(4));
+        let mut batch = start()?;
+        let mut split = start()?;
+        batch.advance(16)?;
+        split.advance(8)?;
+        let dense = split.try_statistics()?;
+        assert_eq!(dense.buffered_entries, N * (N - 1));
+        assert_eq!(split.try_sample()?.unwrap().potential, Some(0.));
+        split.advance(8)?;
+        assert_eq!(batch.try_system()?, split.try_system()?);
+        assert_eq!(batch.try_sample()?, split.try_sample()?);
+        assert!(batch.try_forces()?.iter().all(|&f| f == [0.; 3]));
+        for (k, p) in batch.try_system()?.positions.iter().enumerate() {
+            assert_eq!(
+                p[0],
+                if k < 71 {
+                    1024.
+                } else {
+                    2048. - 16. * k as f64
+                }
+            );
+        }
+        let stats = batch.try_statistics()?;
+        assert_eq!(stats.buffered_entries, 71 * 70);
+        assert_eq!(stats.force_evaluations, 17);
+        assert_eq!(stats.virial_evaluations, 5);
+        assert_eq!(batch.step(), 16);
+    }
+    Ok(())
+}
+
+#[test]
+fn short_and_dense_rows_alternate_in_the_same_trajectory() -> rusty_md::Result<()> {
+    // Twenty-three dimers pass through a compact cluster at step four.
+    // The short rows leave a partial group of eight and the cluster needs
+    // two aligned spans per atom. Test both directions without restarting.
+    const N: usize = 46;
+    let positions = (0..N)
+        .map(|k| {
+            let pair = k / 2;
+            [
+                4. * pair as f64,
+                (pair % 5) as f64 * 0.1,
+                (pair / 5) as f64 * 0.1 + (k % 2) as f64,
+            ]
+        })
+        .collect();
+    let mut system = System::new(
+        rusty_md::Cell::orthorhombic([128., 16., 16.])?,
+        ["C"; N],
+        positions,
+    )?;
+    system.masses.fill(1e8);
+    for (p, v) in system.positions.iter().zip(&mut system.velocities) {
+        v[0] = (48. - p[0]) / 4.;
+    }
+    let fit: Nep4 = concat!(
+        "nep4 1 C\ncutoff 2 1.5 0 0\nn_max 0 0\nbasis_size 0 0\n",
+        "l_max 1 0 0\nANN 1 0\n0.01 0.001 0 1 0 1 1 1 1"
+    )
+    .parse()?;
+    for backend in backends() {
+        let start = || {
+            Simulation::new(
+                system.clone(),
+                fit.clone(),
+                Settings {
+                    backend,
+                    dt: 1.,
+                    skin: 0.,
+                    sampling: rusty_md::Sampling::Full(1),
+                    ..Settings::default()
+                },
+            )
+        };
+        let mut batch = start()?;
+        let mut observed = start()?;
+        assert_eq!(observed.statistics().buffered_entries, N);
+        batch.advance(8)?;
+        for phase in 0..2 {
+            observed.run(4, |frame| assert_fresh(&fit, frame))?;
+            let count = if phase == 0 { N * (N - 1) } else { N };
+            assert_eq!(observed.statistics().buffered_entries, count);
+            assert!(observed.forces().iter().flatten().any(|f| f.abs() > 1e-5));
+        }
+        assert_eq!(batch.try_system()?, observed.try_system()?);
+        assert_eq!(batch.try_sample()?, observed.try_sample()?);
+        assert_eq!(batch.try_forces()?, observed.try_forces()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn reverse_radial_slots_follow_local_rows_and_periodic_images() -> rusty_md::Result<()> {
+    // At cutoff + skin = 7.63 the rows span both 128 and 160 packed
+    // slots. Motion crosses the physical 4 and 7 Å cutoffs while the
+    // buffered lists stay unchanged, even after removing a middle row.
+    // Eight radial channels with nine coefficients each, two angular
+    // channels with four, and two hidden neurons. The coefficients are
+    // numerical controls so this test always runs without local fits.
+    let mut source =
+        String::from("nep4 1 C\ncutoff 7 4 0 0\nn_max 7 1\nbasis_size 8 3\nl_max 1 0 0\nANN 2 0\n");
+    for k in 0..(2 * (10 + 2) + 1 + 8 * 9 + 2 * 4) {
+        source.push_str(&format!("{}e-3 ", (k * 157 + 3) % 211 - 105));
+    }
+    source.push_str(&"1 ".repeat(10));
+    let fit: Nep4 = source.parse()?;
+    for (sign, tilt) in [(1., 0.), (-1., 1.25)] {
+        let cell = rusty_md::Cell::new([[sign * 6., tilt, 0.], [0., 24., 0.], [0., 0., 24.]])?;
+        let points = (0..49)
+            .map(|i| [(i % 4) as f64, (i / 4 % 4) as f64, (i / 16) as f64])
+            .collect();
+        let mut system = System::new(cell, ["C"; 49], points)?;
+        system.masses.fill(1e8);
+        for (i, v) in system.velocities.iter_mut().enumerate() {
+            v[0] = if i % 2 == 0 { 0.00001 } else { -0.00001 };
+        }
+        for backend in backends() {
+            let options = Settings {
+                backend,
+                skin: 0.63,
+                ..Settings::default()
+            };
+            let mut md = Simulation::new(system.clone(), fit.clone(), options)?;
+            for remove in [false, true] {
+                if remove {
+                    md.delete(25)?;
+                }
+                let stats = md.try_statistics()?;
+                assert!(stats.buffered_entries > 96 * md.try_system()?.ids.len());
+                md.run(5, |frame| {
+                    let rebuilt =
+                        Simulation::new(frame.system.clone(), fit.clone(), options).unwrap();
+                    assert_eq!(
+                        rebuilt.statistics().buffered_entries,
+                        stats.buffered_entries
+                    );
+                    if matches!(backend, rusty_md::Backend::Cuda(_)) {
+                        let sample = rebuilt.sample().unwrap();
+                        assert_eq!(frame.sample.potential, sample.potential);
+                        assert_eq!(frame.sample.virial, sample.virial);
+                        assert_eq!(frame.forces, rebuilt.forces());
+                    }
+                    assert_fresh(&fit, frame);
+                })?;
+                assert_eq!(stats.neighbor_builds, md.try_statistics()?.neighbor_builds);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unequal_wide_bases_match_a_single_bond_in_closed_form() -> rusty_md::Result<()> {
+    use std::{f64::consts::PI, fmt::Write};
+    // Each channel sees only T_(width-1). Evaluate it and its derivative
+    // using cos(k acos(x)), independently of the production recurrence.
+    let d: [f64; 3] = [1.5, -1., 0.75];
+    let r = d.into_iter().map(|x| x * x).sum::<f64>().sqrt();
+    let basis = |width: usize, cutoff: f64| {
+        let k = (width - 1) as f64;
+        let t = r / cutoff;
+        let theta = (2. * (t - 1.).powi(2) - 1.).acos();
+        let a = 1. + (PI * t).cos();
+        let b = 1. + (k * theta).cos();
+        let da = -PI * (PI * t).sin() / cutoff;
+        let db = k * (k * theta).sin() / theta.sin() * 4. * (t - 1.) / cutoff;
+        (a * b / 4., (da * b + a * db) / 4.)
+    };
+    let coefficient = |channel: usize, pair: usize| ((1 + channel) * (1 + pair)) as f64 / 64.;
+    let cell = rusty_md::Cell::orthorhombic([16.; 3])?;
+    for (br, ba) in [
+        (1, 32),
+        (18, 1),
+        (19, 32),
+        (24, 25),
+        (25, 24),
+        (32, 19),
+        (31, 30),
+        (32, 32),
+    ] {
+        let (g, dg) = basis(br, 4.5);
+        let (h, dh) = basis(ba, 3.5);
+        for types in [1, 2] {
+            let species = if types == 1 { "C" } else { "C Si" };
+            let mut text = format!(
+                "nep4 {types} {species}\ncutoff 4.5 3.5 0 0\n\
+                 n_max 4 6\nbasis_size {} {}\nl_max 1 0 0\nANN 1 0\n",
+                br - 1,
+                ba - 1
+            );
+            // Five radial and seven angular inputs feed one tanh per site.
+            for _ in 0..types {
+                text.push_str(&"1 ".repeat(12));
+                text.push_str("0 1 ");
+            }
+            text.push_str("0 ");
+            for (channels, width) in [(5, br), (7, ba)] {
+                for channel in 0..channels {
+                    text.push_str(&"0 ".repeat((width - 1) * types * types));
+                    for pair in 0..types * types {
+                        write!(text, "{} ", coefficient(channel, pair)).unwrap();
+                    }
+                }
+            }
+            text.push_str(&"1 ".repeat(12));
+            let model: Nep4 = text.parse()?;
+            let mut u = 0.;
+            let mut du = 0.;
+            for pair in if types == 1 { [0, 0] } else { [1, 2] } {
+                let radial = (0..5).map(|k| coefficient(k, pair)).sum::<f64>();
+                // A single neighbor has sum_m |Y_1m|² = 3/(4π).
+                let angular =
+                    3. / (4. * PI) * (0..7).map(|k| coefficient(k, pair).powi(2)).sum::<f64>();
+                let site = (radial * g + angular * h * h).tanh();
+                u += site;
+                du += (1. - site * site) * (radial * dg + 2. * angular * h * dh);
+            }
+            let atoms = if types == 1 { ["C", "C"] } else { ["C", "Si"] };
+            let pos = vec![[4.; 3], d.map(|x| 4. + x)];
+            let system = System::new(cell, atoms, pos.clone())?;
+            for backend in backends() {
+                // Buffer many inactive images. On the second evaluation
+                // the one-species path can share a pair's radial values.
+                let mut md = Simulation::new(
+                    system.clone(),
+                    model.clone(),
+                    Settings {
+                        backend,
+                        dt: 1e-10,
+                        skin: 32.,
+                        ..Settings::default()
+                    },
+                )?;
+                for steps in [0, 1] {
+                    md.advance(steps)?;
+                    assert_eq!(md.try_system()?.positions, pos);
+                    assert_eq!(md.try_statistics()?.neighbor_builds, 1);
+                    assert!(md.try_statistics()?.buffered_entries > 128);
+                    let frame = md.try_sample()?.unwrap();
+                    close(frame.potential.unwrap(), u, 1e-8, 1e-10);
+                    let forces = md.try_forces()?;
+                    for (a, row) in frame.virial.unwrap().iter().enumerate() {
+                        let f = du * d[a] / r;
+                        close(forces[0][a], f, 1e-9, 1e-10);
+                        close(forces[1][a], -f, 1e-9, 1e-10);
+                        for (x, y) in row.iter().zip(d) {
+                            close(*x, -f * y, 1e-8, 1e-10);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }

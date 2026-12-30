@@ -8,6 +8,7 @@
 use crate::{Tensor, Vec3};
 use std::cmp::Ordering;
 
+pub(crate) mod clipping;
 pub(crate) mod regions;
 
 const N: usize = 34;
@@ -30,13 +31,14 @@ struct Fixed<const W: usize> {
 }
 
 impl<const W: usize> Fixed<W> {
-    fn normalize(slots: [i128; W]) -> Self {
+    fn normalize(slots: &[i128; W]) -> Self {
         let mut carry = 0;
-        let mut words = slots.map(|v| {
-            let sum = v + carry;
+        let mut words = [0; W];
+        for (word, &slot) in words.iter_mut().zip(slots) {
+            let sum = slot + carry;
             carry = sum >> 64;
-            sum as u64
-        });
+            *word = sum as u64;
+        }
         let negative = carry < 0;
         if negative {
             // Two's complement to magnitude, least significant word first.
@@ -97,7 +99,7 @@ impl Coordinate {
             slots[shift / 64] += factor * i128::from(m as u64);
             slots[shift / 64 + 1] += factor * (m >> 64) as i128;
         }
-        Self::normalize(slots)
+        Self::normalize(&slots)
     }
 
     // Only the force law needs a rounded displacement. Never use this
@@ -170,6 +172,14 @@ fn signed_significand(x: f64) -> i64 {
 // Otherwise fall back to the full binary64 range.
 #[inline]
 fn narrow_translation<const M: usize>(terms: &[(f64, i64); M]) -> Option<f64> {
+    narrow_with(terms, |x| x as f64)
+}
+
+#[inline]
+fn narrow_with<const M: usize>(
+    terms: &[(f64, i64); M],
+    round: impl FnOnce(i128) -> f64,
+) -> Option<f64> {
     const { assert!(M <= 5) };
     let low = terms
         .iter()
@@ -194,7 +204,7 @@ fn narrow_translation<const M: usize>(terms: &[(f64, i64); M]) -> Option<f64> {
         total += (i128::from(signed_significand(x)) * i128::from(n)) << shift;
     }
     // Nearest-even conversion followed by an exact power of two.
-    Some(total as f64 * f64::from_bits(u64::from(low - 52) << 52))
+    Some(round(total) * f64::from_bits(u64::from(low - 52) << 52))
 }
 
 /// Round b - a + image H only once. When no threshold is being tested,
@@ -203,6 +213,31 @@ pub(crate) fn displacement(a: Vec3, b: Vec3, image: Vec3, h: &Tensor) -> Vec3 {
     std::array::from_fn(|k| {
         let terms = separation_terms(a, b, image, h, k);
         narrow_translation(&terms).unwrap_or_else(|| Coordinate::sum(&terms).rounded())
+    })
+}
+
+// The pinned device compiler cannot lower an i128-to-f64 cast.
+// Normalize to 64 bits, folding discarded bits into the sticky bit.
+#[cfg(feature = "cuda")]
+#[inline]
+pub(crate) fn device_integer(i: i128) -> f64 {
+    let mag = i.unsigned_abs();
+    let shift = 64u32.saturating_sub(mag.leading_zeros());
+    let w = (mag >> shift) as u64 | u64::from((mag >> shift) << shift != mag);
+    let x = w as f64 * f64::from_bits((1023 + shift as u64) << 52);
+    if i < 0 { -x } else { x }
+}
+
+/// Use the same exact grid on the GPU. Fall back to the full binary64
+/// accumulator only for a wide exponent spread or subnormal coordinates.
+#[cfg(feature = "cuda")]
+pub(crate) fn device_displacement(a: Vec3, b: Vec3, image: Vec3, h: &Tensor) -> Vec3 {
+    if image == [0.; 3] {
+        return std::array::from_fn(|k| b[k] - a[k]);
+    }
+    std::array::from_fn(|k| {
+        let terms = separation_terms(a, b, image, h, k);
+        narrow_with(&terms, device_integer).unwrap_or_else(|| Coordinate::sum(&terms).rounded())
     })
 }
 
@@ -299,11 +334,24 @@ pub(crate) fn translated(p: Vec3, image: Vec3, h: &Tensor) -> Vec3 {
 // significands fit in four limbs. The signed terms of the three
 // determinants leave ample space to delay carries until the final sum.
 fn volume_term(sum: &mut [i128; 3 * N], count: i64, v: Vec3) {
+    product_term::<4, _, _>(sum, count, v);
+}
+
+// Each multiplication by a 53-bit significand adds at most one limb.
+// The accumulator has room for the full exponent range of every factor.
+fn product_term<const L: usize, const D: usize, const W: usize>(
+    sum: &mut [i128; W],
+    count: i64,
+    v: [f64; D],
+) {
+    debug_assert_eq!(L, D + 1);
+    debug_assert!(W >= D * N);
     if count == 0 || v.contains(&0.) {
         return;
     }
     let mut sign = i128::from(count.signum());
-    let mut product = [count.unsigned_abs(), 0, 0, 0];
+    let mut product = [0; L];
+    product[0] = count.unsigned_abs();
     let mut shift = 0;
     for (i, x) in v.into_iter().enumerate() {
         let (m, offset) = parts(x);
@@ -344,7 +392,7 @@ fn face_sum(
     let sum = face_terms(points, h, axis, n);
     let mut carry = 0;
     let mut magnitude = 0;
-    for word in sum {
+    for &word in &sum {
         let t = word + carry;
         magnitude |= t as u64;
         carry = t >> 64;
@@ -523,6 +571,11 @@ mod tests {
                         [(x, 1), (y, -m), (-y, m), (y, -m)],
                         [(x, 1), (y, m), (y, m), (y, m)],
                     ] {
+                        #[cfg(feature = "cuda")]
+                        assert_eq!(
+                            narrow_with(&terms, device_integer),
+                            narrow_translation(&terms)
+                        );
                         let short = narrow_translation(&terms);
                         assert_eq!(short.is_some(), low >= 53 && width <= 124);
                         if let Some(q) = short {
@@ -532,6 +585,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn device_integer_conversion_keeps_round_and_sticky_bits() {
+        for k in 53..=127 {
+            let leading = 1_u128 << k;
+            let unit = 1_u128 << (k - 52);
+            for j in [0, 1, 2, 3, (1_u128 << 52) - 1] {
+                for rest in [0, 1, unit / 2 - 1, unit / 2, unit / 2 + 1, unit - 1] {
+                    let i = (leading + j * unit + rest) as i128;
+                    for x in [i, i.wrapping_neg()] {
+                        assert_eq!(device_integer(x), x as f64, "{x}");
+                    }
+                }
+            }
+        }
+        assert_eq!(device_integer(0), 0.);
     }
 
     #[test]

@@ -1,17 +1,14 @@
 //! Bare controls for the CLI timings. Compile from this source against each release rlib.
-use rusty_md::{Backend, Ensemble, Nep4, Sampling, Settings, Simulation, System};
+mod bench_backend;
+use rusty_md::{Ensemble, Nep4, Sampling, Settings, System};
 use std::time::Instant;
 
 fn main() -> rusty_md::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [backend, workers, xyz, model, dt, thermostat, steps] = &args[..] else {
-        panic!("expected portable|avx512 WORKERS XYZ MODEL DT nhc|svr STEPS")
+        panic!("expected portable|avx512|cuda[:ID,...] WORKERS XYZ MODEL DT nhc|svr STEPS")
     };
-    let backend = match backend.as_str() {
-        "portable" => Backend::Portable,
-        "avx512" => Backend::Avx512,
-        _ => panic!("expected portable or avx512"),
-    };
+    let backend = bench_backend::parse(backend);
     let temperature = 300.;
     let tau = 100.;
     let ensemble = match thermostat.as_str() {
@@ -24,9 +21,8 @@ fn main() -> rusty_md::Result<()> {
         _ => panic!("expected nhc or svr"),
     };
     let steps = steps.parse().unwrap();
-    let mut system = System::read_xyz(xyz)?;
-    system.thermalize(temperature, 4815)?;
-    let mut md = Simulation::new(
+    let system = System::read_xyz(xyz)?;
+    let mut md = bench_backend::thermal(
         system,
         Nep4::read(model)?,
         Settings {
@@ -37,6 +33,8 @@ fn main() -> rusty_md::Result<()> {
             sampling: Sampling::Energy(steps),
             ..Settings::default()
         },
+        temperature,
+        4815,
     )?;
     let start = Instant::now();
     md.advance(steps)?;

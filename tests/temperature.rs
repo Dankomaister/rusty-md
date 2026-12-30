@@ -8,7 +8,7 @@ fn start(backend: Backend, ensemble: Ensemble, sampling: Sampling) -> Simulation
         laws()[1].clone(),
         Settings {
             backend,
-            workers: 3,
+            workers: common::workers_for(backend, 3),
             dt: 0.3,
             ensemble,
             sampling,
@@ -16,6 +16,23 @@ fn start(backend: Backend, ensemble: Ensemble, sampling: Sampling) -> Simulation
         },
     )
     .unwrap()
+}
+
+// Keep the independent Rust callback on CPUs. CUDA must reject host
+// callbacks, then run the equivalent device program within the segment.
+fn prescribe(
+    md: &mut Simulation,
+    inputs: TargetInputs,
+    expression: &str,
+    function: impl Fn(rusty_md::Frame<'_>) -> f64 + Send + 'static,
+) {
+    if matches!(md.settings().backend, Backend::Cuda(_)) {
+        let error = md.set_temperature_function(inputs, function).unwrap_err();
+        assert!(error.to_string().contains("host temperature closure"));
+        md.set_temperature_expression(expression, &[]).unwrap();
+    } else {
+        md.set_temperature_function(inputs, function).unwrap();
+    }
 }
 
 #[test]
@@ -26,9 +43,7 @@ fn constant_temperature_functions_and_ramps_are_transparent() {
             let mut plain = build();
             let mut callback = build();
             let mut ramp = build();
-            callback
-                .set_temperature_function(TargetInputs::Kinetic, |_| 44.)
-                .unwrap();
+            prescribe(&mut callback, TargetInputs::Kinetic, "44", |_| 44.);
             ramp.set_temperature_ramp(44., 15.).unwrap();
             plain.advance(125).unwrap();
             for n in [7, 42, 0, 5, 71] {
@@ -99,8 +114,12 @@ fn current_state_feedback_sees_edits_and_needs_no_duplicate_force_evaluations() 
                     + f.system.ids.len() as f64
                     + f.forces[0][1]
             };
-            md.set_temperature_function(TargetInputs::Full, function)
-                .unwrap();
+            prescribe(
+                &mut md,
+                TargetInputs::Full,
+                "70 + 0.2 * temperature + virial_xx + potential + atoms + fy(id(0))",
+                function,
+            );
             for i in 0..50 {
                 if i == 7 {
                     for sim in [&mut md, &mut reference] {
@@ -205,8 +224,12 @@ fn driven_chain_follows_independent_rate_and_coordinate_integration() {
         .unwrap();
         let mut y = [0.; 9];
         y[0] = md.sample().unwrap().temperature;
-        md.set_temperature_function(TargetInputs::Kinetic, move |f| target(f.sample.time))
-            .unwrap();
+        prescribe(
+            &mut md,
+            TargetInputs::Kinetic,
+            "800 - 500 * cos(time * 0.08)",
+            move |f| target(f.sample.time),
+        );
         for n in [1, 257, 99, 443] {
             md.run(n, |f| {
                 let s = f.sample;
@@ -238,10 +261,25 @@ fn invalid_targets_stop_before_mutating_the_invalid_step() {
                 );
                 assert!(a.set_temperature_ramp(invalid, 5.).is_err());
                 assert!(a.set_temperature_ramp(50., invalid.min(0.)).is_err());
-                a.set_temperature_function(TargetInputs::Kinetic, move |f| {
-                    if f.sample.step < 3 { 44. } else { invalid }
-                })
-                .unwrap();
+                assert!(
+                    a.set_temperature_expression("345 + virial_xx", &[])
+                        .is_err()
+                );
+                let bad = if invalid.is_nan() {
+                    "sqrt(2 - step)".to_owned()
+                } else if invalid.is_infinite() {
+                    "exp(800 * (step >= 3))".to_owned()
+                } else {
+                    format!("{invalid:e}")
+                };
+                prescribe(
+                    &mut a,
+                    TargetInputs::Kinetic,
+                    &format!("44 * (step < 3) + (step >= 3) * ({bad})"),
+                    move |f| {
+                        if f.sample.step < 3 { 44. } else { invalid }
+                    },
+                );
                 let mut b = start(backend, bath, Sampling::None);
                 b.advance(3).unwrap();
                 let error = a.advance(8).unwrap_err().to_string();
@@ -318,18 +356,25 @@ run 7473 steps
         .unwrap();
         for backend in backends() {
             let mut out = Vec::new();
-            let a = plain.execute(backend, 2, &mut out).unwrap().simulation;
-            let b = extra
-                .execute(backend, 2, std::io::sink())
+            let a = plain
+                .execute(backend, common::workers_for(backend, 2), &mut out)
                 .unwrap()
                 .simulation;
-            let mut reference = spec.clone().start(backend, 2, Sampling::None).unwrap();
-            reference.set_ensemble(ensemble).unwrap();
-            reference
-                .set_temperature_function(TargetInputs::Kinetic, |f| {
-                    1300. + 100. * (2. * std::f64::consts::PI * f.sample.time / 10000.).sin()
-                })
+            let b = extra
+                .execute(backend, common::workers_for(backend, 2), std::io::sink())
+                .unwrap()
+                .simulation;
+            let mut reference = spec
+                .clone()
+                .start(backend, common::workers_for(backend, 2), Sampling::None)
                 .unwrap();
+            reference.set_ensemble(ensemble).unwrap();
+            prescribe(
+                &mut reference,
+                TargetInputs::Kinetic,
+                "1300 + 100 * sin(2 * pi * time / 10000)",
+                |f| 1300. + 100. * (2. * std::f64::consts::PI * f.sample.time / 10000.).sin(),
+            );
             reference.advance(10001).unwrap();
             assert_eq!(a.system(), b.system());
             assert_eq!(a.system(), reference.system());
@@ -370,8 +415,13 @@ run 6 fs
         let protocol = Protocol::from_spec(spec.clone(), &script, "ramp.rmd").unwrap();
         for backend in backends() {
             let mut out = Vec::new();
-            let run = protocol.execute(backend, 2, &mut out).unwrap();
-            let mut md = spec.clone().start(backend, 2, Sampling::Full(1)).unwrap();
+            let run = protocol
+                .execute(backend, common::workers_for(backend, 2), &mut out)
+                .unwrap();
+            let mut md = spec
+                .clone()
+                .start(backend, common::workers_for(backend, 2), Sampling::Full(1))
+                .unwrap();
             md.advance(7).unwrap();
             let cold = match hot {
                 Ensemble::NoseHoover { tau, .. } => Ensemble::NoseHoover {
@@ -431,7 +481,7 @@ output print target_temperature
             let execute = |text: &str| {
                 Protocol::from_spec(spec.clone(), text, "feedback.rmd")
                     .unwrap()
-                    .execute(backend, 3, std::io::sink())
+                    .execute(backend, common::workers_for(backend, 3), std::io::sink())
                     .unwrap()
             };
             let mut run = execute(&source);
@@ -439,7 +489,10 @@ output print target_temperature
             assert_eq!(run.simulation.system(), verbose.simulation.system());
             assert_eq!(run.simulation.statistics().force_evaluations, 26);
             assert_eq!(run.simulation.statistics().virial_evaluations, 23);
-            let mut md = spec.clone().start(backend, 3, Sampling::Full(1)).unwrap();
+            let mut md = spec
+                .clone()
+                .start(backend, common::workers_for(backend, 3), Sampling::Full(1))
+                .unwrap();
             md.advance(3).unwrap();
             let mut last = md.sample().unwrap().temperature;
             for i in 0..21 {
@@ -518,7 +571,11 @@ fn invalid_static_ramps_and_deferred_errors_point_at_the_ensemble() {
             );
             let err = Protocol::from_spec(protocol_gas(), &source, "dynamic.rmd")
                 .unwrap()
-                .execute(Backend::Portable, 1, std::io::sink())
+                .execute(
+                    common::required_cuda().unwrap_or(Backend::Portable),
+                    1,
+                    std::io::sink(),
+                )
                 .err()
                 .unwrap()
                 .to_string();
@@ -536,7 +593,7 @@ fn check_evaluates_leading_temperature_on_the_initial_state() {
         "let k = kinetic\nlet dynamic bad = k - kinetic\nensemble nhc temperature bad K tau 5 fs\nrun 1 step",
         "initial.rmd").unwrap();
     let e = protocol
-        .check(Backend::Portable, 2)
+        .check(common::required_cuda().unwrap_or(Backend::Portable), 1)
         .unwrap_err()
         .to_string();
     assert!(
@@ -585,12 +642,15 @@ run 13 steps
             let execute = |prefix| {
                 Protocol::from_spec(spec.clone(), &format!("{prefix}{script}"), "rdf.rmd")
                     .unwrap()
-                    .execute(backend, 3, std::io::sink())
+                    .execute(backend, common::workers_for(backend, 3), std::io::sink())
                     .unwrap()
             };
             let quiet = execute("");
             let noisy = execute("output print target_temperature pressure every 1 step\n");
-            let mut md = spec.clone().start(backend, 3, Sampling::Full(1)).unwrap();
+            let mut md = spec
+                .clone()
+                .start(backend, common::workers_for(backend, 3), Sampling::Full(1))
+                .unwrap();
             let mut g = Measurement::new(
                 Analysis::Rdf {
                     bins: 12,

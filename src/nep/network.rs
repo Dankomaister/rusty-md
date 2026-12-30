@@ -173,8 +173,8 @@ impl Dense {
             let mut sums = [ZERO; 8];
             for (x, w) in q.iter().zip(tile) {
                 for (k, &a) in x.iter().enumerate() {
-                    for h in 0..8 {
-                        sums[h] = _mm512_fmadd_pd(a, v(w.0[h][k]), sums[h]);
+                    for (h, sum) in sums.iter_mut().enumerate() {
+                        *sum = _mm512_fmadd_pd(a, v(w.0[h][k]), *sum);
                     }
                 }
             }
@@ -200,9 +200,9 @@ impl Dense {
             ];
             for (dst, w) in gradient.iter_mut().zip(tile) {
                 let mut sum = if block == 0 { [ZERO; 8] } else { *dst };
-                for h in 0..8 {
+                for (h, &factor) in factors.iter().enumerate() {
                     for (k, a) in sum.iter_mut().enumerate() {
-                        *a = _mm512_fmadd_pd(factors[h], v(w.0[h][k]), *a);
+                        *a = _mm512_fmadd_pd(factor, v(w.0[h][k]), *a);
                     }
                 }
                 *dst = sum;

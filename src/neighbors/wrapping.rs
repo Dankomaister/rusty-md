@@ -185,8 +185,8 @@ fn translated(p: [V; 3], s: [V; 3], approx: &[Point; 8], grid: &TranslationGrid)
         let mag = _mm512_sllv_epi64(mantissa, shift);
         let sign = _mm512_movepi64_mask(_mm512_castpd_si512(p[a]));
         let mut total = _mm512_mask_sub_epi64(mag, sign, _mm512_setzero_si512(), mag);
-        for k in 0..3 {
-            total = _mm512_add_epi64(total, _mm512_mullo_epi64(n[k], v(grid.h[k][a])));
+        for (k, &image) in n.iter().enumerate() {
+            total = _mm512_add_epi64(total, _mm512_mullo_epi64(image, v(grid.h[k][a])));
         }
         result[a] = _mm512_mul_pd(_mm512_cvtepi64_pd(total), m(grid.unit));
     }

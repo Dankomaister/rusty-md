@@ -5,7 +5,7 @@ impl Cell {
     // Every nonzero lattice vector is at least one cell height long.
     // Below half the shortest height the direct distance is minimal.
     // Reduce the bound for inverse residual and squared-distance rounding.
-    pub(super) fn direct_radius2(&self) -> f64 {
+    pub(crate) fn direct_radius2(&self) -> f64 {
         let (_, residual) = self.image_bounds([0.; 3]);
         let inverse = self
             .reciprocal

@@ -1,19 +1,18 @@
 //! Compile unchanged against either release library. Time only measurements
 //! at a completed ballistic state with nonzero displacement and shear.
-use rusty_md::{Analysis, Backend, Cell, Measurement, Potential, Settings, Simulation, System};
+mod bench_backend;
+use rusty_md::{Analysis, Cell, Measurement, Potential, Settings, Simulation, System};
 use std::hint::black_box;
 use std::time::Instant;
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [backend, atoms, samples] = &args[..] else {
-        panic!("portable|avx512 ATOMS SAMPLES")
+    let (backend, atoms, samples, supplied) = match &args[..] {
+        [backend, atoms, samples] => (backend, atoms, samples, false),
+        [backend, atoms, samples, opt] if opt == "supplied" => (backend, atoms, samples, true),
+        _ => panic!("portable|avx512|cuda[:ID,...] ATOMS SAMPLES [supplied]"),
     };
-    let backend = match backend.as_str() {
-        "portable" => Backend::Portable,
-        "avx512" => Backend::Avx512,
-        _ => panic!("unknown backend"),
-    };
+    let backend = bench_backend::parse(backend);
     let n: usize = atoms.parse().unwrap();
     let count: usize = samples.parse().unwrap();
     let side = (n as f64).cbrt().ceil() as usize + 1;
@@ -26,20 +25,28 @@ fn main() {
         points,
     )
     .unwrap();
-    system.thermalize(310., 45).unwrap();
     system.ids.reverse();
-    let mut md = Simulation::new(
-        system,
-        Potential::LennardJones {
-            epsilon: 0.,
-            sigma: 1.,
-            cutoff: 2.,
-        },
-        Settings {
-            backend,
-            ..Settings::default()
-        },
-    )
+    let potential = Potential::LennardJones {
+        epsilon: 0.,
+        sigma: 1.,
+        cutoff: 2.,
+    };
+    let settings = Settings {
+        backend,
+        ..Settings::default()
+    };
+    let mut md = if supplied {
+        // Compare libraries on either side of the change to ID-keyed
+        // Maxwell draws while retaining reversed, nontrivial identities.
+        for (i, v) in system.velocities.iter_mut().enumerate() {
+            let sign = if i % 2 == 0 { 1. } else { -1. };
+            let speed = sign * (1 + i % 16) as f64 / 4096.;
+            *v = [speed, speed * 0.5, speed * 0.25];
+        }
+        Simulation::new(system, potential, settings)
+    } else {
+        bench_backend::thermal(system, potential, settings, 310., 45)
+    }
     .unwrap();
     let mut tests = [
         ("msd", Analysis::Msd),

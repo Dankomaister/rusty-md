@@ -2,6 +2,7 @@
 //! All dimers have the same bond length and start with equal, opposite
 //! velocities. Symmetry reduces 3N interacting coordinates and four links to
 //! a bond, its speed and four rates. The full MD run has no constraints.
+mod validation_backend;
 use rusty_md::{
     Backend, Cell, Ensemble, KB, MASS_VELOCITY_TO_EV, Potential, Sampling, Settings, Simulation,
     System,
@@ -97,7 +98,7 @@ fn measure(
         },
         Settings {
             backend,
-            workers: 4,
+            workers: validation_backend::workers(backend, 4),
             dt: 0.25 * stride as f64,
             ensemble: Ensemble::NoseHoover {
                 temperature: TARGET,
@@ -137,10 +138,7 @@ fn main() -> rusty_md::Result<()> {
                 rk[0] = rk[0].max((p[0] - q[0]).abs());
                 rk[1] = rk[1].max((temperature(mass, p[1]) - temperature(mass, q[1])).abs());
             }
-            for b in [Backend::Portable, Backend::Avx512] {
-                if !b.is_available() {
-                    continue;
-                }
+            for b in validation_backend::backends() {
                 let mut previous = None;
                 for stride in [4, 2, 1] {
                     let err = measure(&gas, &fine, tau, b, stride)?;

@@ -50,6 +50,14 @@ pub struct Cell {
 }
 
 impl Cell {
+    #[cfg(feature = "cuda")]
+    pub(crate) fn prepared(basis: Tensor, reciprocal: Tensor, volume: f64) -> Self {
+        Self {
+            basis,
+            reciprocal,
+            volume,
+        }
+    }
     /// Construct from three linearly independent lattice vectors, one per row.
     pub fn new(basis: Tensor) -> Result<Self> {
         let [a, b, c] = basis;
@@ -123,6 +131,17 @@ impl Cell {
     /// neighbor list, keep tilted-cell image counts within 4.5e15. Outside
     /// the exact integer range this method uses approximate arithmetic.
     pub fn wrap(&self, xyz: Vec3) -> Vec3 {
+        self.wrap_with(xyz, crate::exact::translated)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn wrap_device(&self, xyz: Vec3) -> Vec3 {
+        self.wrap_with(xyz, |p, image, h| {
+            crate::exact::device_displacement([0.; 3], p, image, h)
+        })
+    }
+
+    fn wrap_with(&self, xyz: Vec3, translated: impl FnOnce(Vec3, Vec3, &Tensor) -> Vec3) -> Vec3 {
         if matches!(self.basis, [[_, 0., 0.], [0., _, 0.], [0., 0., _]]) {
             return std::array::from_fn(|i| {
                 let side = self.basis[i][i];
@@ -164,6 +183,6 @@ impl Cell {
             }
             -(lo as f64)
         });
-        crate::exact::translated(xyz, image, &self.basis)
+        translated(xyz, image, &self.basis)
     }
 }

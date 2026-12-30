@@ -11,6 +11,20 @@ impl Stream {
     pub fn new(seed: u64, step: u64) -> Self {
         Self(mix(seed ^ mix(step)))
     }
+    /// One Maxwell event per stable identity. Automatically assigned
+    /// IDs are 1..=N, with N bounded by the packed simulation index.
+    /// Seek six draws per ID to preserve the original sequential stream.
+    /// Outside that range, use a distinct nonzero event per signed ID,
+    /// avoiding aliases from multiplying a full-width ID by six.
+    pub(crate) fn initial(seed: u64, id: i64) -> Self {
+        let key = (id as u64).wrapping_sub(1);
+        if key >= i32::MAX as u64 {
+            return Self::new(seed, key);
+        }
+        let start = Self::new(seed, 0).0;
+        Self(start.wrapping_add(key.wrapping_mul(6_u64.wrapping_mul(0x9e37_79b9_7f4a_7c15))))
+    }
+
     pub(crate) fn uniform(&mut self) -> f64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         // Midpoints of 2^52 equal intervals in (0, 1).
@@ -37,6 +51,19 @@ impl Stream {
             let u = self.uniform();
             if u < 1. - 0.0331 * z.powi(4) || u.ln() < 0.5 * z * z + d * (1. - v + v.ln()) {
                 return 2. * d * v;
+            }
+        }
+    }
+}
+
+#[test]
+fn default_maxwell_stream_preserves_each_draw() {
+    for seed in [0, 4815, u64::MAX] {
+        let mut serial = Stream::new(seed, 0);
+        for id in 1..=2049 {
+            let mut selected = Stream::initial(seed, id);
+            for _ in 0..6 {
+                assert_eq!(serial.uniform(), selected.uniform());
             }
         }
     }

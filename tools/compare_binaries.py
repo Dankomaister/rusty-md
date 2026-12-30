@@ -12,6 +12,7 @@ from random import Random
 from statistics import median
 import sys
 
+import cuda_selection as gpu
 from benchmark import Case, measure
 
 
@@ -67,12 +68,18 @@ def main():
     parser.add_argument("--ensemble", default="nve", help="rmd-bench ensemble specification")
     parser.add_argument("--case", nargs=2, action="append", required=True,
                         metavar=("SYSTEM", "STEPS"))
-    parser.add_argument("--backend", choices=("portable", "avx512"), default="portable")
+    parser.add_argument("--backend", choices=("portable", "avx512", "cuda"), default="portable")
+    parser.add_argument("--devices", help="CUDA ordinal or list, e.g. 0 or 0,1")
     parser.add_argument("--workers", type=int, nargs="+", default=[1])
     parser.add_argument("--multipliers", type=int, nargs="+", default=[1])
     parser.add_argument("--cpus", help="comma-separated CPU IDs for Linux taskset")
     parser.add_argument("--repeats", type=int, default=7)
     opt = parser.parse_args()
+    requested = gpu.requested(parser, opt.devices, [opt.backend])
+    if requested:
+        if opt.workers != [1] or opt.traces:
+            parser.error("CUDA needs one host worker and uses CUPTI for tracing")
+        opt.backend = requested
     cpus = opt.cpus.split(",") if opt.cpus else []
     if min(opt.workers + opt.multipliers + [opt.repeats]) < 1:
         parser.error("use positive worker counts, multipliers and repeats")

@@ -83,7 +83,7 @@ fn grow_shrink_and_reintroduce_species_across_simd_and_worker_boundaries() {
                     law.clone(),
                     Settings {
                         backend,
-                        workers: 4,
+                        workers: common::workers_for(backend, 4),
                         ensemble,
                         dt: 0.01,
                         ..Settings::default()
@@ -128,7 +128,7 @@ fn grow_shrink_and_reintroduce_species_across_simd_and_worker_boundaries() {
                             }
                         }
                     }
-                    assert!(md.statistics().active_workers > 1);
+                    common::assert_active(backend, md.statistics().active_workers);
                     while md.system().ids.len() > 1 {
                         let mut ids = md.system().ids.clone();
                         let id = ids.remove(ids.len() / 2);
@@ -139,7 +139,11 @@ fn grow_shrink_and_reintroduce_species_across_simd_and_worker_boundaries() {
                         md.advance(1).unwrap();
                     }
                     assert_eq!(md.system().ids, [900]);
-                    assert_eq!(md.statistics().active_workers, 1);
+                    if matches!(backend, rusty_md::Backend::Cuda(_)) {
+                        common::assert_active(backend, md.statistics().active_workers);
+                    } else {
+                        assert_eq!(md.statistics().active_workers, 1);
+                    }
                 }
                 assert_eq!(md.statistics().force_evaluations, 1 + md.step() + edits);
             }
@@ -165,7 +169,7 @@ fn new_species_can_need_more_counters_without_more_neighbor_packets() {
                 law.clone(),
                 Settings {
                     backend,
-                    workers,
+                    workers: common::workers_for(backend, workers),
                     dt: 0.001,
                     ..Settings::default()
                 },
@@ -225,7 +229,7 @@ fn cycle_elements(model: Nep4) {
             law.clone(),
             Settings {
                 backend,
-                workers: 5,
+                workers: common::workers_for(backend, 5),
                 dt: 0.0001,
                 ..Settings::default()
             },
@@ -278,7 +282,7 @@ fn invalid_and_rejected_trials_leave_the_next_segment_unchanged() {
                         law.clone(),
                         Settings {
                             backend,
-                            workers: 3,
+                            workers: common::workers_for(backend, 3),
                             dt: 0.1,
                             skin: 0.01,
                             ensemble,
@@ -401,29 +405,32 @@ fn schedules_and_draws_survive_edits_without_extra_observations() {
 
 #[test]
 fn deletion_guards_and_large_id_history() {
-    let mut s = initial("Ar");
-    s.ids[0] = i64::MAX - 1;
-    let mut md = Simulation::new(
-        s,
-        laws()[0].clone(),
-        Settings {
-            ensemble: ensembles()[2],
-            ..Settings::default()
-        },
-    )
-    .unwrap();
-    assert!(md.delete(i64::MAX - 1).is_err());
-    let atom = Atom::new("Ar", [4., 0., 0.]).unwrap();
-    assert_eq!(md.insert(atom.clone()).unwrap(), i64::MAX);
-    assert!(md.delete(i64::MAX - 1).is_err()); // would leave zero kinetic energy for SVR
-    md.delete(i64::MAX).unwrap();
-    assert_eq!(md.insert(atom).unwrap(), 1);
-    let mut xyz = vec![];
-    md.system().write_xyz(&mut xyz).unwrap();
-    assert_eq!(
-        System::parse_xyz(std::str::from_utf8(&xyz).unwrap()).unwrap(),
-        *md.system()
-    );
+    for backend in backends() {
+        let mut s = initial("Ar");
+        s.ids[0] = i64::MAX - 1;
+        let mut md = Simulation::new(
+            s,
+            laws()[0].clone(),
+            Settings {
+                backend,
+                ensemble: ensembles()[2],
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+        assert!(md.delete(i64::MAX - 1).is_err());
+        let atom = Atom::new("Ar", [4., 0., 0.]).unwrap();
+        assert_eq!(md.insert(atom.clone()).unwrap(), i64::MAX);
+        assert!(md.delete(i64::MAX - 1).is_err()); // would leave zero kinetic energy for SVR
+        md.delete(i64::MAX).unwrap();
+        assert_eq!(md.insert(atom).unwrap(), 1);
+        let mut xyz = vec![];
+        md.system().write_xyz(&mut xyz).unwrap();
+        assert_eq!(
+            System::parse_xyz(std::str::from_utf8(&xyz).unwrap()).unwrap(),
+            *md.system()
+        );
+    }
 }
 
 // Integrate the four chain rates and coordinates independently of the
@@ -513,4 +520,153 @@ fn chain_follows_edited_ideal_gas_through_first_kick() {
             );
         }
     }
+}
+
+#[test]
+fn unused_cutoff_does_not_enlarge_the_cell_search_until_species_arrives() {
+    // At 3 Å a single image suffices. The incoming species can either
+    // require multiple images or exceed the bounded search entirely.
+    let system = System::new(
+        Cell::orthorhombic([8.; 3]).unwrap(),
+        ["Ar"; 2],
+        vec![[0., 1., 1.], [2., 1., 1.]],
+    )
+    .unwrap();
+    let carbon = Atom::new("C", [4., 1., 1.]).unwrap();
+    for radius in [1e6, 10.] {
+        let fit:Nep4=format!("nep4 2 Ar C\ncutoff 3 2 {radius} 2 0 0\nn_max 0 0\nbasis_size 0 0\nl_max 1 0 0\nANN 1 0\n1 1 0 1 1 1 0 1 0 1 1 1 1 1 1 1 1 1 1").parse().unwrap();
+        for backend in backends() {
+            let options = Settings {
+                backend,
+                skin: 0.,
+                ..Settings::default()
+            };
+            let mut md = Simulation::new(system.clone(), fit.clone(), options).unwrap();
+            assert_eq!(md.statistics().buffered_entries, 2);
+            let before = md.forces().to_vec();
+            if radius > 100. {
+                let err = md.insert(carbon.clone()).unwrap_err();
+                assert!(err.to_string().contains("range"), "{err}");
+                assert_eq!(md.system(), &system);
+                assert_eq!(md.forces(), before);
+                assert_eq!(md.statistics().particle_edits, 0);
+                assert_eq!(
+                    md.insert(Atom::new("Ar", [4., 1., 1.]).unwrap()).unwrap(),
+                    3
+                );
+            } else {
+                assert_eq!(
+                    md.trial(Edit::Insert(carbon.clone()), |_| false).unwrap(),
+                    None
+                );
+                assert_eq!(md.forces(), before);
+                assert_eq!(md.insert(carbon.clone()).unwrap(), 3);
+                // Ar-Ar gives two entries. Each of the two Ar-C
+                // pairs has two images in each direction. The new
+                // C center sees six of its own nearest replicas.
+                assert_eq!(md.statistics().buffered_entries, 16);
+                let mut reference =
+                    Simulation::new(md.system().clone(), fit.clone(), options).unwrap();
+                assert_eq!(md.forces(), reference.forces());
+                reference.advance(1).unwrap();
+                md.advance(1).unwrap();
+                assert_eq!(md.system(), reference.system());
+            }
+        }
+    }
+}
+
+#[test]
+fn trial_expressions_observe_one_full_candidate_and_preserve_rollback() -> rusty_md::Result<()> {
+    for backend in backends() {
+        for law in laws() {
+            for ensemble in ensembles() {
+                let setup = || {
+                    Simulation::new(
+                        initial("Ar"),
+                        law.clone(),
+                        Settings {
+                            backend,
+                            workers: common::workers_for(backend, 3),
+                            sampling: Sampling::None,
+                            dt: 0.1,
+                            ensemble,
+                            ..Settings::default()
+                        },
+                    )
+                };
+                let mut md = setup()?;
+                let mut control = setup()?;
+                let kr = md.group_expression("element Kr", &[], &[])?;
+                let groups = [("gas", kr.clone())];
+                let atom = |symbol, x| Atom::new(symbol, [x, 0., 0.]).map(Edit::Insert);
+                if matches!(backend, rusty_md::Backend::Cuda(_)) {
+                    let host = rusty_md::spatial::Group::live(|_| panic!("host rule executed"));
+                    let error = md
+                        .trial_expression("bad.count", &[("bad", host)])
+                        .err()
+                        .expect("host closure must be rejected");
+                    assert!(error.to_string().contains("host group closure"), "{error}");
+                    let mut cpu = Simulation::new(initial("Ar"), law.clone(), Settings::default())?;
+                    let mut on_cpu = cpu.trial_expression("1", &[])?;
+                    let mut on_gpu = md.trial_expression("1", &[])?;
+                    for (system, wrong, name) in [
+                        (&mut md, &mut on_cpu, "CUDA"),
+                        (&mut cpu, &mut on_gpu, "CPU"),
+                    ] {
+                        let error = system.trial_if(atom("Kr", 3.9)?, wrong).unwrap_err();
+                        assert!(error.to_string().contains(name), "{error}");
+                        assert_eq!(system.system().ids, [900]);
+                    }
+                }
+                let rejected = atom("Kr", 6.)?;
+                let accepted = atom("Kr", 3.9)?;
+                let stats = md.statistics();
+                let rule = "gas.count == 1 and gas.com_x < 5 and has_virial and potential < 0 and virial_xx < 0 and fx(901) < 0";
+                let when = format!(
+                    "({rule}) and particle_edits == 1 and id(1) == 901 and (atoms == 2 or x(-27))"
+                );
+                let mut keep = md.trial_expression(&when, &groups)?;
+                assert_eq!(md.trial_if(rejected.clone(), &mut keep)?, None);
+                // These proposals reuse step, ID and edit number.
+                // Neither the selected rows nor the center can be reused.
+                assert_eq!(md.trial_if(atom("Ne", 3.9)?, &mut keep)?, None);
+                let mut fail = md.trial_expression("gas.count == 1 and x(-27)", &groups)?;
+                let error = md.trial_if(accepted.clone(), &mut fail).unwrap_err();
+                assert!(error.to_string().contains("-27"), "{error}");
+                // A failed operation must not poison the reusable program.
+                assert_eq!(md.trial_if(atom("Ne", 3.9)?, &mut fail)?, None);
+                assert_eq!(md.trial_if(rejected, &mut keep)?, None);
+                assert_eq!(md.statistics(), stats);
+                assert_eq!(kr.count(md.spatial()?)?, 0);
+                assert_eq!(md.system(), control.system());
+                assert_eq!(md.forces(), control.forces());
+                assert_eq!(md.trial_if(accepted.clone(), &mut keep)?, Some(901));
+                assert_eq!(control.trial(accepted, |_| true)?, Some(901));
+                assert!(md.sample().is_none());
+                assert_eq!(kr.count(md.spatial()?)?, 1);
+                md.advance(5)?;
+                control.advance(5)?;
+                assert_eq!(md.system(), control.system());
+                assert_eq!(md.forces(), control.forces());
+                common::same_work(md.statistics(), control.statistics());
+                let delete = Edit::Delete(901);
+                let when = "step == 5 and atoms == 1 and gas.count == 0 and (gas.count == 0 or gas.rg > 0) and potential == 0";
+                assert_eq!(
+                    md.trial_if(delete.clone(), &mut md.trial_expression(when, &groups)?)?,
+                    Some(901)
+                );
+                assert_eq!(control.trial(delete, |_| true)?, Some(901));
+                md.advance(2)?;
+                control.advance(2)?;
+                assert_eq!(md.system(), control.system());
+                common::same_work(md.statistics(), control.statistics());
+                assert_eq!(
+                    md.trial_if(atom("Ne", 4.)?, &mut md.trial_expression("-0.5", &[])?)?,
+                    Some(902)
+                );
+            }
+        }
+    }
+    Ok(())
 }

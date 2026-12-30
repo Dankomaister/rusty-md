@@ -5,6 +5,7 @@ use super::{
 };
 use std::collections::BTreeSet;
 mod actions;
+mod expressions;
 mod setup;
 mod spatial;
 use setup::Setup;
@@ -50,28 +51,24 @@ pub(super) fn protocol(
             *declarations.entry(name.text.clone()).or_default() += 1;
         }
     }
-    let mut compiler = Compiler {
-        base,
-        source: &source,
-        cursor: 0,
-        setup: Setup::new(spec),
-        active: false,
-        files,
-        symbols: Symbols::new(),
-        initial_values: Symbols::new(),
-        declarations,
-        variables: 0,
-        results: 0,
-        groups: 0,
-        regions: 0,
-        anonymous: Vec::new(),
-    };
+    let mut compiler = Compiler::new(base, &source, spec, files, declarations);
     let mut code = compiler.block(0, 0)?;
     let setup = compiler.setup.at;
-    let spec = compiler.setup.finish()?;
+    let initialization = compiler.setup.initialization;
+    let original_cell = compiler.setup.original_cell;
+    let mut spec = compiler.setup.finish()?;
     compiler.files.check()?;
     preflight::resolve(&mut code, &spec, &mut vec![None; compiler.variables])?;
-    preflight::check(&code, &spec, compiler.results, compiler.variables)?;
+    preflight::check(
+        &code,
+        &spec,
+        initialization.repeats,
+        compiler.results,
+        compiler.variables,
+    )?;
+    if let Some(cell) = original_cell {
+        spec.system.cell = cell;
+    }
     let exports = compiler
         .symbols
         .into_iter()
@@ -86,6 +83,8 @@ pub(super) fn protocol(
     let initial = plan::analyze(&mut code);
     Ok(Protocol {
         spec,
+        initialization,
+        materialized: Default::default(),
         path: path.into(),
         files: compiler.files,
         setup,
@@ -100,6 +99,30 @@ pub(super) fn protocol(
 }
 
 impl<'a> Compiler<'a> {
+    fn new(
+        base: &'a Path,
+        source: &'a [Line],
+        spec: Option<SimulationSpec>,
+        files: files::Files,
+        declarations: BTreeMap<String, usize>,
+    ) -> Self {
+        Self {
+            base,
+            source,
+            cursor: 0,
+            setup: Setup::new(spec),
+            active: false,
+            files,
+            symbols: Symbols::new(),
+            initial_values: Symbols::new(),
+            declarations,
+            variables: 0,
+            results: 0,
+            groups: 0,
+            regions: 0,
+            anonymous: Vec::new(),
+        }
+    }
     fn slot(&mut self) -> usize {
         self.variables += 1;
         self.variables - 1

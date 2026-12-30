@@ -1,7 +1,7 @@
 //! Kept in its own test binary so unrelated tests cannot pollute the count.
 //! Include allocations in worker threads and the synchronous caller.
 mod common;
-use rusty_md::{Cell, Nep4, Potential, Sampling, Settings, Simulation, System};
+use rusty_md::{Backend, Cell, Nep4, Potential, Sampling, Settings, Simulation, System};
 use std::alloc::{GlobalAlloc, Layout, System as Allocator};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
@@ -43,7 +43,7 @@ fn no_allocations_between_rebuilds() {
         (crystal, zbl),
     ] {
         for backend in common::backends() {
-            for workers in [1, 3] {
+            for &workers in common::worker_counts(backend, &[1, 3]) {
                 for ensemble in common::ensembles() {
                     for (sampling, energy, virial) in [
                         (Sampling::None, 0, 0),
@@ -76,10 +76,15 @@ fn no_allocations_between_rebuilds() {
                         sim.set_temperature_ramp(65., 0.16).unwrap();
                         sim.advance(3).unwrap();
                         assert_eq!(ALLOCATIONS.load(SeqCst), before);
-                        sim.set_temperature_function(rusty_md::TargetInputs::Kinetic, |f| {
-                            50. + f.sample.time.sin()
-                        })
-                        .unwrap();
+                        if matches!(backend, Backend::Cuda(_)) {
+                            sim.set_temperature_expression("50 + sin(time)", &[])
+                                .unwrap();
+                        } else {
+                            sim.set_temperature_function(rusty_md::TargetInputs::Kinetic, |f| {
+                                50. + f.sample.time.sin()
+                            })
+                            .unwrap();
+                        }
                         let before = ALLOCATIONS.load(SeqCst);
                         sim.advance(3).unwrap();
                         assert_eq!(ALLOCATIONS.load(SeqCst), before);
@@ -108,13 +113,13 @@ fn no_allocations_between_rebuilds() {
     for (system, potential, workers) in [(ar, lj, pair_workers), (cluster, model.into(), 6)] {
         for backend in common::backends() {
             let settings = Settings {
-                workers,
+                workers: common::workers_for(backend, workers),
                 backend,
                 dt: 0.1,
                 ..Settings::default()
             };
             let mut sim = Simulation::new(system.clone(), potential.clone(), settings).unwrap();
-            assert_eq!(sim.statistics().active_workers, workers);
+            assert_eq!(sim.statistics().active_workers, active(backend, workers));
             let before = ALLOCATIONS.load(SeqCst);
             sim.advance(3).unwrap();
             assert_eq!(ALLOCATIONS.load(SeqCst), before);
@@ -137,13 +142,13 @@ fn idle_helpers() {
     for backend in common::backends() {
         let settings = Settings {
             backend,
-            workers: 5,
+            workers: common::workers_for(backend, 5),
             ..Settings::default()
         };
         for _ in 0..4 {
             let mut sim =
                 Simulation::new(system.clone(), common::laws()[0].clone(), settings).unwrap();
-            assert_eq!(sim.statistics().active_workers, 1);
+            assert_eq!(sim.statistics().active_workers, active(backend, 1));
             let before = ALLOCATIONS.load(SeqCst);
             sim.advance(64).unwrap();
             assert_eq!(ALLOCATIONS.load(SeqCst), before, "{settings:?}");
@@ -186,7 +191,7 @@ fn new_contacts() {
         for backend in common::backends() {
             let settings = Settings {
                 backend,
-                workers: 3,
+                workers: common::workers_for(backend, 3),
                 dt: 1.,
                 skin: 0.25,
                 ..Settings::default()
@@ -233,7 +238,7 @@ fn sparse_images() {
         system.velocities[N - 1][0] = 0.003;
         for law in &models {
             for backend in common::backends() {
-                for workers in [1, 4] {
+                for &workers in common::worker_counts(backend, &[1, 4]) {
                     let settings = Settings {
                         backend,
                         workers,
@@ -266,7 +271,7 @@ fn post_edit_steps() {
                 system,
                 law,
                 Settings {
-                    workers: 4,
+                    workers: common::workers_for(backend, 4),
                     backend,
                     dt: 0.001,
                     ..Settings::default()
@@ -324,10 +329,20 @@ fn spatial_feedback() {
     run 1 step";
     let p = rusty_md::Protocol::compile(source, "examples/feedback.rmd").unwrap();
     for backend in common::backends() {
-        let mut md = p.execute(backend, 2, std::io::sink()).unwrap().simulation;
+        let mut md = p
+            .execute(backend, common::workers_for(backend, 2), std::io::sink())
+            .unwrap()
+            .simulation;
         let before = ALLOCATIONS.load(SeqCst);
         md.advance(9).unwrap();
         assert_eq!(ALLOCATIONS.load(SeqCst), before);
         assert_eq!(md.statistics().neighbor_builds, 1);
+    }
+}
+
+fn active(backend: Backend, workers: usize) -> usize {
+    match backend {
+        Backend::Cuda(devices) => devices.ordinals().count(),
+        _ => workers,
     }
 }

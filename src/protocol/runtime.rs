@@ -16,6 +16,8 @@ fn prepare<'a>(
         out,
     };
     let env = Environment {
+        #[cfg(feature = "cuda")]
+        device: Default::default(),
         vars: vec![Number::Int(0); protocol.variables],
         groups: vec![None; protocol.groups],
         regions: vec![None; protocol.regions],
@@ -47,7 +49,12 @@ pub(super) fn check_initial(protocol: &Protocol, md: Simulation) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn execute(protocol: &Protocol, md: Simulation, out: &mut dyn Write) -> Result<Run> {
+pub(super) fn execute(
+    protocol: &Protocol,
+    md: Simulation,
+    out: &mut dyn Write,
+    export: bool,
+) -> Result<Run> {
     let (mut engine, mut env) = prepare(protocol, md, out);
     engine.block(&protocol.code, &mut env, &mut Schedule::default())?;
     for (path, (at, file)) in &mut engine.files {
@@ -55,14 +62,28 @@ pub(super) fn execute(protocol: &Protocol, md: Simulation, out: &mut dyn Write) 
             .map_err(|e| at.error(format!("{}: {e}", path.display())))?;
     }
     engine.out.flush()?;
-    let readings = protocol
-        .exports
-        .iter()
-        .filter_map(|(name, &slot)| {
-            let result = env.results[slot].as_ref()?.track.borrow();
-            Some((name.clone(), result.reading()?.clone()))
-        })
-        .collect();
+    let mut readings = BTreeMap::new();
+    if !export {
+        return Ok(Run {
+            simulation: engine.md,
+            readings,
+        });
+    }
+    for (name, &slot) in &protocol.exports {
+        let Some(result) = env.results[slot].as_ref() else {
+            continue;
+        };
+        #[cfg(feature = "cuda")]
+        if let Some(g) = engine.md.gpu() {
+            if let Some(data) = result.device.as_ref().unwrap().read(g)? {
+                readings.insert(name.clone(), data);
+            }
+            continue;
+        }
+        if let Some(data) = result.track.borrow().reading() {
+            readings.insert(name.clone(), data.clone());
+        }
+    }
     Ok(Run {
         simulation: engine.md,
         readings,
@@ -138,6 +159,11 @@ impl Engine<'_> {
         schedule: &mut Schedule,
     ) -> Result<Flow> {
         use Instruction::*;
+        #[cfg(feature = "cuda")]
+        if matches!(&stmt.instruction, Group(..) | Region(..) | Define(..)) {
+            env.device.invalidate();
+        }
+
         let ctx = Context {
             env,
             md: &self.md,
@@ -168,6 +194,23 @@ impl Engine<'_> {
                     }
                     Bath::Function { thermostat, value } => {
                         let step = self.md.step();
+                        #[cfg(feature = "cuda")]
+                        if self.md.gpu().is_some() {
+                            let formula = value.device(&ctx);
+                            let at = stmt.at;
+                            self.md
+                                .gpu_mut()
+                                .unwrap()
+                                .prescribe(
+                                    formula,
+                                    value.need(),
+                                    Some(thermostat.at(1.)),
+                                    !value.fixed_when_captured(),
+                                    Some(format!("{}:{}: ", at.line, at.column)),
+                                )
+                                .map_err(|e| Error(format!("{e} at step {step}")))?;
+                            return Ok(Flow::Next);
+                        }
                         // Ordinary values, including loop indices, are
                         // captured once. Only live dependencies need the
                         // driven integrator or a compiled callback.
@@ -186,7 +229,16 @@ impl Engine<'_> {
                     }
                 }
             }
-            Store(slot, expr) => env.vars[*slot] = expr.eval(&ctx)?,
+            Store(slot, expr) => {
+                #[cfg(feature = "cuda")]
+                if let Some(g) = self.md.gpu() {
+                    let result = crate::cuda::Publication::new(g)?;
+                    expr.publish(g, &ctx, None, &result)?;
+                    env.device.set(*slot, result);
+                    return Ok(Flow::Next);
+                }
+                env.vars[*slot] = expr.eval(&ctx)?;
+            }
             Run(duration) => {
                 let target = duration.target(&ctx)?;
                 while self.md.step() < target {
@@ -197,8 +249,23 @@ impl Engine<'_> {
                         Need::Forces
                     };
                     let need = schedule.prepare(stop, end)?;
-                    self.md
-                        .segment(stop - self.md.step(), Some(need), &mut |_| {})?;
+                    #[cfg(feature = "cuda")]
+                    if schedule.defer(&self.md, stop, need)? && stop < target {
+                        continue;
+                    }
+                    #[cfg(feature = "cuda")]
+                    if schedule.queue.pending() {
+                        self.md
+                            .sampled_segment(stop, need, &mut schedule.queue)
+                            .map_err(|e| match schedule.queue.failed {
+                                Some(i) => schedule.events[i].at.annotate(e),
+                                None => e,
+                            })?;
+                    } else {
+                        self.md.segment(stop - self.md.step(), Some(need))?;
+                    }
+                    #[cfg(not(feature = "cuda"))]
+                    self.md.segment(stop - self.md.step(), Some(need))?;
                     for (event, after) in schedule.ready() {
                         self.perform(&event.action, &event.env, event.at, after)
                             .map_err(|e| event.at.annotate(e))?;
@@ -219,7 +286,18 @@ impl Engine<'_> {
                         last: None,
                     },
                 };
+                #[cfg(feature = "cuda")]
+                let device = match &track {
+                    Track::Measurement(m) => m.publication(),
+                    Track::Value { .. } => self
+                        .md
+                        .gpu()
+                        .map(crate::cuda::Publication::new)
+                        .transpose()?,
+                };
                 env.results[*slot] = Some(Rc::new(Computation {
+                    #[cfg(feature = "cuda")]
+                    device,
                     track: RefCell::new(track),
                     watch: RefCell::default(),
                 }));
@@ -257,6 +335,8 @@ impl Engine<'_> {
                     return invalid("loop stride must be nonzero");
                 }
                 while (if by > 0 { i < end } else { i > end }) || (*inclusive && i == end) {
+                    #[cfg(feature = "cuda")]
+                    env.device.invalidate();
                     env.vars[*index] = Number::Int(i);
                     if self.local(body, env, schedule)? == Flow::Break {
                         break;
@@ -298,6 +378,17 @@ impl Engine<'_> {
             Action::Sample(slot, _) => {
                 let result = env.result(*slot);
                 let mut track = result.track.borrow_mut();
+                #[cfg(feature = "cuda")]
+                if let Some(g) = self.md.gpu() {
+                    match &mut *track {
+                        Track::Measurement(m) => m.update_device(g)?,
+                        Track::Value { expr, group, .. } => {
+                            expr.publish(g, &ctx, group.as_ref(), result.device.as_ref().unwrap())?
+                        }
+                    }
+                    self.md.published();
+                    return Ok(());
+                }
                 match &mut *track {
                     Track::Value { expr, group, last } => {
                         let subset = group
@@ -343,26 +434,67 @@ impl Engine<'_> {
                 }
             }
             Action::Write(format, dest) => {
-                let subset = dest
-                    .group
-                    .map(|h| self.md.subset(env.group(h), format.inputs().fields))
+                let open = destination(self.paths, &mut self.files, &mut *self.out, dest, at);
+                let group = dest.group.map(|h| env.group(h));
+                #[cfg(feature = "cuda")]
+                if let Some(g) = self.md.gpu() {
+                    let stream = match format {
+                        Format::Print(_) | Format::Thermo => {
+                            env.device.render(&ctx, at, format, group, &mut self.row)?;
+                            let stream = open()?;
+                            stream.write_all(&self.row)?;
+                            stream
+                        }
+                        Format::Xyz => {
+                            let selected;
+                            let system = if let Some(group) = group {
+                                selected = g.selected_system(group)?;
+                                &selected
+                            } else {
+                                g.system()?
+                            };
+                            system.write_frame(
+                                open,
+                                Some((self.md.step(), self.md.time())),
+                                None,
+                            )?
+                        }
+                        Format::Result(..) => write(format, &ctx, &mut self.row, open)?,
+                    };
+                    if dest.flush {
+                        stream.flush()?;
+                    }
+                    return Ok(());
+                }
+                let subset = group
+                    .map(|g| self.md.subset(g, format.inputs().fields))
                     .transpose()?;
                 let scoped = Context {
                     subset: subset.as_ref(),
                     ..ctx
                 };
-                let writer = write(format, &scoped, &mut self.row, || {
-                    if let Some(path) = &dest.path {
-                        writer(self.paths, &mut self.files, path, at)
-                    } else {
-                        Ok(&mut *self.out)
-                    }
-                })?;
+                let writer = write(format, &scoped, &mut self.row, open)?;
                 if dest.flush {
                     writer.flush()?;
                 }
             }
             Action::Modify(change) => {
+                #[cfg(feature = "cuda")]
+                if ctx.md.gpu().is_some() && !matches!(change, Change::DeleteGroup(_)) {
+                    let mut program = env.device.edit(&ctx, at, change)?;
+                    if let Change::Random(r) = change
+                        && let Some(path) = &r.log
+                    {
+                        let before = self.md.try_sample()?.and_then(|s| s.potential).unwrap();
+                        let result = program
+                            .apply(self.md.gpu_mut().unwrap(), after.max(Need::Energy), true)
+                            .map(Option::unwrap);
+                        self.log_placement(path, at, before, result)?;
+                    } else {
+                        program.apply(self.md.gpu_mut().unwrap(), after, false)?;
+                    }
+                    return Ok(());
+                }
                 let vector = |v: &[Expr; 3]| -> Result<[f64; 3]> {
                     Ok([
                         v[0].eval(&ctx)?.float(),
@@ -377,48 +509,21 @@ impl Engine<'_> {
                     }
                     Change::Random(ins) => {
                         let placement = ins.resolve(&ctx)?;
-                        let event = self.insertions.entry(placement.seed).or_default();
-                        let next = event
+                        let next = self
+                            .insertions
+                            .get(&placement.seed)
+                            .copied()
+                            .unwrap_or_default()
                             .checked_add(1)
                             .ok_or_else(|| Error("insertion counter overflow".into()))?;
                         if let Some(path) = &ins.log {
                             let before = self.md.sample().and_then(|s| s.potential).unwrap();
                             let result = self.md.place(&placement, next, after.max(Need::Energy));
-                            let md = &self.md;
-                            let (step, time) = (md.step(), md.time());
-                            // Both success and failure are intentional log records.
-                            let log = writer(self.paths, &mut self.files, path, at)?;
-                            match &result {
-                                Ok(p) => {
-                                    let after = md.sample().and_then(|s| s.potential).unwrap();
-                                    let peak = md.cpu().max_force(md.forces(), None);
-                                    write!(log, "accepted {step} {time} {} {}", p.id, p.attempts)?;
-                                    if let Some(([x, y, z], r)) = p.sphere {
-                                        write!(log, " {x} {y} {z} {r}")?;
-                                    } else {
-                                        write!(log, " - - - -")?;
-                                    }
-                                    for v in p.position.into_iter().chain(p.velocity) {
-                                        write!(log, " {v}")?;
-                                    }
-                                    write!(log, " {before} {after} {peak}")?;
-                                    for d in &p.closest {
-                                        if let Some(v) = d {
-                                            write!(log, " {v}")?;
-                                        } else {
-                                            write!(log, " -")?;
-                                        }
-                                    }
-                                    writeln!(log)?;
-                                }
-                                Err(e) => writeln!(log, "failed {step} {time} {e}")?,
-                            }
-                            log.flush()?;
-                            result?;
+                            self.log_placement(path, at, before, result)?;
                         } else {
                             self.md.place(&placement, next, after)?;
                         }
-                        *event = next;
+                        self.insertions.insert(placement.seed, next);
                         return Ok(());
                     }
                     Change::Delete(id) => Edit::Delete(id.eval(&ctx)?.integer("atom ID")?),
@@ -438,6 +543,64 @@ impl Engine<'_> {
             }
         }
         Ok(())
+    }
+    fn log_placement(
+        &mut self,
+        path: &PathBuf,
+        at: At,
+        before: f64,
+        result: Result<crate::spatial::Placement>,
+    ) -> Result<()> {
+        let md = &self.md;
+        let (step, time) = (md.step(), md.time());
+        let peak = if result.is_ok() { md.max_force()? } else { 0. };
+        let after = if result.is_ok() {
+            md.try_sample()?.and_then(|s| s.potential)
+        } else {
+            None
+        };
+        // Both success and failure are intentional log records.
+        let log = writer(self.paths, &mut self.files, path, at)?;
+        match &result {
+            Ok(p) => {
+                let after = after.unwrap();
+                write!(log, "accepted {step} {time} {} {}", p.id, p.attempts)?;
+                if let Some(([x, y, z], r)) = p.sphere {
+                    write!(log, " {x} {y} {z} {r}")?;
+                } else {
+                    write!(log, " - - - -")?;
+                }
+                for v in p.position.into_iter().chain(p.velocity) {
+                    write!(log, " {v}")?;
+                }
+                write!(log, " {before} {after} {peak}")?;
+                for d in &p.closest {
+                    if let Some(v) = d {
+                        write!(log, " {v}")?;
+                    } else {
+                        write!(log, " -")?;
+                    }
+                }
+                writeln!(log)?;
+            }
+            Err(e) => writeln!(log, "failed {step} {time} {e}")?,
+        }
+        log.flush()?;
+        result?;
+        Ok(())
+    }
+}
+
+fn destination<'a>(
+    paths: &'a files::Files,
+    files: &'a mut files::Writers,
+    out: &'a mut dyn Write,
+    dest: &'a Destination,
+    at: At,
+) -> impl FnOnce() -> Result<&'a mut dyn Write> + 'a {
+    move || match &dest.path {
+        Some(path) => writer(paths, files, path, at),
+        None => Ok(out),
     }
 }
 
@@ -468,7 +631,7 @@ fn write<'a>(
     match format {
         Format::Xyz => {
             return md
-                .system()
+                .try_system()?
                 .write_frame(open, Some((md.step(), md.time())), ctx.mask());
         }
         Format::Thermo => {
@@ -493,9 +656,16 @@ fn write<'a>(
         }
         Format::Result(slot, name) => {
             let data = ctx.env.result(*slot).track.borrow();
-            let r = data
-                .reading()
-                .ok_or_else(|| Error(format!("{name} has no sample yet")))?;
+            #[cfg(feature = "cuda")]
+            let device = if let Some(g) = md.gpu() {
+                ctx.env.result(*slot).device.as_ref().unwrap().read(g)?
+            } else {
+                None
+            };
+            let reading = data.reading();
+            #[cfg(feature = "cuda")]
+            let reading = device.as_ref().or(reading);
+            let r = reading.ok_or_else(|| Error(format!("{name} has no sample yet")))?;
             out = open()?;
             let prefix = |out: &mut dyn Write| {
                 write!(

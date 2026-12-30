@@ -8,15 +8,27 @@ use std::collections::BTreeSet;
 pub(super) fn check(
     code: &Block,
     spec: &SimulationSpec,
+    repeats: Option<[usize; 3]>,
     results: usize,
     variables: usize,
 ) -> Result<()> {
+    // Replication assigns fresh IDs deterministically. Preflight needs
+    // this set, never the replicated Cartesian arrays or random velocities.
+    let mut ids = spec.system.ids.clone();
+    if let Some(repeats) = repeats {
+        let count = ids.len() * repeats.iter().product::<usize>();
+        let mut fresh = IdSource::new(&ids);
+        while ids.len() < count {
+            ids.push(fresh.peek()?);
+            fresh.consume();
+        }
+    }
     Facts {
         dt: spec.dt,
         step: 0,
-        ids: Some(spec.system.ids.iter().copied().collect()),
+        ids: Some(ids.iter().copied().collect()),
         deleted: BTreeSet::new(),
-        fresh: IdSource::new(&spec.system.ids),
+        fresh: IdSource::new(&ids),
         calculations: vec![None; results],
         available: vec![false; results],
         first: BTreeMap::new(),

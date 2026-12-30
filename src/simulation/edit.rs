@@ -44,7 +44,38 @@ enum Proposal<'a> {
     Remove(&'a [u8]),
 }
 
-pub(super) type Decision<'a> = dyn FnMut(Frame<'_>) -> bool + 'a;
+/// An edit acceptance test compiled by [Simulation::trial_expression].
+/// Keep it across calls to [Simulation::trial_if] to reuse the expression
+/// and its backend work buffers.
+pub struct TrialCondition(Condition);
+
+type Test = dyn Fn(SpatialState<'_>) -> Result<bool> + Send + Sync;
+
+enum Condition {
+    Host(Box<Test>),
+    #[cfg(feature = "cuda")]
+    Device(Box<crate::cuda::TrialTest>),
+}
+
+impl TrialCondition {
+    pub(crate) fn host(
+        f: impl Fn(SpatialState<'_>) -> Result<bool> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Condition::Host(Box::new(f)))
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn device(test: crate::cuda::TrialTest) -> Self {
+        Self(Condition::Device(Box::new(test)))
+    }
+}
+
+pub(crate) enum Decision<'a> {
+    Callback(&'a mut dyn FnMut(Frame<'_>) -> bool),
+    Predicate(&'a Test),
+    #[cfg(feature = "cuda")]
+    Device(&'a mut crate::cuda::TrialTest),
+}
 
 impl Simulation {
     /// Insert one atom and return its fresh ID. The force at this same
@@ -53,7 +84,7 @@ impl Simulation {
         Ok(self
             .change(
                 Edit::Insert(atom),
-                self.settings().sampling.at(self.step()),
+                self.options().sampling.at(self.step()),
                 None,
             )?
             .unwrap())
@@ -63,7 +94,7 @@ impl Simulation {
     pub fn delete(&mut self, id: AtomId) -> Result<()> {
         self.change(
             Edit::Delete(id),
-            self.settings().sampling.at(self.step()),
+            self.options().sampling.at(self.step()),
             None,
         )?;
         Ok(())
@@ -80,16 +111,44 @@ impl Simulation {
     ) -> Result<Option<AtomId>> {
         self.change(
             edit,
-            self.settings().sampling.at(self.step()),
-            Some(&mut accept),
+            self.options().sampling.at(self.step()),
+            Some(Decision::Callback(&mut accept)),
         )
+    }
+
+    /// Evaluate a proposed change with a compiled [TrialCondition].
+    /// The condition sees the full sample, updated counters and candidate
+    /// population. Return the affected ID on acceptance or None on rejection.
+    /// Rejection and evaluation errors leave the trajectory unchanged.
+    ///
+    /// CUDA evaluates the condition on the device and reads its decision
+    /// and status. Use [Self::trial] to inspect the full candidate on the host.
+    pub fn trial_if(
+        &mut self,
+        edit: Edit,
+        condition: &mut TrialCondition,
+    ) -> Result<Option<AtomId>> {
+        let decide = match &mut condition.0 {
+            #[cfg(feature = "cuda")]
+            Condition::Device(t) if self.gpu().is_some() => Decision::Device(t),
+            #[cfg(feature = "cuda")]
+            Condition::Host(_) if self.gpu().is_some() => {
+                return invalid("compile this trial condition on the selected CUDA backend");
+            }
+            #[cfg(feature = "cuda")]
+            Condition::Device(_) => {
+                return invalid("compile this trial condition on the CPU backend");
+            }
+            Condition::Host(f) => Decision::Predicate(&**f),
+        };
+        self.change(edit, self.options().sampling.at(self.step()), Some(decide))
     }
 
     pub(crate) fn change(
         &mut self,
         edit: Edit,
         need: Need,
-        decide: Option<&mut Decision<'_>>,
+        decide: Option<Decision<'_>>,
     ) -> Result<Option<AtomId>> {
         self.apply(Proposal::One(edit), need, decide)
     }
@@ -97,7 +156,7 @@ impl Simulation {
     /// Remove all current members atomically. An empty group is a no-op.
     /// The count is returned, and removing the final atom is forbidden.
     pub fn delete_group(&mut self, group: &crate::spatial::Group) -> Result<usize> {
-        self.remove_group(group, self.settings().sampling.at(self.step()))
+        self.remove_group(group, self.options().sampling.at(self.step()))
     }
 
     pub(crate) fn remove_group(
@@ -105,6 +164,11 @@ impl Simulation {
         group: &crate::spatial::Group,
         need: Need,
     ) -> Result<usize> {
+        self.require_valid()?;
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu_mut() {
+            return g.remove(group, need);
+        }
         let mask = group.mask(self.spatial()?)?;
         let n = mask.iter().map(|&m| m as usize).sum();
         if n != 0 {
@@ -117,13 +181,21 @@ impl Simulation {
         &mut self,
         edit: Proposal<'_>,
         need: Need,
-        decide: Option<&mut Decision<'_>>,
+        decide: Option<Decision<'_>>,
     ) -> Result<Option<AtomId>> {
         self.require_valid()?;
         let evaluation = need.max(self.target_need());
-        let current = &self.state;
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.gpu_mut() {
+            return match edit {
+                Proposal::One(edit) => g.edit(edit, need, decide),
+                Proposal::Remove(_) => unreachable!("host mask in CUDA edit"),
+            };
+        }
+        let host = self.host_mut();
+        let current = &host.state;
         let s = &current.system;
-        let candidate = self
+        let candidate = host
             .candidate
             .get_or_insert_with(|| Box::new(State::new(s.clone(), current.options, current.cpu)));
         let atoms = &mut candidate.system;
@@ -137,7 +209,7 @@ impl Simulation {
                 if atom.species.is_empty() || atom.species.contains(char::is_whitespace) {
                     return invalid("atom species must be a nonempty word");
                 }
-                let id = self.ids.peek()?;
+                let id = host.ids.peek()?;
                 atoms.ids.push(id);
                 atoms.positions.push(atom.position);
                 atoms.velocities.push(atom.velocity);
@@ -180,7 +252,7 @@ impl Simulation {
         candidate.stats.particle_edits += 1;
         // The previous per-site cost estimates describe unrelated rows.
         candidate.stats.active_workers = 0;
-        if !self.program.get_mut().edit(candidate, evaluation, decide)? {
+        if !host.program.get_mut().edit(candidate, evaluation, decide)? {
             return Ok(None);
         }
         // Feedback may have needed more reductions than the public sample.
@@ -195,9 +267,9 @@ impl Simulation {
             }
         }
         if candidate.system.ids.len() > s.ids.len() {
-            self.ids.consume();
+            host.ids.consume();
         }
-        std::mem::swap(&mut self.state, candidate);
+        std::mem::swap(&mut host.state, candidate);
         #[cfg(feature = "profile-workers")]
         self.update_profiles();
         Ok(Some(id))
@@ -209,7 +281,7 @@ impl<K: Kernel> Verlet<K> {
         &mut self,
         s: &mut State,
         need: Need,
-        decide: Option<&mut Decision<'_>>,
+        decide: Option<Decision<'_>>,
     ) -> Result<bool> {
         let mut control = self.control;
         control.resize(
@@ -228,11 +300,20 @@ impl<K: Kernel> Verlet<K> {
         }
         if let Some(accept) = decide {
             let sample = s.sample.unwrap();
-            if !accept(Frame {
-                sample,
-                system: &s.system,
-                forces: &s.output.force,
-            }) {
+            let keep = match accept {
+                Decision::Callback(f) => f(s.frame(sample)),
+                Decision::Predicate(test) => {
+                    let mut view = s.spatial(Some(sample), Workers::Feedback(&evaluator.team));
+                    // Two rejected candidates at the same step can have the
+                    // same edit counter and IDs but different atoms. Never
+                    // reuse masks or moments under the next proposal's key.
+                    view.revision.trajectory = next_trajectory();
+                    test(view)?
+                }
+                #[cfg(feature = "cuda")]
+                Decision::Device(_) => unreachable!("device expression on CPU"),
+            };
+            if !keep {
                 return Ok(false);
             }
             s.capture(need, bath)?;
@@ -251,10 +332,7 @@ mod tests {
     #[test]
     fn svr_uses_absolute_draw_and_updated_chi_square_dimension() {
         let (temperature, tau, seed, dt) = (200., 55., 417, 0.3);
-        for backend in [Backend::Portable, Backend::Avx512] {
-            if !backend.is_available() {
-                continue;
-            }
+        for backend in crate::test_hardware::backends() {
             let mut s =
                 System::new(Cell::orthorhombic([50.; 3]).unwrap(), ["Ar"], vec![[0.; 3]]).unwrap();
             s.thermalize(100., 5).unwrap();
@@ -267,7 +345,7 @@ mod tests {
             let options = Settings {
                 backend,
                 dt,
-                workers: 3,
+                workers: crate::test_hardware::workers_for(backend, 3),
                 sampling: Sampling::Full(1),
                 ensemble: Ensemble::Svr {
                     temperature,

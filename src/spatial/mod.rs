@@ -31,7 +31,7 @@
 //! # Ok(())
 //! # }
 //! ```
-mod region;
+pub(crate) mod region;
 pub use region::Region;
 mod group;
 mod periodic;
@@ -42,7 +42,7 @@ mod wide;
 pub use group::{AtomProperty, Comparison, Group, MassMoments, Selection};
 pub use placement::{Insertion, Placement};
 
-use crate::{Backend, Result, Sample, System, Vec3, invalid};
+use crate::{Backend, Result, Sample, System, Vec3, invalid, simulation::Need};
 use std::sync::{Arc, Mutex};
 
 /// Read-only inputs for live geometry and selection parameters. Use the
@@ -50,10 +50,7 @@ use std::sync::{Arc, Mutex};
 /// on steps and edits, independently of any output schedule.
 #[derive(Clone, Copy)]
 pub struct SpatialState<'a> {
-    /// Resident atoms, with unwrapped coordinates and stable IDs.
-    pub(crate) system: &'a System,
-    /// Current forces in resident atom order.
-    pub(crate) forces: &'a [Vec3],
+    pub(crate) source: Source<'a>,
     /// Quantities available at this observation boundary.
     pub(crate) sample: Option<Sample>,
     /// Absolute completed step.
@@ -65,9 +62,15 @@ pub struct SpatialState<'a> {
     pub(crate) skin: f64,
     pub(crate) builds: u64,
     pub(crate) evaluations: u64,
-    pub(crate) cpu: crate::simulation::Cpu,
     pub(crate) workers: crate::simulation::Workers<'a>,
     pub(crate) revision: Revision,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    Host(&'a System, &'a [Vec3], crate::simulation::Cpu),
+    #[cfg(feature = "cuda")]
+    Device(&'a crate::cuda::Resident),
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +99,7 @@ type Resolve<T> = dyn Fn(SpatialState<'_>) -> Result<T> + Send + Sync;
 /// A named or anonymous geometric dependency. Clones share a resolved
 /// shape. A live resolver must be a pure function of the supplied state.
 #[derive(Clone)]
-pub struct Geometry(Arc<Definition>);
+pub struct Geometry(Arc<Definition>, pub(crate) Need);
 
 type Update = dyn FnMut(SpatialState<'_>) -> Result<Region> + Send;
 
@@ -106,35 +109,98 @@ struct Resolver {
 }
 
 enum Definition {
+    #[cfg(feature = "cuda")]
+    Device(crate::cuda::Formula),
     Fixed(Region),
     Live(Mutex<Resolver>),
 }
 
 impl From<Region> for Geometry {
     fn from(value: Region) -> Self {
-        Self(Arc::new(Definition::Fixed(value)))
+        Self(Arc::new(Definition::Fixed(value)), Need::Forces)
     }
 }
 
 impl Geometry {
+    #[cfg(feature = "cuda")]
+    pub(crate) fn device(program: crate::cuda::Formula) -> Self {
+        Self(Arc::new(Definition::Device(program)), Need::Forces)
+    }
+    #[cfg(feature = "cuda")]
+    fn compiled(&self) -> bool {
+        matches!(&*self.0, Definition::Device(_))
+    }
+    #[cfg(feature = "cuda")]
+    fn compose(self, code: u32, other: Option<Self>) -> Self {
+        use crate::cuda::{Formula, region::Spec};
+        let need = self.1.max(other.as_ref().map_or(Need::Forces, |r| r.1));
+        let mut g = Self::device(Formula::new(move |b| {
+            let a = self.compile(b)?;
+            let right = other
+                .as_ref()
+                .map(|r| r.compile(b))
+                .transpose()?
+                .unwrap_or(0);
+            Ok(b.shape(Spec {
+                code,
+                a,
+                b: right,
+                ..Spec::default()
+            }))
+        }));
+        g.1 = need;
+        g
+    }
+    #[cfg(feature = "cuda")]
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+    #[cfg(feature = "cuda")]
+    pub(crate) fn compile(&self, b: &mut crate::cuda::Builder<'_>) -> Result<usize> {
+        match self.0.as_ref() {
+            Definition::Fixed(r) => r.compile(b),
+            Definition::Device(x) => x.lower(b),
+            Definition::Live(_) => {
+                invalid("CUDA cannot execute a host geometry closure. Use a device expression")
+            }
+        }
+    }
+
     /// Prepare a live expression without evaluating it. Only a use in a
     /// new state invokes the resolver. A failed evaluation is never cached.
     pub fn live(f: impl Fn(SpatialState<'_>) -> Result<Region> + Send + Sync + 'static) -> Self {
-        Self::update(f)
+        Self::update(Need::Forces, f)
     }
 
-    fn update(f: impl FnMut(SpatialState<'_>) -> Result<Region> + Send + 'static) -> Self {
-        Self(Arc::new(Definition::Live(Mutex::new(Resolver {
-            evaluate: Box::new(f),
-            last: None,
-        }))))
+    fn update(
+        need: Need,
+        f: impl FnMut(SpatialState<'_>) -> Result<Region> + Send + 'static,
+    ) -> Self {
+        Self(
+            Arc::new(Definition::Live(Mutex::new(Resolver {
+                evaluate: Box::new(f),
+                last: None,
+            }))),
+            need,
+        )
     }
 
     /// Resolve once for this state, even when shared between several uses.
     pub fn resolve(&self, state: SpatialState<'_>) -> Result<Region> {
         match self.0.as_ref() {
             Definition::Fixed(shape) => Ok(shape.clone()),
+            #[cfg(feature = "cuda")]
+            Definition::Device(x) => state
+                .device()
+                .ok_or_else(|| crate::Error("region belongs to CUDA".into()))?
+                .resolve(x),
             Definition::Live(resolver) => {
+                #[cfg(feature = "cuda")]
+                if state.device().is_some() {
+                    return invalid(
+                        "CUDA cannot execute a host geometry closure. Use a device expression",
+                    );
+                }
                 let _guard = Visit::enter(Arc::as_ptr(&self.0) as usize)?;
                 let Resolver { evaluate, last } = &mut *resolver.lock().unwrap();
                 if let Some((revision, shape)) = &*last
@@ -152,17 +218,58 @@ impl Geometry {
 }
 
 impl<'a> SpatialState<'a> {
-    /// Atoms at this boundary.
+    pub(crate) fn cpu(self) -> crate::simulation::Cpu {
+        match self.source {
+            Source::Host(_, _, cpu) => cpu,
+            #[cfg(feature = "cuda")]
+            Source::Device(_) => unreachable!("CPU operation in a device selection"),
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn device(self) -> Option<&'a crate::cuda::Resident> {
+        match self.source {
+            Source::Device(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    /// Atoms at this boundary. Explicitly reads back a CUDA system.
     pub fn system(self) -> &'a System {
-        self.system
+        self.try_system().expect("reading the spatial system")
+    }
+    /// Request the system, returning any device error. Shares its readback
+    /// with [Simulation::try_system](crate::Simulation::try_system).
+    pub fn try_system(self) -> Result<&'a System> {
+        match self.source {
+            Source::Host(s, _, _) => Ok(s),
+            #[cfg(feature = "cuda")]
+            Source::Device(g) => g.system(),
+        }
     }
     /// Forces in atom order.
     pub fn forces(self) -> &'a [Vec3] {
-        self.forces
+        self.try_forces().expect("reading the spatial forces")
+    }
+    /// Request the force array separately from positions and velocities.
+    pub fn try_forces(self) -> Result<&'a [Vec3]> {
+        match self.source {
+            Source::Host(_, f, _) => Ok(f),
+            #[cfg(feature = "cuda")]
+            Source::Device(g) => g.forces(),
+        }
     }
     /// Current thermodynamic sample if requested.
     pub fn sample(self) -> Option<Sample> {
-        self.sample
+        self.try_sample().expect("reading the spatial observation")
+    }
+    /// Read just the scheduled observation, returning any device error.
+    pub fn try_sample(self) -> Result<Option<Sample>> {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.device() {
+            return g.sample();
+        }
+        Ok(self.sample)
     }
     /// Number of completed steps.
     pub fn step(self) -> u64 {
@@ -174,11 +281,24 @@ impl<'a> SpatialState<'a> {
     }
     /// Current thermostat setting in K, if any.
     pub fn target_temperature(self) -> Option<f64> {
-        self.target
+        self.try_target_temperature()
+            .expect("reading the thermostat target")
+    }
+    /// Request the effective target in K, returning any device error.
+    pub fn try_target_temperature(self) -> Result<Option<f64>> {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.device() {
+            return Ok(g.current_options()?.ensemble.temperature());
+        }
+        Ok(self.target)
     }
     /// The selected execution backend.
     pub fn backend(self) -> Backend {
-        self.cpu.backend()
+        #[cfg(feature = "cuda")]
+        if let Some(g) = self.device() {
+            return g.options.backend;
+        }
+        self.cpu().backend()
     }
 }
 

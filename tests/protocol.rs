@@ -1,9 +1,12 @@
 mod common;
 use common::{backends, close, ensembles, laws};
 use rusty_md::{
-    Atom, Backend, Cell, Ensemble, Nep4, Protocol, Sampling, Settings, Simulation, SimulationSpec,
-    System,
+    Atom, Backend, Cell, Ensemble, Initialization, Nep4, Protocol, Sampling, SimulationSpec, System,
 };
+
+fn primary() -> Backend {
+    common::required_cuda().unwrap_or(Backend::Portable)
+}
 
 fn spec() -> SimulationSpec {
     let mut system = System::new(
@@ -21,7 +24,7 @@ fn script(source: &str) -> (rusty_md::protocol::Run, String) {
     let mut text = Vec::new();
     let result = Protocol::from_spec(spec(), source, "test.rmd")
         .unwrap()
-        .execute(Backend::Portable, 2, &mut text)
+        .execute(primary(), common::workers_for(primary(), 2), &mut text)
         .unwrap();
     (result, String::from_utf8(text).unwrap())
 }
@@ -113,7 +116,11 @@ output print "read" step v.samples v.time now u v initial
     assert_eq!(work.virial_evaluations, 0);
     assert_eq!(work.energy_evaluations, 4); // 0, 4, 7, 8
     let mut reference = spec()
-        .start(Backend::Portable, 2, Sampling::Full(1))
+        .start(
+            primary(),
+            common::workers_for(primary(), 2),
+            Sampling::Full(1),
+        )
         .unwrap();
     let initial = reference.sample().unwrap().total_energy().unwrap();
     let mut u = vec![];
@@ -159,11 +166,13 @@ run 2 fs
             initial.dt = 0.5;
             let mut reference = initial
                 .clone()
-                .start(backend, 3, Sampling::Full(1))
+                .start(backend, common::workers_for(backend, 3), Sampling::Full(1))
                 .unwrap();
             let protocol = Protocol::from_spec(initial.clone(), body, "simultaneous.rmd").unwrap();
             let mut log = vec![];
-            let actual = protocol.execute(backend, 3, &mut log).unwrap();
+            let actual = protocol
+                .execute(backend, common::workers_for(backend, 3), &mut log)
+                .unwrap();
             let mut expected = String::new();
             let base = reference.sample().unwrap().potential.unwrap();
             for step in (2..=10).step_by(2) {
@@ -194,7 +203,7 @@ run 2 fs
             let extra = format!("output print pressure every 1 step\n{body}");
             let other = Protocol::from_spec(initial, &extra, "more-output.rmd")
                 .unwrap()
-                .execute(backend, 3, std::io::sink())
+                .execute(backend, common::workers_for(backend, 3), std::io::sink())
                 .unwrap();
             assert_eq!(actual.simulation.system(), other.simulation.system());
             assert_eq!(actual.simulation.forces(), other.simulation.forces());
@@ -280,23 +289,29 @@ fn every_family_ensemble_and_backend_use_the_same_rust_specification() {
             );
             let protocol = Protocol::compile(&script, "cross.rmd").unwrap();
             for backend in backends() {
-                let mut s = System::read_xyz(system).unwrap();
-                s.thermalize(44., 751).unwrap();
-                let mut reference = Simulation::new(
-                    s,
-                    potential.clone(),
-                    Settings {
-                        backend,
-                        ensemble,
-                        dt: 0.1,
-                        workers: 3,
-                        ..Settings::default()
+                let mut reference = SimulationSpec {
+                    system: System::read_xyz(system).unwrap(),
+                    potential: potential.clone(),
+                    dt: 0.1,
+                    skin: 0.6,
+                    ensemble,
+                }
+                .start_with(
+                    backend,
+                    common::workers_for(backend, 3),
+                    Sampling::Full(1),
+                    Initialization {
+                        repeats: None,
+                        thermal: Some((44., 751)),
                     },
                 )
                 .unwrap();
                 reference.advance(7).unwrap();
                 let mut text = Vec::new();
-                let result = protocol.execute(backend, 3, &mut text).unwrap().simulation;
+                let result = protocol
+                    .execute(backend, common::workers_for(backend, 3), &mut text)
+                    .unwrap()
+                    .simulation;
                 assert_eq!(
                     result.system(),
                     reference.system(),
@@ -362,7 +377,7 @@ fn errors_in_delayed_actions_point_to_their_definition() {
     let source = "run 1 step\n   modify delete id (step + 100) every 2 steps\nrun 8 steps";
     let compiled = Protocol::from_spec(spec(), source, "trial.rmd").unwrap();
     let e = compiled
-        .execute(Backend::Portable, 1, std::io::sink())
+        .execute(primary(), 1, std::io::sink())
         .err()
         .unwrap()
         .to_string();
@@ -516,7 +531,7 @@ output print target initial live
         }
     );
     let mut out = vec![];
-    protocol.execute(Backend::Portable, 1, &mut out).unwrap();
+    protocol.execute(primary(), 1, &mut out).unwrap();
     assert_eq!(out, b"35 20 35\n135 20 136\n");
 }
 
@@ -574,7 +589,7 @@ run 1 step
     )
     .unwrap();
     let mut out = vec![];
-    protocol.execute(Backend::Portable, 1, &mut out).unwrap();
+    protocol.execute(primary(), 1, &mut out).unwrap();
     assert_eq!(out, b"first 6144\nsecond 6144\nthird 6144\n");
 }
 
@@ -597,7 +612,7 @@ fn rust_and_text_inputs_reject_invalid_static_physics_during_compilation() {
         }
         let expected = bad
             .clone()
-            .start(Backend::Portable, 1, Sampling::None)
+            .start(primary(), 1, Sampling::None)
             .err()
             .unwrap();
         let err = Protocol::from_spec(bad, "output thermo", "api.rmd")
@@ -648,7 +663,11 @@ run 1 step
         )
     );
     let mut md = spec()
-        .start(Backend::Portable, 2, Sampling::Full(1))
+        .start(
+            primary(),
+            common::workers_for(primary(), 2),
+            Sampling::Full(1),
+        )
         .unwrap();
     for x in [8., 12.] {
         md.advance(1).unwrap();
@@ -721,7 +740,7 @@ fn recurring_decimal_events_follow_an_integer_clock_across_split_runs() {
     let mut output = vec![];
     let result = Protocol::from_spec(setup, &source, "calendar.rmd")
         .unwrap()
-        .execute(Backend::Portable, 1, &mut output)
+        .execute(primary(), 1, &mut output)
         .unwrap();
     assert_eq!(result.simulation.step(), END);
     assert_eq!(result.simulation.statistics().force_evaluations, END + 1);
@@ -756,7 +775,7 @@ run 0.6 fs
     let mut output = vec![];
     let run = Protocol::from_spec(setup.clone(), commands, "cadence.rmd")
         .unwrap()
-        .execute(Backend::Portable, 1, &mut output)
+        .execute(primary(), 1, &mut output)
         .unwrap();
     assert_eq!(
         String::from_utf8(output).unwrap(),
@@ -773,7 +792,7 @@ run 0.6 fs
         "invalid.rmd",
     )
     .unwrap()
-    .execute(Backend::Portable, 1, std::io::sink())
+    .execute(primary(), 1, std::io::sink())
     .err()
     .unwrap();
     assert!(
@@ -819,17 +838,17 @@ fn recurring_deletes_distinguish_captured_id_from_live_selection() {
         ),
     ] {
         let program = check(source).unwrap();
-        program.check(Backend::Portable, 1).unwrap();
+        program.check(primary(), 1).unwrap();
         let state = program
-            .execute(Backend::Portable, 1, std::io::sink())
+            .execute(primary(), 1, std::io::sink())
             .unwrap()
             .simulation;
         assert_eq!(state.statistics().particle_edits, count);
     }
     let p = check("modify delete id (step - 4) every 1 step\nrun 2 steps").unwrap();
-    p.check(Backend::Portable, 1).unwrap();
+    p.check(primary(), 1).unwrap();
     let e = p
-        .execute(Backend::Portable, 1, std::io::sink())
+        .execute(primary(), 1, std::io::sink())
         .err()
         .unwrap()
         .to_string();
@@ -869,13 +888,13 @@ fn setup_constants_propagate_to_deadlines_without_freezing_live_durations() {
     ] {
         let run = check(source)
             .unwrap()
-            .execute(Backend::Portable, 1, std::io::sink())
+            .execute(primary(), 1, std::io::sink())
             .unwrap();
         assert_eq!(run.simulation.statistics().particle_edits, count);
     }
     let live = check("modify delete id -3 every dt fs\nrun atoms steps").unwrap();
-    live.check(Backend::Portable, 1).unwrap();
-    assert!(live.execute(Backend::Portable, 1, std::io::sink()).is_err());
+    live.check(primary(), 1).unwrap();
+    assert!(live.execute(primary(), 1, std::io::sink()).is_err());
 }
 
 #[test]
@@ -1156,6 +1175,119 @@ fn deletion_identity_follows_values_not_variable_names() {
 }
 
 #[test]
+fn composed_captures_follow_immutable_operands() {
+    let mut setup = spec();
+    setup.system = setup.system.replicate([3, 1, 1]).unwrap();
+    setup.system.ids = (1..=6).collect();
+    let check = |body: &str| {
+        Protocol::from_spec(
+            setup.clone(),
+            &format!("let v = id(0)\n{body}\nrun 3 steps"),
+            "expression.rmd",
+        )
+    };
+    for (body, line) in [
+        (
+            "let copy = v + 1\nmodify delete id copy every 2 steps\nmodify delete id (v + 1) every 3 steps",
+            4,
+        ),
+        (
+            "let alias = v\nmodify delete id min(abs(v + 1), 6) every 2 steps\nmodify delete id min(abs(alias + 1), 6) every 3 steps",
+            4,
+        ),
+        (
+            "modify delete id (v + (dt > 0 or step)) every 2 steps\nmodify delete id (v + 1) every 3 steps",
+            3,
+        ),
+        (
+            "if step {modify delete id (v + 1) every 1.8 fs} else {modify delete id (v + 1) every 2 steps}\nmodify delete id (v + 1) every 3 steps",
+            3,
+        ),
+        (
+            "for j in 2..4 {\nmodify delete id (v + 1) every j steps\n}",
+            3,
+        ),
+        (
+            "modify delete id (v + 1)\nmodify delete id (v + 1) every 3 steps",
+            3,
+        ),
+    ] {
+        let err = check(body)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {body}"));
+        assert!(
+            err.to_string().contains(&format!(
+                "expression.rmd:{line}:1: cannot delete the same captured ID twice"
+            )),
+            "{body}: {err}"
+        );
+    }
+
+    for body in [
+        "modify delete id (v + 1) every 2 steps\nlet v = id(1)\nmodify delete id (v + 1) every 3 steps",
+        "modify delete id abs(id(0)) every 2 steps\nmodify delete id abs(id(0)) every 3 steps",
+        "for j in 2..4 {modify delete id (v + j) every j steps}",
+        // Adding one to 2^53 changes the integer but rounds back in binary64.
+        "let k = 9007199254740992\nmodify delete id (k + v - k + 2) every 2 steps\nlet k = 9007199254740992.0\nmodify delete id (k + v - k + 2) every 3 steps",
+    ] {
+        let program = check(body).unwrap_or_else(|e| panic!("{body}: {e}"));
+        for backend in backends() {
+            let run = program.execute(backend, 1, std::io::sink()).unwrap();
+            assert_eq!(run.simulation.statistics().particle_edits, 2, "{body}");
+        }
+    }
+}
+
+#[test]
+fn deletion_joins_distinguish_id_equality_from_operand_equality() {
+    let mut setup = spec();
+    setup.system = setup.system.replicate([3, 1, 1]).unwrap();
+    setup.system.ids = (1..=6).collect();
+    let check = |bindings: &str, a: &str, b: &str| {
+        Protocol::from_spec(
+            setup.clone(),
+            &format!(
+                "let v = id(0)\n{bindings}\nlet k = 9007199254740992\n\
+                 modify delete id {a} every 2 steps\nmodify delete id {b} every 3 steps\nrun 3 steps"
+            ),
+            "join.rmd",
+        )
+    };
+    for bindings in [
+        "let a = 1\nlet b = 1.0\nif step {let a = v\nlet b = v}",
+        "let a = v\nlet b = v\nif atoms {let a = 1\nlet b = 1.0}",
+    ] {
+        // On both incoming paths a and b denote the same ID. Only one
+        // path preserves their types. At step zero, a is the integer 1
+        // and b the real 1.0, so cancellation at 2^53 selects 3 and 2.
+        let p = check(bindings, "(k + a - k + 2)", "(k + b - k + 2)").unwrap();
+        for backend in backends() {
+            let run = p.execute(backend, 1, std::io::sink()).unwrap();
+            assert_eq!(run.simulation.system().ids, [1, 4, 5, 6], "{backend:?}");
+        }
+        let err = check(bindings, "a", "b").err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("cannot delete the same captured ID twice")
+        );
+    }
+
+    // Copies made after a join share their operand type even when the
+    // compiler only knows the integer ID at that point.
+    let err = check(
+        "let a = 1\nif step {let a = 1.0}\nlet b = a",
+        "(v + a)",
+        "(v + b)",
+    )
+    .err()
+    .unwrap();
+    assert!(
+        err.to_string()
+            .contains("cannot delete the same captured ID twice")
+    );
+}
+
+#[test]
 fn captured_fractional_deadlines_match_half_step_enumeration() {
     // Clock ticks are half steps. Count firings independently of Period,
     // with an assignment between registrations and a split final run.
@@ -1185,6 +1317,204 @@ fn captured_fractional_deadlines_match_half_step_enumeration() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn live_hypot_distinguishes_the_last_finite_result_from_overflow() {
+    // At x = MAX - one ulp, the two adjacent y values straddle
+    // x² + y² = (2^1024 - 2^970)², the half-ulp overflow boundary.
+    let x = f64::MAX.next_down();
+    let y = f64::from_bits(0x7e53_988e_1409_212e);
+    let max = f64::MAX;
+    let small = f64::from_bits(1);
+    let input = format!(
+        "output print (hypot(-{max:e}, dt)) (hypot(dt * {small:e}, {max:e})) \
+         (hypot(dt * {x:e}, {y:e})) (hypot(-{y:e}, dt * {x:e}))\n\
+         output print step (hypot(dt * {x:e}, {:e}))",
+        y.next_up()
+    );
+    let p = Protocol::from_spec(spec(), &input, "limit.rmd").unwrap();
+    for backend in backends() {
+        let mut text = Vec::new();
+        let error = p.execute(backend, 1, &mut text).err().unwrap().to_string();
+        assert!(
+            error.starts_with("limit.rmd:2:1:") && error.contains("non-finite expression"),
+            "{backend:?}: {error}"
+        );
+        assert_eq!(text, format!("{max} {max} {max} {max}\n").as_bytes());
+    }
+}
+
+#[test]
+fn live_hypot_rounds_high_midpoints_to_even_in_both_directions() {
+    // Scale a 5:12:13 triangle by an odd number of half ulps. Its exact
+    // length falls halfway between two results in the highest binade.
+    let half_ulp = f64::from_bits((970 + 1023) << 52);
+    for k in [(1_u64 << 50) + 1, (1_u64 << 50) + 3] {
+        let x = (12 * k) as f64 * half_ulp;
+        let y = (5 * k) as f64 * half_ulp;
+        let below = (13 * k - 1) as f64 * half_ulp;
+        let above = below.next_up();
+        let even = if below.to_bits() & 1 == 0 {
+            below
+        } else {
+            above
+        };
+        let source = format!(
+            "output print (hypot({x:e} * dt, {:e})) (hypot({x:e} * dt, {y:e})) \
+             (hypot({x:e} * dt, {:e}))",
+            y.next_down(),
+            y.next_up()
+        );
+        let p = Protocol::from_spec(spec(), &source, "tie.rmd").unwrap();
+        for backend in backends() {
+            let mut out = Vec::new();
+            p.execute(backend, 1, &mut out).unwrap();
+            assert_eq!(out, format!("{below} {even} {above}\n").as_bytes());
+        }
+    }
+}
+
+#[test]
+fn live_signed_integer_division_products_and_real_conversion() {
+    // All values depend on live state, including both 64-bit limbs of wide.
+    let (_, text) = script(
+        "
+        let a = id(1)
+        let wide = a * a
+        let one = a - 9007199254740992
+        let big = 170141183460469231731687303715884105726 + one
+        output print wide (wide/a) (wide%a) (-wide%97) (wide%97)
+        output print (wide > 81129638414606699710187514626048.0) (a > 9007199254740992.0)
+        output print (-big) (big % wide) (big % -wide) (wide + 0.0)
+        output print (one or big*2) (step and id(99)) (one and a)
+    ",
+    );
+    let a = 9007199254740993_i128;
+    let wide = a * a;
+    let big = i128::MAX;
+    let rem = big % wide;
+    let cmp = u8::from(wide > 81129638414606699710187514626048_i128);
+    assert_eq!(
+        text,
+        format!(
+            "{wide} {a} 0 {} {}\n{cmp} 1\n-{} {rem} {rem} {}\n1 0 1\n",
+            -wide % 97,
+            wide % 97,
+            big,
+            wide as f64
+        )
+    );
+    let p = Protocol::from_spec(spec(), "let a = id(1)\noutput print (a*a*a)", "wide.rmd").unwrap();
+    let err = p
+        .execute(primary(), 1, std::io::sink())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("integer expression overflow"), "{err}");
+}
+
+#[test]
+fn output_only_execution_preserves_resident_readings_needed_for_continuation() {
+    let source = "
+        system xyz argon-fcc.xyz repeat 2 2 2 temperature 35 K seed 4815
+        potential lj epsilon 0.01032 eV sigma 3.405 A cutoff 8.5 A
+        timestep 1 fs
+        compute rdf bins 4096 cutoff 8 A as g
+        compute value temperature as t
+        ensemble nhc temperature (t + g[0] + 0.1 * step) K tau 100 fs
+        output print step t temperature every 3 steps
+        run 7 steps";
+    let p = Protocol::compile(source, "examples/live.rmd").unwrap();
+    for b in common::backends() {
+        let mut a = Vec::new();
+        let mut c = Vec::new();
+        let mut original = p.execute(b, 1, &mut a).unwrap();
+        let mut silent = p.run(b, 1, &mut c).unwrap();
+        assert_eq!(a, c);
+        assert!(original.readings.contains_key("g"));
+        original.simulation.advance(20).unwrap();
+        silent.advance(20).unwrap();
+        assert_eq!(original.simulation.system(), silent.system());
+        assert_eq!(original.simulation.forces(), silent.forces());
+    }
+}
+
+#[test]
+fn silent_samples_are_visible_to_later_consumers_across_edits_and_switches() {
+    let source = "
+        group dynamic all_ar element Ar
+        compute value temperature group all_ar as instant every 1 step
+        compute msd group all_ar as d every 1 step
+        compute diffusion select speed >= 0 A/fs as diff every 2 steps
+        compute rdf cutoff 8 A bins 40 group all_ar as g every 1 step
+        compute viscosity temperature 30 K as stress every 3 steps
+        compute viscosity temperature 30 K group all_ar as shear every 1 step
+        compute value (pressure + total) group all_ar as isolated every 1 step
+        compute value (d / (6*d.lag) + g[15] + instant + shear + isolated) as live every 1 step
+        ensemble svr temperature (30 + (live.samples and live>28)) K tau 80 fs seed 123
+        run 13 steps
+        modify insert Ar at 10 5 5 A
+        run 9 steps
+        ensemble nhc temperature (31 + (live>27)) K tau 100 fs
+        modify delete id -3
+        run 79 steps
+    ";
+    for backend in backends() {
+        let run = |prefix: &str| {
+            Protocol::from_spec(spec(), &format!("{prefix}\n{source}"), "stream.rmd")
+                .unwrap()
+                .execute(backend, common::workers_for(backend, 2), std::io::sink())
+                .unwrap()
+        };
+        let silent = run("");
+        let observed = run("output print step every 1 step");
+        assert_eq!(silent.readings["d"].samples, 101);
+        assert_eq!(silent.readings["stress"].samples, 33);
+        assert_eq!(silent.readings["diff"].samples, 50);
+        assert_eq!(silent.readings, observed.readings);
+        assert_eq!(silent.simulation.system(), observed.simulation.system());
+        assert_eq!(silent.simulation.forces(), observed.simulation.forces());
+        assert_eq!(silent.simulation.statistics().force_evaluations, 104);
+    }
+}
+
+#[test]
+fn first_failed_silent_sample_keeps_its_registration_and_stops_before_output() {
+    for backend in backends() {
+        for (operation, reason) in [
+            (
+                "compute value (step < 5 or x(-784)) as bad",
+                "no atom with ID -784",
+            ),
+            ("compute msd select id < (2-step) as bad", "empty group"),
+            (
+                "compute value (step < 5 or potential) select element Ne as bad",
+                "empty group",
+            ),
+            (
+                "compute viscosity temperature 30 K select id < (2-step) as bad",
+                "empty group",
+            ),
+            (
+                "compute rdf bins 1 cutoff 2 A select id > (step - 9) as bad",
+                "at least two atoms",
+            ),
+        ] {
+            let source = format!(
+                "compute value temperature as t every 1 step\n{operation} every 1 step\ncompute value (step < 7 or x(0)) as late every 1 step\noutput print step every 20 steps\nrun 50 steps"
+            );
+            let mut out = Vec::new();
+            let error = Protocol::from_spec(spec(), &source, "failed.rmd")
+                .unwrap()
+                .execute(backend, common::workers_for(backend, 2), &mut out)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(out.is_empty());
+            assert!(error.contains("2:1:") && error.contains(reason), "{error}");
         }
     }
 }

@@ -1,8 +1,8 @@
 //! Optional per-step diagnostic. One-step segments keep the simulation,
 //! list state, output schedule and worker assignments intact. The timers
 //! include their own overhead. Never use traces as throughput benchmarks.
-use super::{Result, Simulation, black_box};
-use rusty_md::{Statistics, WorkerProfile};
+use super::{Result, black_box};
+use rusty_md::{Simulation, Statistics, WorkerProfile};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::time::{Duration, Instant};

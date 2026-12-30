@@ -129,7 +129,7 @@ fn finite(p: Vec3) -> bool {
 // Enclose exact sums used to derive candidate boxes. TwoSum gives the
 // signed residual, so representable endpoints stay put. Explicit block
 // coordinates are also its physical faces and never pass through here.
-fn upper_sum(a: f64, b: f64) -> f64 {
+pub(crate) fn upper_sum(a: f64, b: f64) -> f64 {
     let sum = a + b;
     let v = sum - a;
     let residual = (a - (sum - v)) + (b - v);
@@ -383,8 +383,8 @@ impl Region {
 
     pub(super) fn select(&self, state: super::SpatialState<'_>, out: &mut [u8]) -> Result<()> {
         use crate::simulation::Cpu;
-        let s = state.system;
-        let cpu = state.cpu;
+        let s = state.system();
+        let cpu = state.cpu();
         let weight = match self.shape {
             Shape::Block | Shape::Sphere(..) | Shape::Plane(..) => 1,
             Shape::Periodic(..) => 32,
@@ -589,16 +589,28 @@ pub(super) fn images(
 impl super::Geometry {
     /// Union following both operands.
     pub fn union(self, other: Self) -> Self {
+        #[cfg(feature = "cuda")]
+        if self.compiled() || other.compiled() {
+            return self.compose(crate::cuda::region::UNION, Some(other));
+        }
         self.binary(other, Shape::Union, Bounds::union)
     }
 
     /// Intersection following both operands.
     pub fn intersect(self, other: Self) -> Self {
+        #[cfg(feature = "cuda")]
+        if self.compiled() || other.compiled() {
+            return self.compose(crate::cuda::region::INTERSECT, Some(other));
+        }
         self.binary(other, Shape::Intersect, Bounds::intersection)
     }
 
     /// Set difference following both operands.
     pub fn difference(self, other: Self) -> Self {
+        #[cfg(feature = "cuda")]
+        if self.compiled() || other.compiled() {
+            return self.compose(crate::cuda::region::DIFFERENCE, Some(other));
+        }
         self.binary(other, Shape::Difference, |a, _| a)
     }
 
@@ -617,7 +629,7 @@ impl super::Geometry {
             .into();
         }
         let store = Operands::reusable(|| (Region::VACANT, Region::VACANT));
-        Self::update(move |s| {
+        Self::update(self.1.max(other.1), move |s| {
             let pair = store((self.resolve(s)?, other.resolve(s)?));
             Ok(Region {
                 bounds: bounds(pair.0.bounds, pair.1.bounds),
@@ -628,6 +640,10 @@ impl super::Geometry {
 
     /// Complement following the operand.
     pub fn complement(self) -> Self {
+        #[cfg(feature = "cuda")]
+        if self.compiled() {
+            return self.compose(crate::cuda::region::COMPLEMENT, None);
+        }
         if let super::Definition::Fixed(r) = self.0.as_ref() {
             return r.clone().complement().into();
         }
@@ -637,6 +653,10 @@ impl super::Geometry {
     /// Periodic copies of a bounded live region. A changing operand is
     /// checked for boundedness when first requested at each new state.
     pub fn periodic(self) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        if self.compiled() {
+            return Ok(self.compose(crate::cuda::region::PERIODIC, None));
+        }
         if let super::Definition::Fixed(r) = self.0.as_ref() {
             return Ok(r.clone().periodic()?.into());
         }
@@ -650,12 +670,81 @@ impl super::Geometry {
         mut prepare: impl FnMut(Region) -> Result<Region> + Send + 'static,
     ) -> Self {
         let store = Operands::reusable(|| Region::VACANT);
-        Self::update(move |s| {
+        Self::update(self.1, move |s| {
             let base = store(prepare(self.resolve(s)?)?);
             Ok(Region {
                 shape: wrap(base),
                 bounds: Bounds::ALL,
             })
         })
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Region {
+    pub(crate) fn compile(&self, b: &mut crate::cuda::Builder<'_>) -> Result<usize> {
+        use crate::cuda::region::{
+            BLOCK, COMPLEMENT, CONE, DIFFERENCE, ELLIPSOID, INTERSECT, PERIODIC, PLANE, PRISM,
+            SPHERE, Spec, UNION,
+        };
+        let mut op = Spec::default();
+        op.code = match &self.shape {
+            Shape::Block => {
+                op.p[..3].copy_from_slice(&self.bounds.lo);
+                op.p[3..6].copy_from_slice(&self.bounds.hi);
+                BLOCK
+            }
+            Shape::Sphere(c, r) => {
+                op.p[..3].copy_from_slice(c);
+                op.p[3] = *r;
+                SPHERE
+            }
+            Shape::Ellipsoid(c, axes) => {
+                op.p[..3].copy_from_slice(c);
+                op.p[3..6].copy_from_slice(axes);
+                ELLIPSOID
+            }
+            Shape::Frustum {
+                base,
+                tip,
+                start,
+                end,
+                ..
+            } => {
+                op.p[..3].copy_from_slice(base);
+                op.p[3..6].copy_from_slice(tip);
+                op.p[6] = *start;
+                op.p[7] = *end;
+                CONE
+            }
+            Shape::Plane(c, n) => {
+                op.p[..3].copy_from_slice(c);
+                op.p[3..6].copy_from_slice(n);
+                PLANE
+            }
+            Shape::Prism(c, axes, _) => {
+                op.p[..3].copy_from_slice(c);
+                op.p[3..].copy_from_slice(axes.vectors().as_flattened());
+                PRISM
+            }
+            Shape::Union(pair) | Shape::Intersect(pair) | Shape::Difference(pair) => {
+                op.a = pair.0.compile(b)?;
+                op.b = pair.1.compile(b)?;
+                match self.shape {
+                    Shape::Union(_) => UNION,
+                    Shape::Intersect(_) => INTERSECT,
+                    _ => DIFFERENCE,
+                }
+            }
+            Shape::Complement(x) => {
+                op.a = x.compile(b)?;
+                COMPLEMENT
+            }
+            Shape::Periodic(x) => {
+                op.a = x.compile(b)?;
+                PERIODIC
+            }
+        };
+        Ok(b.shape(op))
     }
 }

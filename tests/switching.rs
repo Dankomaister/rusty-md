@@ -26,7 +26,7 @@ fn switches_preserve_forces_list_displacements_ids_and_absolute_samples() {
                     potential.clone(),
                     Settings {
                         backend,
-                        workers: 3,
+                        workers: common::workers_for(backend, 3),
                         sampling,
                         skin: 0.02,
                         dt: 0.1,
@@ -79,7 +79,7 @@ fn inactive_thermostats_do_not_affect_nve_and_chain_reentry_starts_at_rest() {
     for backend in backends() {
         let options = Settings {
             backend,
-            workers: 3,
+            workers: common::workers_for(backend, 3),
             dt: 1.,
             skin: 0.1,
             ..Settings::default()
@@ -253,8 +253,13 @@ output print total
     let protocol = Protocol::from_spec(spec.clone(), script, "transitions.rmd").unwrap();
     for backend in backends() {
         let mut output = Vec::new();
-        let run = protocol.execute(backend, 3, &mut output).unwrap();
-        let mut md = spec.clone().start(backend, 3, Sampling::Full(1)).unwrap();
+        let run = protocol
+            .execute(backend, common::workers_for(backend, 3), &mut output)
+            .unwrap();
+        let mut md = spec
+            .clone()
+            .start(backend, common::workers_for(backend, 3), Sampling::Full(1))
+            .unwrap();
         let mut whole = Measurement::new(Analysis::Msd, &md).unwrap();
         let event = |md: &mut Simulation, whole: &mut Measurement| {
             whole.sample(md).unwrap();
@@ -314,5 +319,58 @@ fn switch_parameters_are_checked_even_in_inactive_blocks() {
             .unwrap()
             .to_string();
         assert!(err.starts_with("bad.rmd:2:8:"), "{err}");
+    }
+}
+
+#[test]
+fn unsampled_nve_materializes_kinetic_only_when_needed() {
+    // A read and a direct switch must both obtain the final velocities
+    // after a force-only step. Neither may change the next thermostat draw.
+    for backend in backends() {
+        for bath in &ensembles()[1..] {
+            let start = |sampling| {
+                Simulation::new(
+                    argon(),
+                    laws()[1].clone(),
+                    Settings {
+                        backend,
+                        workers: common::workers_for(backend, 3),
+                        sampling,
+                        skin: 0.13,
+                        ..Settings::default()
+                    },
+                )
+                .unwrap()
+            };
+            let mut reference = start(Sampling::Kinetic(1));
+            let mut read = start(Sampling::None);
+            let mut direct = start(Sampling::None);
+            for steps in [1, 17, 127] {
+                for md in [&mut reference, &mut read, &mut direct] {
+                    md.set_ensemble(Ensemble::Nve).unwrap();
+                    md.advance(steps).unwrap();
+                }
+                let stats = read.statistics();
+                let expected = reference.try_sample().unwrap().unwrap().kinetic;
+                for _ in 0..2 {
+                    let actual = read.kinetic_energy().unwrap();
+                    common::close(actual, expected, 1e-14, 1e-13);
+                    if matches!(backend, rusty_md::Backend::Cuda(_)) {
+                        assert_eq!(actual, expected);
+                    }
+                }
+                assert_eq!(stats, read.statistics());
+                assert!(read.try_sample().unwrap().is_none());
+                for md in [&mut reference, &mut read, &mut direct] {
+                    md.set_ensemble(*bath).unwrap();
+                    md.advance(23).unwrap();
+                }
+                for md in [&read, &direct] {
+                    assert_eq!(md.try_system().unwrap(), reference.try_system().unwrap());
+                    assert_eq!(md.try_forces().unwrap(), reference.try_forces().unwrap());
+                    same_work(md.statistics(), reference.statistics());
+                }
+            }
+        }
     }
 }

@@ -125,7 +125,7 @@ fn collision(backend: Backend, name: &str) {
                 potential.clone(),
                 Settings {
                     backend,
-                    workers: 2,
+                    workers: common::workers_for(backend, 2),
                     ..Settings::default()
                 },
             )
@@ -172,7 +172,9 @@ macro_rules! case {
     ($name:ident, $func:ident, $($arg:expr),*) => {
         #[test]
         fn $name() {
-            if CPU.is_available() { $func(CPU, $($arg),*); }
+            if let Some(backend) = common::required_or_available(CPU) {
+                $func(backend, $($arg),*);
+            }
         }
     }
 }
@@ -466,7 +468,7 @@ fn triclinic_crossing_with_a_reused_list() {
                     Settings {
                         backend,
                         skin: 0.5,
-                        workers: 2,
+                        workers: common::workers_for(backend, 2),
                         ..Settings::default()
                     },
                 )
@@ -659,7 +661,7 @@ fn nearly_coincident_nep_bond_matches_angular_virtual_work() {
                     model.clone(),
                     Settings {
                         backend,
-                        workers: 3,
+                        workers: common::workers_for(backend, 3),
                         ..Settings::default()
                     },
                 )
@@ -727,7 +729,7 @@ fn sparse_reuse_at_the_physical_boundary() {
                     Settings {
                         backend,
                         skin: 0.5,
-                        workers: 4,
+                        workers: common::workers_for(backend, 4),
                         ..Settings::default()
                     },
                 )

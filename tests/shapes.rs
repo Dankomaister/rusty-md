@@ -207,7 +207,7 @@ fn rotation_lattice_translation_and_supercell_covariance() {
             m.clone(),
             Settings {
                 backend,
-                workers: 3,
+                workers: common::workers_for(backend, 3),
                 ..Settings::default()
             },
         )

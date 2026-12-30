@@ -17,6 +17,8 @@ import sys
 import tarfile
 import tempfile
 
+import cuda_selection as gpu
+
 
 @dataclass(frozen=True)
 class Case:
@@ -84,7 +86,7 @@ def build(revision, source):
     return dest / "release/rmd-bench"
 
 
-def measure(exe, case, backend, workers, placement, initial=None, trace=None):
+def invocation(exe, case, backend, workers, placement, initial=None, trace=None, timestep=None):
     args = [exe, case.system, backend, str(workers), str(case.steps), "1", str(case.warmup),
             case.ensemble, str(case.skin), case.interval, case.tile]
     if case.params:
@@ -94,17 +96,34 @@ def measure(exe, case, backend, workers, placement, initial=None, trace=None):
     env.pop("RMD_INITIAL_XYZ", None)
     env.pop("RMD_COUNTER_GATE", None)
     env.pop("RMD_TRACE", None)
+    env.pop("RMD_REBUILD_STEPS", None)
+    # This historical matrix and its reference replays use 1 fs throughout.
+    # Leave optional setup columns out so mixed revisions share a CSV schema.
+    env.pop("RMD_DT_FS", None)
+    env.pop("RMD_COSTS", None)
+    if timestep is not None:
+        env["RMD_DT_FS"] = str(timestep)
+        env["RMD_COSTS"] = "1"
     if initial:
         env["RMD_INITIAL_XYZ"] = str(initial)
     if placement:
         env["RMD_CPUS"] = placement
     if trace:
         env["RMD_TRACE"] = str(trace)
+    return args, env
+
+
+def measure(exe, case, backend, workers, placement, initial=None, trace=None, timestep=None):
+    args, env = invocation(exe, case, backend, workers, placement, initial, trace, timestep)
     run = subprocess.run(args, text=True, capture_output=True, env=env)
     if run.returncode:
         sys.stderr.write(run.stderr)
         run.check_returncode()
     row, = csv.DictReader(io.StringIO(run.stdout))
+    if backend.startswith("cuda:"):
+        gpu.require(row, backend[5:])
+    elif row["backend"].lower() != backend:
+        raise ValueError(f"requested {backend} but measured {row['backend']}")
     return row
 
 
@@ -138,31 +157,52 @@ def compare_reference(opts, exe, case, label, initial_k100, reference):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", nargs="+", choices=SUITES)
-    parser.add_argument("--workers", type=int, nargs="+", default=[1, 8])
+    parser.add_argument("--workers", type=int, nargs="+")
     parser.add_argument("--cpus", help="comma-separated CPU IDs, in order (Linux taskset)")
-    parser.add_argument("--backend", choices=BASE, nargs="+", default=list(BASE))
+    parser.add_argument("--backend", choices=[*BASE, "cuda"], nargs="+", default=list(BASE))
+    parser.add_argument("--devices", help="CUDA ordinal or list, e.g. 0 or 0,1")
+    parser.add_argument("--cuda-binary", type=Path, default=Path("target/cuda/release/rmd-bench"),
+                        help="CUDA executable built with tools/cuda-oxide.sh build --release")
     parser.add_argument("--baseline", action="store_true", help="also time first implementations")
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--step-multiplier", type=int, default=1,
                         help="multiply the timed duration, keeping the 50-step warmup")
     opts = parser.parse_args()
+    device = gpu.requested(parser, opts.devices, opts.backend)
+    if opts.backend == ["cuda"] and (opts.workers not in (None, [1]) or opts.baseline):
+        parser.error("CUDA needs one host worker. The historical baselines are CPU only")
+    if opts.workers is None:
+        opts.workers = [1] if opts.backend == ["cuda"] else [1, 8]
     if opts.step_multiplier <= 0:
         parser.error("step multiplier must be positive")
     cpus = opts.cpus.split(",") if opts.cpus else []
     if min(opts.workers) < 1 or opts.repeats < 1 or (cpus and len(cpus) < max(opts.workers)):
         parser.error("use positive worker counts and repeats, and enough CPUs if pinning")
-    executables = {"current": build("current", Path("."))}
+    executables = {}
+    if any(b in BASE for b in opts.backend):
+        executables["current"] = build("current", Path("."))
+    if device:
+        if not opts.cuda_binary.is_file():
+            parser.error(f"build the opt-in CUDA driver first: {opts.cuda_binary}")
+        executables["cuda"] = opts.cuda_binary.resolve()
     if opts.baseline:
         for backend in opts.backend:
+            if backend not in BASE:
+                continue
             with tempfile.TemporaryDirectory() as root:
                 rev = BASE[backend]
                 executables[rev] = build(rev, Path(root))
     writer = None
     rng = Random(8635)
-    variants = [(rev, b) for b in opts.backend for rev in executables if rev in ("current", BASE[b])]
+    cpu = [(rev, b) for b in opts.backend if b in BASE for rev in executables
+           if rev in ("current", BASE[b])]
+    counts = list(dict.fromkeys([*opts.workers, *([1] if device else [])]))
     for case in dict.fromkeys(c for suite in opts.suite for c in SUITES[suite]):
         case = replace(case, steps=case.steps * opts.step_multiplier)
-        for workers in opts.workers:
+        for workers in counts:
+            variants = list(cpu) if workers in opts.workers else []
+            if device and workers == 1:
+                variants.append(("cuda", device))
             placement = ",".join(cpus[:workers])
             samples = {v: [] for v in variants}
             print(f"{case} × {workers}", file=sys.stderr)

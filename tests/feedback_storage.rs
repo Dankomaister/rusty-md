@@ -1,4 +1,5 @@
 //! Run alone in this binary to include all allocations without test noise.
+mod common;
 use rusty_md::{Backend, Protocol};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -56,9 +57,10 @@ fn peak(cpu: Backend, bins: usize, iterations: usize, event: &str) -> usize {
 
 #[test]
 fn feedback_retains_only_live_results() {
-    for cpu in [Backend::Portable, Backend::Avx512] {
-        if !cpu.is_available() {
-            continue;
+    for cpu in common::backends() {
+        // Resolve the shared embedded module before measuring trajectory-owned storage.
+        if matches!(cpu, Backend::Cuda(_)) {
+            peak(cpu, 128, 1, "");
         }
         for (bins, short, long) in [(128, 24, 2000), (65_536, 4, 36)] {
             let a = peak(cpu, bins, short, "");

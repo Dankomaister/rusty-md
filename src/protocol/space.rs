@@ -124,6 +124,43 @@ impl RegionPlan {
     pub fn bind(&self, ctx: &Context<'_>) -> Result<Geometry> {
         match *self {
             Self::Primitive(shape, ref params, periodic) => {
+                #[cfg(feature = "cuda")]
+                if let Some(gpu) = ctx.md.gpu() {
+                    use crate::cuda::{Formula, region::*};
+                    let mut spec = Spec {
+                        code: match shape {
+                            Primitive::Block => BLOCK,
+                            Primitive::Cone => CONE,
+                            Primitive::Cylinder => CYLINDER,
+                            Primitive::Ellipsoid => ELLIPSOID,
+                            Primitive::Plane => PLANE,
+                            Primitive::Prism => PRISM,
+                            Primitive::Sphere => SPHERE,
+                        },
+                        ..Spec::default()
+                    };
+                    let mut values = Vec::new();
+                    for (i, x) in params.iter().enumerate() {
+                        if let Some(c) = x.constant() {
+                            spec.p[i] = c.float();
+                        } else {
+                            values.push((i, x.device(ctx)));
+                        }
+                    }
+                    let f = Formula::new(move |b| {
+                        let mut op = spec;
+                        for (i, x) in &values {
+                            op.register[*i] = x.lower(b)? + 1;
+                        }
+                        Ok(b.shape(op))
+                    });
+                    if params.iter().all(Expr::fixed_when_captured)
+                        && params.iter().any(|x| x.constant().is_none())
+                    {
+                        gpu.validate_geometry(&f)?;
+                    }
+                    return repeat(Geometry::device(f), periodic);
+                }
                 let mut fixed = [0.; 12];
                 let mut live: Vec<(usize, expr::Value)> = vec![];
                 for (i, x) in params.iter().enumerate() {
@@ -190,6 +227,30 @@ impl Predicate {
     }
 
     pub fn bind(&self, ctx: &Context<'_>) -> Result<Group> {
+        #[cfg(feature = "cuda")]
+        if ctx.md.gpu().is_some() {
+            use crate::cuda::Formula;
+            let compare = |p, op, x: &Expr| {
+                let v = x.device(ctx);
+                Group::device(Formula::new(move |b| {
+                    let k = v.lower(b)?;
+                    b.comparison(p, op, k)
+                }))
+            };
+            match self {
+                Self::Id(op, x) => return Ok(compare(None, *op, x)),
+                Self::Property(p, op, x) => return Ok(compare(Some(*p), *op, x)),
+                Self::Within(x, other) => {
+                    let v = x.device(ctx);
+                    let other = other.bind(ctx)?;
+                    return Ok(Group::device(Formula::new(move |b| {
+                        let k = v.lower(b)?;
+                        b.within(&other, k)
+                    })));
+                }
+                _ => {}
+            }
+        }
         let param = |v: &Expr,
                      make: Box<dyn Fn(Number) -> Result<Selection> + Send + Sync>|
          -> Result<Group> {

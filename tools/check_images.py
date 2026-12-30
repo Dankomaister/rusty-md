@@ -3,12 +3,14 @@
 Run from the repository root with Python 3.10 or later. This exercises the
 public Cell API shared by the spatial search and insertion predicates.
 """
+import argparse
 from fractions import Fraction
 from itertools import product
 import math
+import os
 from pathlib import Path
 from random import Random
-from subprocess import check_output
+from subprocess import check_output, run
 from tempfile import TemporaryDirectory
 
 from check_exact import build
@@ -105,8 +107,16 @@ def check_tilted(exe):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--devices", default=os.environ.get("RMD_CUDA_REQUIRED"),
+                        help="require the CUDA release library and listed devices")
+    args = parser.parse_args()
     with TemporaryDirectory() as work:
         binary = Path(work) / "check-images"
-        build(binary)
+        if args.devices is not None:
+            os.environ["RMD_CUDA_REQUIRED"] = args.devices
+            run(["tools/cuda-driver.sh", "tools/check_exact.rs", binary], check=True)
+        else:
+            build(binary)
         check_axis(binary)
         check_tilted(binary)
