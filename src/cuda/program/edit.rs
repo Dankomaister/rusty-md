@@ -73,6 +73,7 @@ impl Resident {
         let data = Arrays::new(
             &ranks[0].stream,
             self.data.source.clone(),
+            self.data.shifts.clone(),
             [[0.; 3]; 3],
             cap,
             &tables,
@@ -99,8 +100,8 @@ impl Resident {
             device_target: self.device_target,
             target_need: self.target_need,
             symbols: self.symbols.clone(),
-            host: OnceCell::new(),
-            forces: OnceCell::new(),
+            host: Snapshot::new(),
+            forces: Snapshot::new(),
             observation: Readbacks::default(),
         }))
     }
@@ -190,8 +191,10 @@ impl Resident {
         trial.device_target = self.device_target;
         trial.target_need = self.target_need;
         trial.symbols.clone_from(&self.symbols);
-        trial.host.take();
-        trial.forces.take();
+        // The scratch trajectory may hold a prior trial of the same
+        // length with different species, atom IDs or row order.
+        trial.host = Snapshot::new();
+        trial.forces = Snapshot::new();
         trial.observation = Readbacks::default();
         let root = &trial.ranks[0];
         // SAFETY: Source and destination never alias. The completed plan

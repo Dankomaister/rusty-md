@@ -30,6 +30,7 @@ struct Arrays {
     tables: Buffer<u64>,
     cell: Buffer<Cell>,
     source: Arc<Buffer<Input>>,
+    shifts: Option<Arc<Buffer<Translation>>>,
     input: Buffer<Input>,
     packed: Buffer<Input>,
     peak: Buffer<f64>,
@@ -55,18 +56,21 @@ impl Arrays {
     fn new(
         stream: &CudaStream,
         source: Arc<Buffer<Input>>,
+        shifts: Option<Arc<Buffer<Translation>>>,
         h: crate::Tensor,
         cap: usize,
         tables: &[u64],
     ) -> Result<Self> {
         let lattice = Cell {
             h,
+            shifts: shifts.as_deref().map_or_else(Array::default, Array::of),
             ..Cell::default()
         };
         Ok(Self {
             tables: Buffer::from_host(stream, tables)?,
             cell: Buffer::from_host(stream, &[lattice, lattice])?,
             source,
+            shifts,
             input: allocation(stream, 1)?,
             packed: allocation(stream, cap)?,
             peak: allocation(stream, 1)?,
@@ -110,6 +114,7 @@ impl Arrays {
             model,
             pair: rank.pair.as_deref().map_or(Array::at(0), Array::of),
             fit: rank.fit.as_ref().map_or(0, Fit::address),
+            exchange: rank.exchange.as_ref().map_or(0, Buffer::cu_deviceptr),
             ranks: self.tables.len(),
             tables: Array::of(&self.tables),
             source: Array::of(&self.source),
@@ -213,6 +218,7 @@ struct Rank {
     table: Buffer<View>,
     flags: Buffer<u32>,
     edges: Buffer<Edge>,
+    exchange: Option<Buffer<Exchange>>,
     begin: usize,
     end: usize,
     stride: usize,
@@ -245,29 +251,49 @@ impl Rank {
             table: allocation(&stream, 1)?,
             flags: allocation(&stream, FLAGS)?,
             edges: allocation(&stream, (end - begin) * stride)?,
+            exchange: None,
             begin,
             end,
             stride,
             stream,
         })
     }
+    // A row takes a warp. With the register use of the exact pair
+    // and image kernels, about eight warps can run per SM at once.
+    fn rows_per_wave(&self) -> usize {
+        8 * self.multiprocessors
+    }
+
+    fn row_grid(&self, rebuild_every_step: bool) -> cuda_core::LaunchConfig {
+        // For short grids, let each warp finish independently to
+        // spread the last rows over more SMs. Unbuffered builds
+        // benefit from this even on longer image sweeps.
+        let n = self.end - self.begin;
+        let block = if n < 2 * self.rows_per_wave() || rebuild_every_step {
+            32
+        } else {
+            128
+        };
+        grid(n * 32, block)
+    }
+
     /// The launch extent bounds the live row count. The latter is a
     /// device value for an isolated selection. In both cases each center
     /// has a complete list before entering the same force program.
     fn forces(&self, family: u32, level: u32) -> Result<()> {
         let n = self.end - self.begin;
-        let grid = grid(n * 32, 128);
-        // SAFETY: Each warp or work group owns a disjoint row. The rank
-        // retains the view, row storage and immutable parameters. All
-        // consumers wait for this stream before reading its contributions.
+        let grid = self.row_grid(false);
+        // SAFETY: Each row has one owner. The screened pair kernel
+        // may also write the unique reverse slot in another local row.
+        // Its consumer runs later on the same stream. The rank retains
+        // every allocation until all readers have joined.
         unsafe {
             if let Some(fit) = &self.fit {
                 fit.evaluate(&self.code, &self.stream, self.addr(), n, level)?;
             } else {
-                // A warp per center fills the register-limited exact kernel
-                // at about eight warps per SM. A second launch only pays
-                // above that scale. Sampled rows also need the full law.
-                let screened = level < 2 && n >= 8 * self.multiprocessors;
+                // The extra screen only pays on larger grids.
+                // Samples that need energy use the full law directly.
+                let screened = level < 2 && n >= self.rows_per_wave();
                 let code = &self.code;
                 let stream = &self.stream;
                 let addr = self.addr();
@@ -332,6 +358,38 @@ struct Readbacks {
     target: OnceCell<f64>,
 }
 
+/// Only an explicit read populates this cache. Once a step starts,
+/// the previous output becomes storage for the next requested frame.
+/// Nothing reads those positions, velocities or forces until the new
+/// transfer succeeds. A failed transfer discards the partial output.
+struct Snapshot<T> {
+    current: OnceCell<T>,
+    previous: std::cell::Cell<Option<T>>,
+}
+
+impl<T> Snapshot<T> {
+    fn new() -> Self {
+        Self {
+            current: OnceCell::new(),
+            previous: std::cell::Cell::new(None),
+        }
+    }
+
+    fn advance(&mut self) {
+        if let Some(value) = self.current.take() {
+            *self.previous.get_mut() = Some(value);
+        }
+    }
+
+    fn read(&self, refresh: impl FnOnce(Option<T>) -> Result<T>) -> Result<&T> {
+        if let Some(value) = self.current.get() {
+            return Ok(value);
+        }
+        let value = refresh(self.previous.take())?;
+        Ok(self.current.get_or_init(|| value))
+    }
+}
+
 const BATCH: u64 = 8;
 const LEVELS: usize = Need::Full as usize + 1;
 
@@ -360,8 +418,8 @@ pub(crate) struct Resident {
     device_target: bool,
     pub target_need: Need,
     symbols: Vec<String>,
-    host: OnceCell<System>,
-    forces: OnceCell<Vec<Vec3>>,
+    host: Snapshot<System>,
+    forces: Snapshot<Vec<Vec3>>,
     observation: Readbacks,
 }
 
@@ -478,7 +536,22 @@ impl Resident {
         let main = &ranks[0];
         let tables = ranks.iter().map(Rank::addr).collect::<Vec<_>>();
         let source = Arc::new(Buffer::from_host(&main.stream, &source)?);
-        let data = Arrays::new(&main.stream, source, system.cell.vectors(), n, &tables)?;
+        // One immutable translation table for the replicated lattice.
+        // Its lifetime spans all candidate and isolated buffers. Peer
+        // reads follow the same setup event as the cell and positions.
+        let shifts = if fit.is_none() {
+            Some(Arc::new(allocation(&main.stream, TRANSLATIONS)?))
+        } else {
+            None
+        };
+        let data = Arrays::new(
+            &main.stream,
+            source,
+            shifts,
+            system.cell.vectors(),
+            n,
+            &tables,
+        )?;
         let observed = options.sampling.at(0);
         let mut state = Self {
             graphs: Default::default(),
@@ -502,8 +575,8 @@ impl Resident {
             feedback: None,
             target_need: Need::Forces,
             symbols,
-            host: OnceCell::new(),
-            forces: OnceCell::new(),
+            host: Snapshot::new(),
+            forces: Snapshot::new(),
             observation: Readbacks::default(),
         };
         state.tables()?;
@@ -560,6 +633,26 @@ impl Resident {
     fn tables(&mut self) -> Result<()> {
         self.check_links()?;
         for i in 0..self.ranks.len() {
+            let rank = &mut self.ranks[i];
+            // A cached edit can change the live extent without replacing
+            // the table. Cover its entire edge allocation. A stride change
+            // replaces that allocation and may leave too few rows to
+            // screen, even when the new allocation contains more edges.
+            rank.exchange = None;
+            let cap = rank.edges.len();
+            // Sampling energy or virial at every step bypasses
+            // the screen entirely. Protocol segments can request
+            // individual full steps and still share other steps.
+            if rank.pair.is_some()
+                && self.options.skin > 0.
+                && !matches!(
+                    self.options.sampling,
+                    crate::Sampling::Energy(1) | crate::Sampling::Full(1)
+                )
+                && cap / rank.stride >= rank.rows_per_wave()
+            {
+                rank.exchange = Some(allocation(&rank.stream, cap)?);
+            }
             let table = self.data.view(
                 self.n,
                 self.model,
@@ -595,7 +688,7 @@ impl Resident {
                 peer_wait(&rank.stream, &root.event)?;
             }
             let n = rank.end - rank.begin;
-            let grid = grid(n * 32, 128);
+            let grid = rank.row_grid(self.options.skin == 0.);
             // SAFETY: Each warp has one central row. The neighbor kernel
             // sets the capacity flag before force can read a truncated row.
             // Every rank has direct access to the primary arrays.
@@ -789,7 +882,8 @@ impl Resident {
                 if let Some(fit) = &mut rank.fit {
                     fit.resize(&rank.stream, rank.end - rank.begin, stride)?;
                 }
-                let flags = [0, 1, 0];
+                let mut flags = [0; FLAGS];
+                flags[REBUILD] = 1;
                 rank.flags.copy_from_host(&rank.stream, &flags)?;
             }
             self.data.completion.resume(&self.ranks[0].stream)?;
@@ -867,8 +961,8 @@ impl Resident {
         if self.step == target {
             return Ok(());
         }
-        self.host.take();
-        self.forces.take();
+        self.host.advance();
+        self.forces.advance();
         self.observation = Readbacks::default();
         // A larger graph amortizes launch cost in short pair kernels.
         // Its recording overhead outweighs the gain for a few steps and
@@ -1002,32 +1096,46 @@ impl Resident {
     }
 
     pub fn system(&self) -> Result<&System> {
-        if let Some(s) = self.host.get() {
-            return Ok(s);
-        }
         let stream = &self.ranks[0].stream;
-        let cell = prefix(stream, &self.data.cell, 1)?[0];
-        let atoms = prefix(stream, &self.data.atom, self.n)?;
-        let system = System {
-            cell: crate::Cell::prepared(cell.h, cell.inv, cell.volume),
-            ids: atoms.iter().map(|a| a.id).collect(),
-            masses: atoms.iter().map(|a| a.mass).collect(),
-            species: atoms
-                .iter()
-                .map(|a| self.symbols[a.species].clone())
-                .collect(),
-            positions: prefix(stream, &self.data.p, self.n)?,
-            velocities: prefix(stream, &self.data.v, self.n)?,
-        };
-        Ok(self.host.get_or_init(|| system))
+        self.host.read(|previous| {
+            if let Some(mut output) = previous {
+                // Cell and row metadata are immutable between population
+                // changes. Refresh both state vectors, even after a gap
+                // with no frame requests or an ensemble switch.
+                debug_assert_eq!(output.positions.len(), self.n);
+                read_into(stream, &self.data.p, 0, &mut output.positions)?;
+                read_into(stream, &self.data.v, 0, &mut output.velocities)?;
+                return Ok(output);
+            }
+            let cell = prefix(stream, &self.data.cell, 1)?[0];
+            let atoms = prefix(stream, &self.data.atom, self.n)?;
+            Ok(System {
+                cell: crate::Cell::prepared(cell.h, cell.inv, cell.volume),
+                ids: atoms.iter().map(|a| a.id).collect(),
+                masses: atoms.iter().map(|a| a.mass).collect(),
+                species: atoms
+                    .iter()
+                    .map(|a| self.symbols[a.species].clone())
+                    .collect(),
+                positions: prefix(stream, &self.data.p, self.n)?,
+                velocities: prefix(stream, &self.data.v, self.n)?,
+            })
+        })
     }
 
     pub fn forces(&self) -> Result<&[Vec3]> {
-        if let Some(f) = self.forces.get() {
-            return Ok(f);
-        }
-        let f = prefix(&self.ranks[0].stream, &self.data.f, self.n)?;
-        Ok(self.forces.get_or_init(|| f))
+        let stream = &self.ranks[0].stream;
+        self.forces
+            .read(|previous| {
+                if let Some(mut output) = previous {
+                    debug_assert_eq!(output.len(), self.n);
+                    read_into(stream, &self.data.f, 0, &mut output)?;
+                    Ok(output)
+                } else {
+                    prefix(stream, &self.data.f, self.n)
+                }
+            })
+            .map(Vec::as_slice)
     }
 }
 
@@ -1129,4 +1237,27 @@ fn pair_trajectory() {
         }
     }
     assert_eq!(device.stats().unwrap().force_evaluations, 11);
+}
+
+#[test]
+fn a_failed_snapshot_refresh_never_publishes_partial_data() -> Result<()> {
+    let mut snapshot = Snapshot::new();
+    let first = snapshot.read(|_| Ok(vec![1, 2]))?;
+    let allocation = first.as_ptr();
+    snapshot.advance();
+    snapshot.advance();
+    let result = snapshot.read(|previous| {
+        let mut output = previous.unwrap();
+        assert_eq!(allocation, output.as_ptr());
+        output[0] = 3;
+        invalid("failed second read")
+    });
+    assert!(result.is_err());
+    let complete = snapshot.read(|previous| {
+        assert!(previous.is_none());
+        Ok(vec![4, 5])
+    })?;
+    assert_eq!(complete, &[4, 5]);
+    assert!(std::ptr::eq(complete, snapshot.read(|_| unreachable!())?));
+    Ok(())
 }

@@ -10,12 +10,13 @@ const MAX_ROWS: usize = 65_536;
 #[derive(Clone, Copy)]
 #[cfg_attr(feature = "cuda", repr(C), derive(cuda_core::DeviceCopy))]
 pub(crate) struct Plane {
-    n: Vec3,
+    pub(crate) n: Vec3,
     p: Vec3,
     rhs: Interval,
 }
 
 impl Plane {
+    #[inline(always)]
     pub fn new(n: Vec3, p: Vec3) -> Self {
         let term = |i: usize| Interval::number(n[i]).mul(Interval::number(p[i]));
         let rhs = term(0).add(term(1)).add(term(2));
@@ -41,7 +42,7 @@ pub(crate) struct Row {
     x: Interval,
     y: Interval,
     rhs: Interval,
-    sign: i64,
+    pub(crate) sign: i64,
 }
 
 // Keep one signed residual before bounding the remaining rounding errors.
@@ -56,6 +57,7 @@ struct Interval {
     error: f64,
 }
 
+#[inline(always)]
 fn two_sum(x: f64, y: f64) -> (f64, f64) {
     let v = x + y;
     let u = v - x;
@@ -106,12 +108,14 @@ impl Interval {
     // costs at most epsilon times its result plus one least subnormal.
     // The positive error estimate below has fewer than 16 operations.
     // Inflate for their rounding and cover gradual underflow separately.
+    #[inline(always)]
     fn finish(v: f64, u: f64, w: f64, delta: f64) -> Self {
         let (value, tail) = two_sum(v, w);
         let e = delta + f64::EPSILON * (u.abs() + w.abs());
         let error = e * (1. + 16. * f64::EPSILON) + f64::MIN_POSITIVE;
         Self { value, tail, error }
     }
+    #[inline(always)]
     fn add(self, b: Self) -> Self {
         let (v, t) = two_sum(self.value, b.value);
         if self.tail == 0. && b.tail == 0. && self.error == 0. && b.error == 0. {
@@ -124,6 +128,7 @@ impl Interval {
         let u = self.tail + b.tail;
         Self::finish(v, u, u + t, self.error + b.error)
     }
+    #[inline(always)]
     fn mul(self, b: Self) -> Self {
         let value = self.value * b.value;
         let tail = self.value.mul_add(b.value, -value);
@@ -303,16 +308,167 @@ impl Leading {
     }
 }
 
-fn bound(
-    rows: &[Row],
-    h: &[Plane],
-    k: usize,
-    first: usize,
-    second: usize,
-    retry: bool,
-) -> Option<[f64; 2]> {
-    let mut bounds = [f64::NEG_INFINITY, f64::INFINITY];
-    let mut certified = f64::INFINITY;
+// One original parallel plane (i == j) or two with opposite first signs.
+#[inline(always)]
+pub(crate) fn reduce(h: &[Plane], k: usize, i: usize, j: usize) -> Row {
+    let first = (k + 1) % 3;
+    let second = (k + 2) % 3;
+    let p = &h[i];
+    let x = p.n[first];
+    let key = Sources { i, j };
+    let other = h[j];
+    let reduce = {
+        #[inline(always)]
+        |a: Interval, b: Interval| {
+            if i == j {
+                a
+            } else {
+                Interval::number(-other.n[first])
+                    .mul(a)
+                    .add(Interval::number(x).mul(b))
+            }
+        }
+    };
+    let normal = {
+        #[inline(always)]
+        |d: usize| reduce(Interval::number(p.n[d]), Interval::number(other.n[d]))
+    };
+    let mut a = Row {
+        key,
+        x: normal(k),
+        y: normal(second),
+        rhs: reduce(p.rhs, other.rhs),
+        sign: 0,
+    };
+    a.sign = if a.y.tight() {
+        a.y.sign()
+    } else if p.n == h[j].n.map(|v| -v) {
+        0
+    } else {
+        let v = Constraint {
+            planes: h,
+            first,
+            second,
+            a: key,
+            b: None,
+        }
+        .replay(Some(second))
+        .value;
+        i64::from(v > 0.) - i64::from(v < 0.)
+    };
+
+    a
+}
+
+// A projected interval, plus the radius on which deferred rows are
+// guaranteed not to tighten it. Independent subranges intersect.
+#[derive(Clone, Copy)]
+pub(crate) struct Slab {
+    pub(crate) lo: f64,
+    pub(crate) hi: f64,
+    pub(crate) certified: f64,
+}
+
+impl Slab {
+    pub const FULL: Self = Self {
+        lo: f64::NEG_INFINITY,
+        hi: f64::INFINITY,
+        certified: f64::INFINITY,
+    };
+
+    // Return false for a contradiction independent of the retained coordinate.
+    #[inline(always)]
+    pub fn constrain(&mut self, h: &[Plane], k: usize, a: Row, b: Row, retry: bool) -> bool {
+        let first = (k + 1) % 3;
+        let second = (k + 2) % 3;
+        let pair = a.sign > 0;
+        let combine = {
+            #[inline(always)]
+            |x: Interval, y: Interval| {
+                if pair {
+                    a.y.mul(y).add(b.y.negated().mul(x))
+                } else {
+                    x
+                }
+            }
+        };
+        let c = combine(a.x, b.x);
+        let d = combine(a.rhs, b.rhs);
+        if !retry
+            && !c.tight()
+            && c.value.is_finite()
+            && c.tail.is_finite()
+            && c.error.is_finite()
+            && d.tight()
+            && d.low() > 0.
+        {
+            // A nearly cancelling normal is often just a redundant
+            // parallel pair. Certify the radius on which c*x <= d
+            // holds regardless of its sign, and verify it below.
+            let radius = (d.low() / ((c.value.abs() + c.tail.abs()).next_up() + c.error).next_up())
+                .next_down();
+            self.certified = self.certified.min(radius);
+            return true;
+        }
+        // For c*x <= d, use the upper endpoint of d. For positive c
+        // maximize d/c, for negative c minimize it. A tight, nonzero
+        // c cannot straddle zero. Replay uncertain rows exactly.
+        let (sign, x) = if c.tight() && d.tight() {
+            let sign = c.sign();
+            if sign == 0 {
+                if d.high() < 0. {
+                    return false;
+                }
+                return true;
+            }
+            let top = d.high();
+            let bottom = if (top >= 0.) == (sign > 0) {
+                c.low()
+            } else {
+                c.high()
+            };
+            (sign, top / bottom)
+        } else {
+            let q = Constraint {
+                planes: h,
+                first,
+                second,
+                a: a.key,
+                b: pair.then_some(b.key),
+            };
+            let c = q.replay(Some(k));
+            let rhs = q.replay(None);
+            if c.value == 0. {
+                if rhs.value < 0. {
+                    return false;
+                }
+                return true;
+            }
+            (if c.value > 0. { 1 } else { -1 }, rhs.bound(&c))
+        };
+        if sign > 0 {
+            self.hi = self.hi.min(x.next_up());
+        } else {
+            self.lo = self.lo.max(x.next_down());
+        }
+
+        true
+    }
+
+    pub fn result(self, retry: bool) -> Option<[f64; 2]> {
+        // A row we left out cannot tighten this slab if it admits the whole
+        // slab. Otherwise rerun the second elimination with no deferral.
+        if !retry && (self.lo < -self.certified || self.hi > self.certified) {
+            None
+        } else {
+            Some([self.lo, self.hi])
+        }
+    }
+}
+
+#[inline(always)]
+fn bound(rows: &[Row], h: &[Plane], k: usize, retry: bool) -> Option<[f64; 2]> {
+    let mut slab = Slab::FULL;
     let mut count = 0;
     for &a in rows {
         if a.sign < 0 {
@@ -328,84 +484,33 @@ fn bound(
             if count > MAX_ROWS {
                 return None;
             }
-            let combine = |x: Interval, y: Interval| {
-                if pair {
-                    a.y.mul(y).add(b.y.negated().mul(x))
-                } else {
-                    x
-                }
-            };
-            let c = combine(a.x, b.x);
-            let d = combine(a.rhs, b.rhs);
-            if !retry
-                && !c.tight()
-                && c.value.is_finite()
-                && c.tail.is_finite()
-                && c.error.is_finite()
-                && d.tight()
-                && d.low() > 0.
-            {
-                // A nearly cancelling normal is often just a redundant
-                // parallel pair. Certify the radius on which c*x <= d
-                // holds regardless of its sign, and verify it below.
-                let radius = (d.low()
-                    / ((c.value.abs() + c.tail.abs()).next_up() + c.error).next_up())
-                .next_down();
-                certified = certified.min(radius);
-                continue;
-            }
-            // For c*x <= d, use the upper endpoint of d. For positive c
-            // maximize d/c, for negative c minimize it. A tight, nonzero
-            // c cannot straddle zero. Replay uncertain rows exactly.
-            let (sign, x) = if c.tight() && d.tight() {
-                let sign = c.sign();
-                if sign == 0 {
-                    if d.high() < 0. {
-                        return Some([f64::INFINITY, f64::NEG_INFINITY]);
-                    }
-                    continue;
-                }
-                let top = d.high();
-                let bottom = if (top >= 0.) == (sign > 0) {
-                    c.low()
-                } else {
-                    c.high()
-                };
-                (sign, top / bottom)
-            } else {
-                let q = Constraint {
-                    planes: h,
-                    first,
-                    second,
-                    a: a.key,
-                    b: pair.then_some(b.key),
-                };
-                let c = q.replay(Some(k));
-                let rhs = q.replay(None);
-                if c.value == 0. {
-                    if rhs.value < 0. {
-                        return Some([f64::INFINITY, f64::NEG_INFINITY]);
-                    }
-                    continue;
-                }
-                (if c.value > 0. { 1 } else { -1 }, rhs.bound(&c))
-            };
-            if sign > 0 {
-                bounds[1] = bounds[1].min(x.next_up());
-            } else {
-                bounds[0] = bounds[0].max(x.next_down());
+
+            if !slab.constrain(h, k, a, b, retry) {
+                return Some([f64::INFINITY, f64::NEG_INFINITY]);
             }
         }
     }
-    // A row we left out cannot tighten this slab if it admits the whole
-    // slab. Otherwise rerun the short second elimination with no deferral.
-    if !retry && (bounds[0] < -certified || bounds[1] > certified) {
-        return None;
-    }
-    Some(bounds)
+    slab.result(retry)
 }
 
+// The portable calculation uses f64::mul_add to retain every product
+// residual. Keep the same rounding on x86-64 while avoiding a libm
+// call per product when the CPU and OS support native FMA.
 pub(crate) fn project(h: &[Plane], scratch: &mut [Row]) -> Option<[[f64; 2]; 3]> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("fma") {
+        #[target_feature(enable = "fma")]
+        fn hardware(h: &[Plane], scratch: &mut [Row]) -> Option<[[f64; 2]; 3]> {
+            project_three(h, scratch)
+        }
+        // SAFETY: Runtime detection above includes OS AVX state support.
+        return unsafe { hardware(h, scratch) };
+    }
+    project_three(h, scratch)
+}
+
+#[inline(always)]
+fn project_three(h: &[Plane], scratch: &mut [Row]) -> Option<[[f64; 2]; 3]> {
     let mut slab = [[f64::NEG_INFINITY, f64::INFINITY]; 3];
     for (k, bounds) in slab.iter_mut().enumerate() {
         *bounds = axis(h, scratch, k)?;
@@ -418,9 +523,9 @@ pub(crate) fn project(h: &[Plane], scratch: &mut [Row]) -> Option<[[f64; 2]; 3]>
 
 // Independent Cartesian projections share original planes, but no
 // intermediate rows. They can run concurrently in three GPU lanes.
+#[inline(always)]
 pub(crate) fn axis(h: &[Plane], scratch: &mut [Row], k: usize) -> Option<[f64; 2]> {
     let first = (k + 1) % 3;
-    let second = (k + 2) % 3;
     let mut n = 0;
     for (i, p) in h.iter().enumerate() {
         let x = p.n[first];
@@ -432,45 +537,15 @@ pub(crate) fn axis(h: &[Plane], scratch: &mut [Row], k: usize) -> Option<[f64; 2
             if x != 0. && h[j].n[first] >= 0. {
                 continue;
             }
-            let key = Sources { i, j };
-            let other = h[j];
-            let reduce = |a: Interval, b: Interval| {
-                if i == j {
-                    a
-                } else {
-                    Interval::number(-other.n[first])
-                        .mul(a)
-                        .add(Interval::number(x).mul(b))
-                }
-            };
-            let normal = |d: usize| reduce(Interval::number(p.n[d]), Interval::number(other.n[d]));
-            let mut a = Row {
-                key,
-                x: normal(k),
-                y: normal(second),
-                rhs: reduce(p.rhs, other.rhs),
-                sign: 0,
-            };
-            a.sign = if a.y.tight() {
-                a.y.sign()
-            } else if p.n == h[j].n.map(|v| -v) {
-                0
-            } else {
-                let v = Constraint {
-                    planes: h,
-                    first,
-                    second,
-                    a: key,
-                    b: None,
-                }
-                .replay(Some(second))
-                .value;
-                i64::from(v > 0.) - i64::from(v < 0.)
-            };
+            let a = reduce(h, k, i, j);
             *scratch.get_mut(n)? = a;
             n += 1;
         }
     }
     let rows = &scratch[..n];
-    bound(rows, h, k, first, second, false).or_else(|| bound(rows, h, k, first, second, true))
+    if let Some(answer) = bound(rows, h, k, false) {
+        Some(answer)
+    } else {
+        bound(rows, h, k, true)
+    }
 }

@@ -310,7 +310,7 @@ fn repulsion(s: Shape, p: Pair, r: f64) -> (f64, f64) {
 }
 
 #[inline(always)]
-fn project<const N: usize>(
+fn project<const N: usize, const TILE: usize>(
     p: &Plan,
     (slot, stride): (usize, usize),
     base: usize,
@@ -353,22 +353,36 @@ fn project<const N: usize>(
         (dprev, dcur) = (dcur, (2. * dx).mul_add(cur, (2. * x).mul_add(dcur, -dprev)));
         (prev, cur) = (cur, (2. * x).mul_add(cur, -prev));
     });
-    for ch in 0..n {
-        let mut value = 0.;
-        let mut slope = 0.;
+    // The long form loads a basis value and slope from local memory
+    // once for four channels. Shorter forms keep the basis in registers
+    // with one channel at a time. Preserve coefficient order in each
+    // sum and guard the final partial group for arbitrary widths.
+    let mut ch = 0;
+    while ch < n {
+        let mut value = [0.; TILE];
+        let mut slope = [0.; TILE];
         orders!(0, k, {
             if k < basis {
-                let w = p.coef.get(base + ch * basis + k);
-                value = w.mul_add(f[k], value);
-                slope = w.mul_add(df[k], slope);
+                for j in 0..TILE {
+                    if j == 0 || ch + j < n {
+                        let w = p.coef.get(base + (ch + j) * basis + k);
+                        value[j] = w.mul_add(f[k], value[j]);
+                        slope[j] = w.mul_add(df[k], slope[j]);
+                    }
+                }
             }
         });
-        p.g.set(slot + ch * stride, value);
-        p.dg.set(slot + ch * stride, slope);
-        if pitch != 0 {
-            p.g.set(other + ch * pitch, value);
-            p.dg.set(other + ch * pitch, slope);
+        for j in 0..TILE {
+            if j == 0 || ch + j < n {
+                p.g.set(slot + (ch + j) * stride, value[j]);
+                p.dg.set(slot + (ch + j) * stride, slope[j]);
+                if pitch != 0 {
+                    p.g.set(other + (ch + j) * pitch, value[j]);
+                    p.dg.set(other + (ch + j) * pitch, slope[j]);
+                }
+            }
         }
+        ch += TILE;
     }
 }
 
@@ -393,7 +407,9 @@ fn resolve(v: &View, p: &Plan, i: usize, t: usize, slot: usize) -> bool {
     let cell = v.cell.get(0);
     let a = v.p.get(i);
     let b = v.p.get(e.j);
-    let (inside, d) = interaction(&cell, a, b, e.shift, rc.radius, 0.);
+    // Retaining the shift table's high and low words across the
+    // comparison reduces occupancy in this larger kernel.
+    let (inside, d) = interaction::<false>(&cell, a, b, e.shift, rc.radius, 0.);
     let mut bond = Bond::default();
     if !inside || maxabs(d) == 0. {
         if inside {
@@ -512,7 +528,7 @@ fn edge_task(v: &View, p: &Plan) -> Option<(usize, Row, usize)> {
 
 /// Keep the radial channels in original order and the angular channels
 /// compact. Their cutoffs and species ranges are independent.
-pub(super) fn bonds<const N: usize, const MONO: bool>(v: &View) {
+pub(super) fn bonds<const N: usize, const MONO: bool, const TILE: usize>(v: &View) {
     let p = plan(v);
     let Some((row, span, pos)) = edge_task(v, p) else {
         return;
@@ -554,7 +570,7 @@ pub(super) fn bonds<const N: usize, const MONO: bool>(v: &View) {
             } else {
                 (0, 0)
             };
-            project::<N>(
+            project::<N, TILE>(
                 p,
                 (base + k, span.pitch),
                 start,
@@ -568,7 +584,7 @@ pub(super) fn bonds<const N: usize, const MONO: bool>(v: &View) {
         zero_channels(p, base + k, span.pitch, s.nr);
     }
     if pos < active {
-        project::<N>(
+        project::<N, TILE>(
             p,
             (base + s.nr * span.pitch + pos, span.pitch),
             start + s.nr * s.br,
@@ -600,7 +616,7 @@ pub(super) fn moments(v: &View) {
     let i = v.begin + row;
     let radial = s.nr * 32;
     if i >= v.end
-        || t >= radial + s.na.div_ceil(4) * s.nc
+        || t >= radial + s.na.div_ceil(2) * s.nc
         || v.failed()
         || v.flags.get(REQUIRED) != 0
     {
@@ -623,11 +639,11 @@ pub(super) fn moments(v: &View) {
             p.q.set(row * s.inputs + q, total);
         }
     } else {
-        let q = (t - radial) / s.nc * 4;
+        let q = (t - radial) / s.nc * 2;
         let m = (t - radial) % s.nc;
         let base = (row * s.na + q) * s.nc + m;
         let first = slot + (s.nr + q) * span.pitch;
-        let mut t = [0.; 4];
+        let mut t = [0.; 2];
         let count = p.angles.get(row) as usize;
         for k in 0..count {
             let y = p.y.get((span.start + k) * s.nc + m);
@@ -635,22 +651,10 @@ pub(super) fn moments(v: &View) {
             if q + 1 < s.na {
                 t[1] = y.mul_add(p.g.get(first + span.pitch + k), t[1]);
             }
-            if q + 2 < s.na {
-                t[2] = y.mul_add(p.g.get(first + 2 * span.pitch + k), t[2]);
-            }
-            if q + 3 < s.na {
-                t[3] = y.mul_add(p.g.get(first + 3 * span.pitch + k), t[3]);
-            }
         }
         p.moment.set(base, t[0]);
         if q + 1 < s.na {
             p.moment.set(base + s.nc, t[1]);
-        }
-        if q + 2 < s.na {
-            p.moment.set(base + 2 * s.nc, t[2]);
-        }
-        if q + 3 < s.na {
-            p.moment.set(base + 3 * s.nc, t[3]);
         }
     }
 }
@@ -773,9 +777,10 @@ pub(super) fn neural(v: &View, need: u32) {
 pub(super) fn derivatives(v: &View) {
     let p = plan(v);
     let s = p.shape;
-    let row = environment();
-    let q = index();
-    if v.begin + row >= v.end || q >= s.inputs || v.failed() || v.flags.get(REQUIRED) != 0 {
+    let t = index();
+    let row = t / s.inputs;
+    let q = t % s.inputs;
+    if v.begin + row >= v.end || v.failed() || v.flags.get(REQUIRED) != 0 {
         return;
     }
     let a = v.atom.get(v.begin + row).species;
@@ -862,27 +867,28 @@ pub(super) fn backward<const C: usize>(v: &View) {
             if s.nc == 3 {
                 contract!(0, 3);
             } else {
-                contract!(0, 4);
-                contract!(4, 4);
+                contract!(0, 8);
                 if s.nc > 8 {
-                    contract!(8, 4);
                     if s.nc == 15 {
-                        contract!(12, 3);
+                        contract!(8, 7);
                     } else {
-                        contract!(12, 4);
-                        contract!(16, 4);
-                        contract!(20, 4);
+                        contract!(8, 8);
+                        contract!(16, 8);
                     }
                 }
             }
         } else {
             let mut m = 0;
-            while m + 3 < s.nc {
-                contract!(m, 4);
-                m += 4;
+            while m + 31 < s.nc {
+                contract!(m, 32);
+                m += 32;
             }
-            if m < s.nc {
-                // l*(l+2) has residue 0 or 3 modulo four.
+            // Degrees 5 through 8 have 35, 48, 63 and 80 components.
+            if m + 31 == s.nc {
+                contract!(m, 31);
+            } else if m + 16 == s.nc {
+                contract!(m, 16);
+            } else if m < s.nc {
                 contract!(m, 3);
             }
         }
@@ -893,44 +899,18 @@ pub(super) fn backward<const C: usize>(v: &View) {
     p.gradient.set(t, add(mul(bond.unit, radial), tangent));
 }
 
-#[inline(always)]
-fn earlier(a: Edge, j: usize, image: Vec3) -> bool {
-    a.j < j
-        || (a.j == j
-            && (a.shift[0] < image[0]
-                || (a.shift[0] == image[0]
-                    && (a.shift[1] < image[1]
-                        || (a.shift[1] == image[1] && a.shift[2] < image[2])))))
-}
-
-/// Reverse lookup is needed only on rebuild. All ranks have finished
-/// constructing their rows before this kernel starts on the primary.
+/// All ranks have finished constructing their rows before this kernel
+/// starts on the primary. A reverse gradient may live on a peer.
 fn reverse(v: &View, i: usize, edge: Edge) -> Array<Vec3> {
     let remote = owner(v, edge.j);
-    let base = (edge.j - remote.begin) * remote.stride;
-    let image = mul(edge.shift, -1.);
-    let count = v.degree.get(edge.j) as usize;
-    let mut lo = 0;
-    let mut hi = count;
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        if earlier(remote.edge.get(base + mid), i, image) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    if lo < count {
-        let e = remote.edge.get(base + lo);
-        if e.j == i && e.shift == image {
-            let p = plan(remote);
-            return p
-                .gradient
-                .offset(p.row.get(edge.j - remote.begin).start + lo);
-        }
+    let p = plan(remote);
+    if let Some(k) = super::force::reverse_slot(remote, i, edge) {
+        return p
+            .gradient
+            .offset(p.row.get(edge.j - remote.begin).start + k);
     }
     v.fail(BAD_REVERSE);
-    plan(remote).gradient
+    p.gradient
 }
 
 /// G_ij is the derivative of the site energy at i with respect to r_ij.

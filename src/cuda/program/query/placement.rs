@@ -64,6 +64,7 @@ impl PlacementProgram {
             }
         }
         let root = geometry.compile(&mut b)?;
+        let resolve = b.launches.len() - 1;
         let base = if b.specs[root].code == PERIODIC {
             b.specs[root].a
         } else {
@@ -122,6 +123,21 @@ impl PlacementProgram {
                 n_pieces: parts.len(),
             }],
         )?;
+        if (UNION..=COMPLEMENT).contains(&b.specs[base].code) {
+            // The shape program ends with its root. Subsequent avoidance
+            // groups can extend this range. The draw and its piece buffers
+            // live with the plan and all consumers use the same stream.
+            let Launch::Resolve {
+                draw: address,
+                project,
+                ..
+            } = &mut b.launches[resolve]
+            else {
+                unreachable!("geometry did not produce a shape")
+            };
+            *address = draw.cu_deviceptr();
+            *project = true;
+        }
         Ok(Self {
             original: s.cloned(),
             geometry: geometry.clone(),

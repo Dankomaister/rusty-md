@@ -123,7 +123,17 @@ output print "done # { \"quoted\" }" step time atoms last_id
         let xyz = dir.0.join("path with #.xyz");
         let check = run(backend, &path, 2, true);
         if backend == Backend::Avx512 && !backend.is_available() {
-            error(check, "unavailable");
+            let message = if cfg!(target_arch = "x86_64") {
+                "AVX-512 unavailable on this CPU or OS"
+            } else {
+                "AVX-512 requires x86-64"
+            };
+            for result in [check, run(backend, &path, 2, false)] {
+                assert!(result.stdout.is_empty());
+                error(result, message);
+                assert!(!xyz.exists());
+                assert!(!dir.0.join("observations.txt").exists());
+            }
             continue;
         }
         assert!(check.status.success(), "{:?}", check);
@@ -756,4 +766,45 @@ fn cuda_selection_is_explicit_and_never_falls_back() {
         cli(&["--backend", "cuda", "no-file"]),
         "without CUDA support",
     );
+}
+
+#[test]
+fn replica_checks_follow_id_wraparound_and_deletion() {
+    let dir = Directory::new();
+    fs::write(
+        dir.0.join("unit.xyz"),
+        "4\nLattice=\"30 0 0 0 30 0 0 0 30\" Properties=id:I:1:species:S:1:pos:R:3\n\
+         9223372036854775805 Ar 1 1 1\n-17 Ar 3 1 1\n1 Ar 7 1 1\n3 Ar 9 1 1\n",
+    )
+    .unwrap();
+    let setup = "system unit.xyz repeat 3 1 1\n\
+                 potential lj epsilon 0 eV sigma 1 A cutoff 1 A\ntimestep 1 fs\nensemble nve\n";
+    let script = dir.0.join("wrap.rmd");
+    let path = script.to_str().unwrap();
+    let body = "output print id(4) id(5) id(6) id(11)\n\
+                modify delete id 1\nmodify insert Ar at 11 1 1 A\n\
+                modify delete id 9223372036854775807\nmodify insert Ar at 13 1 1 A\n\
+                output print atoms id(10) id(11) (mass(10) == mass(-17))\n";
+    fs::write(&script, format!("{setup}{body}")).unwrap();
+    for backend in common::backends() {
+        let out = run(backend, path, 1, false);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            out.stdout,
+            b"9223372036854775806 9223372036854775807 2 8\n12 9 10 1\n"
+        );
+    }
+    for (before, expr, diagnostic) in [
+        ("", "mass(9)", "no atom with ID 9"),
+        (body, "mass(1)", "no atom with ID 1"),
+        (body, "mass(11)", "no atom with ID 11"),
+        (body, "id(12)", "atom index 12 out of bounds"),
+    ] {
+        let source = format!("{setup}{before}output print {expr}");
+        let e = rusty_md::Protocol::compile(&source, &script)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains(diagnostic), "{e}");
+    }
 }

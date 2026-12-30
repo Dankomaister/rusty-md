@@ -2,8 +2,9 @@
 //! A first deadline suffices for sample availability. The deletion check
 //! works in run lengths, with bounded analysis of individual loop trips.
 use super::{schedule::Deadline, *};
-use crate::{AtomId, system::IdSource};
-use std::collections::BTreeSet;
+use crate::AtomId;
+mod ids;
+pub(super) use ids::Ids;
 
 pub(super) fn check(
     code: &Block,
@@ -12,23 +13,10 @@ pub(super) fn check(
     results: usize,
     variables: usize,
 ) -> Result<()> {
-    // Replication assigns fresh IDs deterministically. Preflight needs
-    // this set, never the replicated Cartesian arrays or random velocities.
-    let mut ids = spec.system.ids.clone();
-    if let Some(repeats) = repeats {
-        let count = ids.len() * repeats.iter().product::<usize>();
-        let mut fresh = IdSource::new(&ids);
-        while ids.len() < count {
-            ids.push(fresh.peek()?);
-            fresh.consume();
-        }
-    }
     Facts {
         dt: spec.dt,
         step: 0,
-        ids: Some(ids.iter().copied().collect()),
-        deleted: BTreeSet::new(),
-        fresh: IdSource::new(&ids),
+        ids: Ids::new(&spec.system.ids, repeats),
         calculations: vec![None; results],
         available: vec![false; results],
         first: BTreeMap::new(),
@@ -47,9 +35,7 @@ pub(super) fn check(
 struct Facts<'a> {
     dt: f64,
     step: u64,
-    ids: Option<BTreeSet<AtomId>>,
-    deleted: BTreeSet<AtomId>,
-    fresh: IdSource,
+    ids: Ids,
     calculations: Vec<Option<&'a Calculation>>,
     available: Vec<bool>,
     first: BTreeMap<(Deadline, usize), &'a Statement>,
@@ -61,7 +47,7 @@ impl<'a> Facts<'a> {
     // events cannot reference results declared beyond this point. New
     // deadlines can still be checked relative to this boundary.
     fn forget(&mut self) {
-        self.ids = None;
+        self.ids.forget();
         self.available.fill(true);
         self.first.clear();
         self.step = 0;
@@ -75,7 +61,7 @@ impl<'a> Facts<'a> {
     }
 
     fn read(&self, x: &Expr) -> Result<()> {
-        x.check_reads(&self.available, self.ids.as_ref())
+        x.check_reads(&self.available, &self.ids)
     }
 
     fn statement(&mut self, stmt: &'a Statement) -> Result<()> {
@@ -106,7 +92,7 @@ impl<'a> Facts<'a> {
                     self.perform(event).map_err(|e| event.at.annotate(e))?;
                     // Further occurrences of this edit may change membership.
                     if matches!(event.instruction, Act(Action::Modify(_), _)) {
-                        self.ids = None;
+                        self.ids.forget();
                     }
                 }
             }
@@ -164,7 +150,7 @@ impl<'a> Facts<'a> {
                 match self.calculations[*slot].unwrap() {
                     Calculation::Value(x) => self.read(x)?,
                     Calculation::Scientific(Analysis::Rdf { .. })
-                        if self.ids.as_ref().is_some_and(|ids| ids.len() < 2) =>
+                        if self.ids.len().is_some_and(|n| n < 2) =>
                     {
                         return invalid("RDF needs at least two atoms");
                     }
@@ -184,35 +170,27 @@ impl<'a> Facts<'a> {
                 for x in position.iter().chain(velocity).chain([mass]) {
                     self.read(x)?;
                 }
-                if let Some(ids) = &mut self.ids {
-                    ids.insert(self.fresh.peek()?);
-                    self.fresh.consume();
-                }
+                self.ids.insert();
             }
-            Act(Action::Modify(Change::DeleteGroup(_)), _) => self.ids = None,
+            Act(Action::Modify(Change::DeleteGroup(_)), _) => self.ids.forget(),
             Act(Action::Modify(Change::Random(ins)), _) => {
                 for x in ins.parameters() {
                     self.read(x)?;
                 }
-                if let Some(ids) = &mut self.ids {
-                    ids.insert(self.fresh.peek()?);
-                    self.fresh.consume();
-                }
+                self.ids.insert();
             }
             Act(Action::Modify(Change::Delete(x)), _) => {
                 self.read(x)?;
-                if self.ids.as_ref().is_some_and(|ids| ids.len() == 1) {
+                if self.ids.len() == Some(1) {
                     return invalid("cannot delete the last atom");
                 }
                 if let Some(n) = x.constant() {
                     let id = n.integer::<AtomId>("atom ID")?;
-                    if !self.deleted.insert(id)
-                        || self.ids.as_mut().is_some_and(|ids| !ids.remove(&id))
-                    {
+                    if !self.ids.remove(id) {
                         return invalid(format!("no atom with ID {id}"));
                     }
                 } else {
-                    self.ids = None;
+                    self.ids.forget();
                 }
             }
             Act(Action::Write(Format::Result(slot, name), _), _) if !self.available[*slot] => {

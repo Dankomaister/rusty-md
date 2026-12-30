@@ -432,3 +432,71 @@ fn short_image_at_mixed_offsets() -> rusty_md::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn one_period_cancellation_with_multiple_candidate_images() -> rusty_md::Result<()> {
+    // At 16 Å the short axis admits more than one candidate image.
+    // Only the two atoms in each dimer can interact. Their exact
+    // separation is 3.8 Å, even if the first subtraction loses bits.
+    // Straddle the exponent range of the compensated displacement,
+    // exercise both shift signs and reverse the input order.
+    use rusty_md::Sampling;
+    let period = 1_048_576.;
+    let small: f64 = period / (1_u64 << 42) as f64;
+    let n = 257;
+    let cell = Cell::orthorhombic([period, 24. * n as f64, 16.])?;
+    let offsets = [
+        0.,
+        small.next_down(),
+        small,
+        small.next_up(),
+        f64::from_bits(1),
+    ];
+    let mut points = Vec::with_capacity(2 * n);
+    for i in 0..n {
+        let y = 24. * i as f64;
+        let z = offsets[i % offsets.len()];
+        let sign = if i & 1 == 0 { 1. } else { -1. };
+        let mut pair = [[3.8, y, z], [sign * period, y, z]];
+        if i & 2 != 0 {
+            pair.reverse();
+        }
+        points.extend(pair);
+    }
+    let system = System::new(cell, vec!["Ar"; 2 * n], points)?;
+    let law = Potential::Morse {
+        depth: 0.0108,
+        alpha: 1.55,
+        equilibrium: 3.8,
+        cutoff: 8.5,
+    };
+    for backend in common::backends() {
+        let mut md = Simulation::new(
+            system.clone(),
+            law.clone(),
+            Settings {
+                backend,
+                sampling: Sampling::Full(3),
+                skin: 0.6,
+                ..Settings::default()
+            },
+        )?;
+        for step in 0..=3 {
+            if step > 0 {
+                md.advance(1)?;
+            }
+            assert_eq!(md.statistics().neighbor_builds, 1);
+            for &f in md.try_forces()?.iter().flatten() {
+                close(f, 0., 2e-13, 2e-13);
+            }
+            if step % 3 == 0 {
+                let frame = md.try_sample()?.unwrap();
+                close(frame.potential.unwrap(), -0.0108 * n as f64, 5e-13, 5e-13);
+                for w in frame.virial.unwrap().into_iter().flatten() {
+                    close(w, 0., 5e-13, 5e-13);
+                }
+            }
+        }
+    }
+    Ok(())
+}

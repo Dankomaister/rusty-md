@@ -244,8 +244,8 @@ impl Queue {
 
 impl Resident {
     pub fn advance_samples(&mut self, target: u64, need: Need, q: &mut Queue) -> Result<()> {
-        self.host.take();
-        self.forces.take();
+        self.host.advance();
+        self.forces.advance();
         self.observation = Readbacks::default();
         let sampling = match need {
             Need::Forces => crate::Sampling::None,

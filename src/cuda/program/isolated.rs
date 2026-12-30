@@ -23,6 +23,7 @@ impl Workspace {
         let data = Arrays::new(
             &rank.stream,
             g.data.source.clone(),
+            g.data.shifts.clone(),
             [[0.; 3]; 3],
             cap,
             &[rank.addr()],

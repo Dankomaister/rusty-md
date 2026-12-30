@@ -219,7 +219,9 @@ impl Fit {
         // Padded edge lanes check the live degree. Every warp reduction
         // receives complete warps and each result has a unique writer.
         unsafe {
-            code.nep_geometry(stream, grid(n * 32, 128), addr)?;
+            // One warp owns the complete ordered row. End its block
+            // independently, even if adjacent rows take longer.
+            code.nep_geometry(stream, grid(n * 32, 32), addr)?;
             // The sparse permutation spans eight aligned groups at a time.
             let edges = grid(self.space.capacity.next_multiple_of(256), 128);
             // Reading the opposite row and scattering its two outputs
@@ -238,14 +240,14 @@ impl Fit {
             }
             code.nep_moments(
                 stream,
-                rows(n, s.nr * 32 + s.na.div_ceil(4) * s.nc, 128),
+                rows(n, s.nr * 32 + s.na.div_ceil(2) * s.nc, 128),
                 addr,
             )?;
             if s.nc != 0 {
                 code.nep_invariants(stream, grid(n * s.na, 32), addr)?;
             }
             code.nep_neural(stream, grid(n * s.hidden, 128), addr, need)?;
-            code.nep_derivatives(stream, rows(n, s.inputs, 64), addr)?;
+            code.nep_derivatives(stream, grid(n * s.inputs, 128), addr)?;
             if s.nc != 0 {
                 let channels = grid(n * s.na, 32);
                 match s.extra {

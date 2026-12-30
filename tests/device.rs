@@ -646,3 +646,70 @@ fn explicit_spatial_reads_share_the_current_observation() -> rusty_md::Result<()
     }
     Ok(())
 }
+
+#[test]
+fn explicit_frames_refresh_across_gaps_and_same_size_trials() -> rusty_md::Result<()> {
+    use rusty_md::{Atom, Edit};
+
+    for backend in common::backends() {
+        let mut gas = System::new(
+            Cell::orthorhombic([36.; 3])?,
+            ["Ar", "Ar", "Ar"],
+            vec![[0., 0., 0.], [4., 0., 0.], [0., 4., 0.]],
+        )?;
+        gas.ids = vec![-19, 91, 17];
+        gas.velocities[0][0] = 0.001;
+        let mut spec = SimulationSpec::new(gas, common::laws()[0].clone());
+        spec.dt = 0.25;
+        let mut md = spec.start(backend, 1, Sampling::Full(1))?;
+        let initial = md.try_system()?.clone();
+        let forces = md.try_forces()?.to_vec();
+        md.advance(1)?;
+        md.run_samples(5, |_| ())?;
+        md.advance(1)?;
+        let current = md.try_system()?.clone();
+        let now = md.try_forces()?.to_vec();
+        assert_ne!(initial.positions, current.positions);
+        assert_ne!(initial.velocities, current.velocities);
+        assert_ne!(forces, now);
+        for (i, label) in ["Ne", "Kr", "He"].into_iter().enumerate() {
+            let atom = Atom::new(label, [8. + i as f64, 3., 1.])?;
+            let result = md.trial(Edit::Insert(atom.clone()), |candidate| {
+                let s = candidate.system;
+                assert_eq!(s.ids, [-19, 91, 17, 92]);
+                assert_eq!(s.species[3], label);
+                assert_eq!(s.masses[3], atom.mass);
+                assert_eq!(s.positions[3], atom.position);
+                assert_eq!(candidate.forces.len(), 4);
+                false
+            })?;
+            assert_eq!(result, None);
+            assert_eq!(md.try_system()?, &current);
+            assert_eq!(md.try_forces()?, now);
+        }
+        // The next two edits restore the length while changing row identity.
+        // No snapshot of the intermediate two-atom system is requested.
+        md.delete(91)?;
+        md.advance(1)?;
+        let mut atom = Atom::new("Xe", [4., 1., 0.])?;
+        atom.mass += 0.25;
+        assert_eq!(md.insert(atom.clone())?, 92);
+        md.set_ensemble(Ensemble::NoseHoover {
+            temperature: 35.,
+            tau: 100.,
+        })?;
+        md.advance(3)?;
+        let mut last = None;
+        md.run(2, |f| {
+            assert_eq!(f.system.ids, [-19, 17, 92]);
+            assert_eq!(f.system.species, ["Ar", "Ar", "Xe"]);
+            assert_eq!(f.system.masses[2], atom.mass);
+            last = Some((f.system.clone(), f.forces.to_vec(), f.sample));
+        })?;
+        let (s, force, sample) = last.unwrap();
+        assert_eq!(&s, md.try_system()?);
+        assert_eq!(force, md.try_forces()?);
+        assert_eq!(Some(sample), md.try_sample()?);
+    }
+    Ok(())
+}

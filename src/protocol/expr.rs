@@ -770,11 +770,7 @@ impl Expr {
     }
 
     /// Validate only operands that will definitely be evaluated.
-    pub fn check_reads(
-        &self,
-        available: &[bool],
-        ids: Option<&std::collections::BTreeSet<crate::AtomId>>,
-    ) -> Result<()> {
+    pub fn check_reads(&self, available: &[bool], ids: &super::preflight::Ids) -> Result<()> {
         let visit = |x: &Self| x.check_reads(available, ids);
         match &*self.node {
             Node::Read(slot, selector) => {
@@ -801,7 +797,7 @@ impl Expr {
                     match op {
                         Function::Id => {
                             let i = n.integer::<usize>("atom index")?;
-                            if ids.is_some_and(|s| i >= s.len()) {
+                            if ids.len().is_some_and(|n| i >= n) {
                                 return invalid(format!("atom index {i} out of bounds"));
                             }
                         }
@@ -810,7 +806,7 @@ impl Expr {
                         | Function::Velocity(_)
                         | Function::Force(_) => {
                             let id = n.integer::<crate::AtomId>("atom ID")?;
-                            if ids.is_some_and(|s| !s.contains(&id)) {
+                            if !ids.possible(id) {
                                 return invalid(format!("no atom with ID {id}"));
                             }
                         }

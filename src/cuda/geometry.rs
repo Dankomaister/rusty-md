@@ -42,7 +42,12 @@ pub(super) fn prepare(v: &View, a: usize, b: usize, c: usize, cutoff: f64) {
         mul(old[1], b as f64),
         mul(old[2], c as f64),
     ];
-    configure_search(v, lattice(h), cutoff);
+    let mut c = lattice(h);
+    c.shifts = v.cell.get(0).shifts;
+    if v.model.family != 2 {
+        prepare_translations(&c);
+    }
+    configure_search(v, c, cutoff);
 }
 
 /// Run again in the trial buffers when a new row may enlarge either the
@@ -71,26 +76,42 @@ pub(super) fn configure_search(v: &View, mut cell: Cell, cutoff: f64) {
     v.cell.set(0, cell);
 }
 
+/// Bounds for Cartesian screening, before computing the inverse or
+/// narrowing the diagonal case to a single image. The integer oracle
+/// also exercises this step for arbitrary, possibly singular lattices.
+pub(super) fn screen_cell(h: Tensor) -> (Cell, Vec3) {
+    let extent = add(abs(h[0]), add(abs(h[1]), abs(h[2])));
+    let mut cell = Cell {
+        h,
+        width: maxabs(extent),
+        minimum: f64::INFINITY,
+        diagonal: 1,
+        ..Cell::default()
+    };
+    for (i, basis) in h.iter().enumerate() {
+        for (j, &x) in basis.iter().enumerate() {
+            if x != 0. {
+                if i != j {
+                    cell.diagonal = 0;
+                }
+                cell.minimum = cell.minimum.min(x.abs());
+            }
+        }
+    }
+    cell.single = cell.diagonal;
+    (cell, extent)
+}
+
 pub(super) fn lattice(h: Tensor) -> Cell {
     let cof = [cross(h[1], h[2]), cross(h[2], h[0]), cross(h[0], h[1])];
     let det = dot(h[0], cof[0]);
-    let mut cell = Cell {
-        h,
-        inv: [[0.; 3]; 3],
-        volume: det.abs(),
-        defect: 0.,
-        single: 1,
-        cutoff: 0.,
-    };
-    let extent = add(abs(h[0]), add(abs(h[1]), abs(h[2])));
-    for i in 0..3 {
-        let row = mul(cof[i], 1. / det);
+    let (mut cell, extent) = screen_cell(h);
+    cell.volume = det.abs();
+    for (i, &cofactor) in cof.iter().enumerate() {
+        let row = mul(cofactor, 1. / det);
         let mut residual = 0.;
         for (j, &basis) in h.iter().enumerate() {
             residual += (dot(basis, row) - if i == j { 1. } else { 0. }).abs();
-            if i != j && h[i][j] != 0. {
-                cell.single = 0;
-            }
         }
         cell.defect = cell
             .defect
@@ -174,7 +195,7 @@ pub(super) fn nearest(cell: &Cell, a: Vec3, b: Vec3, radius: f64) -> Vec3 {
 
 #[inline(always)]
 pub(super) fn shifted(cell: &Cell, a: Vec3, b: Vec3, image: Vec3) -> Vec3 {
-    if cell.single != 0 {
+    if cell.diagonal != 0 {
         return add(
             sub(b, a),
             [
@@ -199,9 +220,10 @@ pub(super) fn within(cell: &Cell, a: Vec3, b: Vec3, image: Vec3, cutoff: f64, sk
 }
 
 /// Resolve the strict interaction cutoff and the force displacement.
-/// An outside pair has no usable displacement.
+/// An outside pair has no usable displacement. Only pair laws
+/// instantiate CACHE, which requires a table on skew lattices.
 #[inline(always)]
-pub(super) fn interaction(
+pub(super) fn interaction<const CACHE: bool>(
     cell: &Cell,
     a: Vec3,
     b: Vec3,
@@ -209,7 +231,7 @@ pub(super) fn interaction(
     cutoff: f64,
     skin: f64,
 ) -> (bool, Vec3) {
-    if let Some(result) = screen(cell, a, b, image, cutoff, skin) {
+    if let Some(result) = screen::<CACHE>(cell, a, b, image, cutoff, skin) {
         return result;
     }
     let (ord, accurate) = exact::distance(a, b, image, &cell.h, cutoff, skin);
@@ -219,7 +241,7 @@ pub(super) fn interaction(
 /// A conclusive answer is identical for the strict and inclusive tests.
 /// Check the Cartesian direction too when a force will use it.
 #[inline(always)]
-pub(super) fn screen(
+pub(super) fn screen<const CACHE: bool>(
     cell: &Cell,
     a: Vec3,
     b: Vec3,
@@ -227,11 +249,11 @@ pub(super) fn screen(
     cutoff: f64,
     skin: f64,
 ) -> Option<(bool, Vec3)> {
-    screen_pair::<true>(cell, a, b, image, cutoff, skin)
+    screen_pair::<true, CACHE>(cell, a, b, image, cutoff, skin)
 }
 
 /// List construction only needs the sign of the comparison. The
-/// |H| |image| term bounds rounding in the Cartesian sum even for
+/// maximum row sum of |H| times max |image| bounds roundoff even for
 /// distant shifts. Leave the accurate displacement to the force pass.
 #[inline(always)]
 pub(super) fn screen_list(
@@ -242,11 +264,122 @@ pub(super) fn screen_list(
     cutoff: f64,
     skin: f64,
 ) -> Option<bool> {
-    screen_pair::<false>(cell, a, b, image, cutoff, skin).map(|p| p.0)
+    screen_pair::<false, false>(cell, a, b, image, cutoff, skin).map(|p| p.0)
 }
 
 #[inline(always)]
-fn screen_pair<const DISPLACEMENT: bool>(
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let high = a + b;
+    // FastTwoSum with the larger term first. The rounded high
+    // word is unchanged and the low word is the exact residual.
+    let (big, small) = if a.abs().to_bits() >= b.abs().to_bits() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    (high, small - (high - big))
+}
+
+/// Form the high and residual components of every shift with lattice
+/// coefficients in {-1, 0, 1}. The origin is handled by subtraction.
+pub(super) fn prepare_translations(cell: &Cell) {
+    if cell.diagonal != 0 {
+        return;
+    }
+    for i in 0..TRANSLATIONS {
+        let mut item = Translation::default();
+        let x = (i / 9) as f64 - 1.;
+        let y = (i / 3 % 3) as f64 - 1.;
+        let z = (i % 3) as f64 - 1.;
+        for k in 0..3 {
+            let (u, e) = two_sum(x * cell.h[0][k], y * cell.h[1][k]);
+            let (high, g) = two_sum(u, z * cell.h[2][k]);
+            item.high[k] = high;
+            item.low[k] = e + g;
+        }
+        cell.shifts.set(i, item);
+    }
+}
+
+// For a translated bond, the sign of the cutoff comparison alone does
+// not guarantee an accurate direction or virial. Recover the rounding
+// errors of b - a, the three lattice products and their sums. All terms
+// lie on one binary grid because image coordinates are integers. When
+// each nonzero input is at least bound / 2^42 the grid spacing is at
+// least bound / 2^95. The sum of the seven absolute errors is below
+// 64 * EPSILON * bound, so every partial error sum fits exactly in 53
+// bits. A wider exponent span goes to the integer replay.
+#[inline(always)]
+fn corrected(
+    cell: &Cell,
+    a: Vec3,
+    b: Vec3,
+    image: Vec3,
+    bound: f64,
+    cached: Option<Translation>,
+) -> Option<Vec3> {
+    let small = bound / (1_u64 << 42) as f64;
+    // Compare positive binary64 encodings in integer registers.
+    let tiny = |x: f64| {
+        let u = x.abs().to_bits();
+        (u != 0) & (u < small.to_bits())
+    };
+    let mut wide = cell.minimum < small;
+    for k in 0..3 {
+        wide |= tiny(a[k]) | tiny(b[k]);
+    }
+    if wide {
+        return None;
+    }
+    let h = &cell.h;
+    if let Some(t) = cached {
+        return Some(std::array::from_fn(|k| {
+            let (s, r) = two_sum(b[k], -a[k]);
+            let (high, low) = two_sum(s, t.high[k]);
+            high + (r + low + t.low[k])
+        }));
+    }
+    if cell.diagonal != 0 {
+        // With one period every nonzero product is exactly ±H.
+        // On the other axes a single subtraction already gives the
+        // rounded result. Both paths use the exponent guard above.
+        if maxabs(image) == 1. {
+            return Some(std::array::from_fn(|k| {
+                if image[k] == 0. {
+                    return b[k] - a[k];
+                }
+                let (s, r) = two_sum(b[k], -a[k]);
+                let (high, low) = two_sum(s, image[k] * h[k][k]);
+                high + (r + low)
+            }));
+        }
+        return Some(std::array::from_fn(|k| {
+            let (s, r) = two_sum(b[k], -a[k]);
+            let p = image[k] * h[k][k];
+            let (high, low) = two_sum(s, p);
+            high + (r + low + image[k].mul_add(h[k][k], -p))
+        }));
+    }
+    let mut d = [0.; 3];
+    for k in 0..3 {
+        let (mut high, mut low) = two_sum(b[k], -a[k]);
+        for j in 0..3 {
+            let n = image[j];
+            if n != 0. {
+                let x = h[j][k];
+                let p = n * x;
+                let (s, r) = two_sum(high, p);
+                high = s;
+                low += r + n.mul_add(x, -p);
+            }
+        }
+        d[k] = high + low;
+    }
+    Some(d)
+}
+
+#[inline(always)]
+fn screen_pair<const DISPLACEMENT: bool, const CACHE: bool>(
     cell: &Cell,
     a: Vec3,
     b: Vec3,
@@ -255,23 +388,29 @@ fn screen_pair<const DISPLACEMENT: bool>(
     skin: f64,
 ) -> Option<(bool, Vec3)> {
     let n = maxabs(image);
+    let mut cached = None;
     let d = if n == 0. {
         sub(b, a)
     } else if cell.defect > 1e-10 {
         return None;
+    } else if CACHE && n == 1. && cell.diagonal == 0 {
+        // Integral image components in -1..=1 select exactly one slot
+        // in 0..27. The setup lane initializes the table before any
+        // force launches. Edits and isolated evaluations retain its owner.
+        let index = 13. + 9. * image[0] + 3. * image[1] + image[2];
+        let t = cell.shifts.get(index as usize);
+        cached = Some(t);
+        add(sub(b, a), t.high)
     } else {
         shifted(cell, a, b, image)
     };
     let d2 = dot(d, d);
     let r = cutoff + skin;
     let r2 = r * r;
-    let bound = if maxabs(image) == 0. {
+    let bound = if n == 0. {
         r
     } else {
-        maxabs(a).max(maxabs(b)).max(r).max(maxabs(transform(
-            &[abs(cell.h[0]), abs(cell.h[1]), abs(cell.h[2])],
-            abs(image),
-        )))
+        maxabs(a).max(maxabs(b)).max(r).max(cell.width * n)
     };
     let e = 32. * f64::EPSILON * bound;
     let guard = (8. * r + 4. * e) * e;
@@ -282,7 +421,16 @@ fn screen_pair<const DISPLACEMENT: bool>(
     // bits of b - a. The cutoff guard does not bound the relative error
     // of a force or virial close to equilibrium.
     let d = if DISPLACEMENT && d2 < r2 && n != 0. {
-        exact::device_displacement(a, b, image, &cell.h)
+        if cell.single != 0 && n == 1. {
+            // Diagonal single-image cells have side lengths exceeding
+            // twice this cutoff. An accepted shifted component therefore
+            // cancels opposite terms within a factor of two. Sterbenz
+            // makes the last addition exact and the shift is just ±H.
+            // Only b - a has a rounding error.
+            std::array::from_fn(|k| d[k] + two_sum(b[k], -a[k]).1)
+        } else {
+            corrected(cell, a, b, image, bound, cached)?
+        }
     } else {
         d
     };
@@ -298,6 +446,12 @@ pub(super) fn moved(v: &View, p: Vec3, q: Vec3) -> bool {
         return false;
     }
     let skin = v.skin;
+    // Every finite binary64 coordinate lies on the same integral
+    // subnormal grid. At zero skin any nonzero component suffices,
+    // even if its square underflows. Signed zeros compare equal.
+    if skin == 0. {
+        return p != q;
+    }
     let s2 = (0.5 * skin).powi(2);
     if (d2 - s2).abs() <= (16. * f64::EPSILON) * s2 || s2 < f64::MIN_POSITIVE {
         return maxabs(d) > 0. && exact::exceeds(p, q, skin);

@@ -355,17 +355,17 @@ impl Group {
         let (first, error) = if let Some(i) = cache.anchor {
             i
         } else {
-            let i = state
-                .system()
-                .ids
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| cache.mask[*i] != 0)
-                .min_by_key(|(_, id)| *id)
-                .map(|(i, _)| i)
-                .ok_or_else(|| {
-                    Error("center of mass or gyration requested for an empty group".into())
-                })?;
+            let i = match state.cpu() {
+                Cpu::Portable => anchor_index(&state.system().ids, &cache.mask, cache.count),
+                #[cfg(target_arch = "x86_64")]
+                Cpu::Wide(token) => {
+                    // SAFETY: token certifies the selected ISA.
+                    unsafe { super::wide::anchor_index(token, &state.system().ids, &cache.mask) }
+                }
+            }
+            .ok_or_else(|| {
+                Error("center of mass or gyration requested for an empty group".into())
+            })?;
             let anchor = (i, 4. * state.system().cell.image_bounds([0.; 3]).1);
             cache.anchor = Some(anchor);
             anchor
@@ -592,6 +592,48 @@ fn precise_offset(s: &System, origin: Vec3, p: Vec3) -> (Vec3, Vec3, bool) {
         local = exact::regions::reduced(origin, p, &h, image);
     }
     (exact::displacement(origin, p, image, &h), local, true)
+}
+
+fn anchor_index(ids: &[AtomId], mask: &[u8], count: usize) -> Option<usize> {
+    if count <= ids.len() / 8 {
+        // Skip empty blocks. Mask bytes are 0 or 1. In little-endian
+        // order each set bit names exactly one participating atom.
+        let (blocks, tail) = mask.as_chunks::<8>();
+        let mut least = AtomId::MAX;
+        let mut index = None;
+        for (i, &chunk) in blocks.iter().enumerate() {
+            let mut active = u64::from_le_bytes(chunk);
+            while active != 0 {
+                let j = 8 * i + active.trailing_zeros() as usize / 8;
+                if ids[j] <= least {
+                    index = Some(j);
+                    least = ids[j];
+                }
+                active &= active - 1;
+            }
+        }
+        let start = 8 * blocks.len();
+        for (i, &keep) in tail.iter().enumerate() {
+            if keep != 0 && ids[start + i] <= least {
+                index = Some(start + i);
+                least = ids[start + i];
+            }
+        }
+        return index;
+    }
+    let first = mask.iter().position(|&keep| keep != 0)?;
+    // Seed from the lower ID at either end of the selected span.
+    // The remaining interval can have any order.
+    let last = mask.iter().rposition(|&keep| keep != 0)?;
+    let mut index = if ids[last] < ids[first] { last } else { first };
+    let mut best = ids[index];
+    for (i, &id) in ids[..last].iter().enumerate().skip(first + 1) {
+        if id < best && mask[i] != 0 {
+            best = id;
+            index = i;
+        }
+    }
+    Some(index)
 }
 
 fn accumulate<const PRECISE: bool>(

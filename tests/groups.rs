@@ -858,3 +858,31 @@ fn explicit_group_reads_interleave_with_isolation_capture_and_edits() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn masked_anchor_preserves_signed_extrema_in_packets_and_tails() -> Result<()> {
+    for backend in backends() {
+        for swap in [false, true] {
+            // Different lattice sheets make the choice of anchor observable.
+            let points = (0..17).map(|i| [16.125 * i as f64, 0., 0.]).collect();
+            let mut s = System::new(Cell::orthorhombic([16.; 3])?, ["Ar"; 17], points)?;
+            s.masses.fill(1.);
+            s.ids[7] = i64::MAX;
+            s.ids[8] = -8;
+            s.ids[16] = i64::MIN;
+            if swap {
+                s.swap_atoms(7, 16);
+            }
+            let md = gas(s, backend)?;
+            let moments = |ids| Group::dynamic(Selection::Ids(ids)).moments(md.spatial()?);
+            assert!(moments(vec![]).is_err());
+            assert_eq!(moments(vec![i64::MAX])?.center[0], 112.875);
+            assert_eq!(moments(vec![i64::MAX, 13])?.center[0], 193.1875);
+            assert_eq!(moments(vec![i64::MAX, -8])?.center[0], 128.9375);
+            let tail = moments(vec![i64::MIN, -8])?;
+            assert_eq!(tail.center[0], 257.5);
+            assert_eq!(tail.radius, 0.5);
+        }
+    }
+    Ok(())
+}

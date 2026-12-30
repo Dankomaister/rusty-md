@@ -338,3 +338,36 @@ pub(super) fn variance(
     }
     lanes(sum)
 }
+
+/// First reduce the selected IDs, then locate the unique winner. An
+/// unselected lane also has MAX, so retain membership in the final test.
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,fma")]
+pub(super) fn anchor_index(_: Avx512, ids: &[crate::AtomId], mask: &[u8]) -> Option<usize> {
+    let (chunks, tail) = ids.as_chunks::<8>();
+    let mut best = _mm512_set1_epi64(i64::MAX);
+    for (i, &values) in chunks.iter().enumerate() {
+        // SAFETY: eight signed i64 IDs in atom order fill exactly one register.
+        let x = unsafe { std::mem::transmute::<[i64; 8], __m512i>(values) };
+        best = _mm512_mask_min_epi64(best, mask8(Some(mask), i), best, x);
+    }
+    let mut low = _mm512_reduce_min_epi64(best);
+    let offset = 8 * chunks.len();
+    for (&id, &keep) in tail.iter().zip(&mask[offset..]) {
+        if keep != 0 {
+            low = low.min(id);
+        }
+    }
+    let target = _mm512_set1_epi64(low);
+    for (i, &values) in chunks.iter().enumerate() {
+        // SAFETY: the same full packet as in the reduction above.
+        let x = unsafe { std::mem::transmute::<[i64; 8], __m512i>(values) };
+        let found = _mm512_cmpeq_epi64_mask(x, target) & mask8(Some(mask), i);
+        if found != 0 {
+            return Some(i * 8 + found.trailing_zeros() as usize);
+        }
+    }
+    tail.iter()
+        .zip(&mask[offset..])
+        .position(|(&id, &keep)| id == low && keep != 0)
+        .map(|i| offset + i)
+}

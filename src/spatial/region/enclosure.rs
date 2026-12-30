@@ -15,8 +15,30 @@ pub(super) struct Projection {
     reduced: Vec<clipping::Row>,
 }
 
+fn half_space(n: Vec3, p: Vec3) -> HalfSpace {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("fma") {
+        #[target_feature(enable = "fma")]
+        fn hardware(n: Vec3, p: Vec3) -> HalfSpace {
+            HalfSpace::new(n, p)
+        }
+        // SAFETY: The guard above checks FMA and OS support.
+        return unsafe { hardware(n, p) };
+    }
+    HalfSpace::new(n, p)
+}
+
 impl Region {
     pub(super) fn enclosure(&self, work: &mut Projection) -> Result<Bounds> {
+        let make = || self.project(work);
+        match &self.shape {
+            Shape::Union(p) | Shape::Intersect(p) | Shape::Difference(p) => p.projection(make),
+            Shape::Complement(p) => p.projection(make),
+            _ => self.project(work),
+        }
+    }
+
+    fn project(&self, work: &mut Projection) -> Result<Bounds> {
         let Projection { planes, reduced } = work;
         planes.clear();
         let mut combined = Bounds {
@@ -56,15 +78,15 @@ impl Region {
             for k in 0..3 {
                 let mut n = [0.; 3];
                 n[k] = 1.;
-                hull.push(HalfSpace::new(n, self.bounds.hi));
-                hull.push(HalfSpace::new(mul(n, -1.), self.bounds.lo));
+                hull.push(half_space(n, self.bounds.hi));
+                hull.push(half_space(mul(n, -1.), self.bounds.lo));
             }
         } else {
             match &self.shape {
                 Complement(a) => return a.pieces(!outside, hull, emit),
                 Plane(p, n) => {
                     let n = if outside { *n } else { mul(*n, -1.) };
-                    hull.push(HalfSpace::new(n, *p));
+                    hull.push(half_space(n, *p));
                 }
                 Union(pair) | Intersect(pair) | Difference(pair) => {
                     let invert = outside ^ matches!(self.shape, Difference(_));

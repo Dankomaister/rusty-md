@@ -137,11 +137,11 @@ launch::device_program! {
     }
 
     #[kernel]
-    pub fn region_setup(address: u64, t: u64, start: usize, end: usize) {
+    pub fn region_setup(address: u64, t: u64, start: usize, end: usize, draw: u64, fixed: u32) {
         if storage::view(address).failed() {
             return;
         }
-        region::prepare(query::table(t), start, end)
+        region::prepare(query::table(t), start, end, draw, fixed!=0);
     }
     #[kernel]
     pub fn contains(address: u64, t: u64, slot: usize) {
@@ -342,42 +342,42 @@ launch::device_program! {
 
     #[kernel]
     pub fn nep_bonds_8(address: u64) {
-        nep::bonds::<9, false>(storage::view(address))
+        nep::bonds::<9, false, 1>(storage::view(address))
     }
 
     #[kernel]
     pub fn nep_mono_8(address: u64) {
-        nep::bonds::<9, true>(storage::view(address))
+        nep::bonds::<9, true, 1>(storage::view(address))
     }
 
     #[kernel]
     pub fn nep_bonds_12(address: u64) {
-        nep::bonds::<13, false>(storage::view(address))
+        nep::bonds::<13, false, 1>(storage::view(address))
     }
 
     #[kernel]
     pub fn nep_mono_12(address: u64) {
-        nep::bonds::<13, true>(storage::view(address))
+        nep::bonds::<13, true, 1>(storage::view(address))
     }
 
     #[kernel]
     pub fn nep_bonds_16(address: u64) {
-        nep::bonds::<17, false>(storage::view(address))
+        nep::bonds::<17, false, 1>(storage::view(address))
     }
 
     #[kernel]
     pub fn nep_mono_16(address: u64) {
-        nep::bonds::<17, true>(storage::view(address))
+        nep::bonds::<17, true, 1>(storage::view(address))
     }
 
     #[kernel]
     pub fn nep_bonds(address: u64) {
-        nep::bonds::<32, false>(storage::view(address))
+        nep::bonds::<32, false, 4>(storage::view(address))
     }
 
     #[kernel]
     pub fn nep_mono(address: u64) {
-        nep::bonds::<32, true>(storage::view(address))
+        nep::bonds::<32, true, 4>(storage::view(address))
     }
 
     #[kernel]

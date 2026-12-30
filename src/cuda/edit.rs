@@ -67,7 +67,9 @@ pub(super) fn copy(v: &View, source: &View, op: u32) {
         } else if tx.cutoff < cell.cutoff {
             // The last site setting the old maximum left. Recompute
             // diagonal eligibility before testing the smaller radius.
-            configure_search(v, lattice(cell.h), tx.cutoff);
+            let mut next = lattice(cell.h);
+            next.shifts = cell.shifts;
+            configure_search(v, next, tx.cutoff);
         } else {
             v.cell.set(0, cell);
         }

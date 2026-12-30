@@ -9,6 +9,7 @@ use crate::{
     positive,
 };
 use cuda_core::DeviceCopy;
+use cuda_device::{thread, warp};
 
 pub(crate) const BLOCK: u32 = 1;
 pub(crate) const CONE: u32 = 2;
@@ -181,7 +182,6 @@ fn resolve(t: &Table, spec: Spec) -> Shape {
             });
         }
         PERIODIC => {
-            enclosure::project(t, spec.a);
             let base = t.shapes.get(spec.a);
             if !base.bounded() {
                 t.fail(UNBOUNDED);
@@ -211,15 +211,48 @@ fn resolve(t: &Table, spec: Spec) -> Shape {
     s
 }
 
-pub(super) fn prepare(t: &Table, start: usize, end: usize) {
+// Lane zero resolves shapes in program order. Only the independent
+// projections use additional lanes. A barrier publishes the
+// child shapes before a projection and its box before the next consumer.
+pub(crate) const AXES: u32 = 3;
+const WIDTH: u32 = 8;
+pub(crate) const PROJECT_THREADS: u32 = WIDTH * AXES;
+const SETUP: u32 = (1 << PROJECT_THREADS) - 1;
+const LEADERS: u32 = 1 | (1 << WIDTH) | (1 << (2 * WIDTH));
+
+pub(super) fn prepare(t: &Table, start: usize, end: usize, draw: u64, fixed: bool) {
+    let leader = thread::threadIdx_x() == 0;
+    // A program with no composite proposal or repeated composite needs
+    // neither helpers nor the hull workspace.
+    let project = thread::blockDim_x() == PROJECT_THREADS;
+    let active = if project { SETUP } else { 1 };
+    // Storage is zeroed and every resolved shape has at least one piece.
+    // Reuse a constant unguarded range only after successful resolution.
+    if fixed && warp::any_sync(active, leader && t.shapes.get(end - 1).pieces[0] != 0) {
+        return;
+    }
     for k in start..end {
         let spec = t.specs.get(k);
-        if t.error.read(0) != 0 {
-            return;
+        if project && spec.code == PERIODIC {
+            warp::sync_mask(SETUP);
+            if warp::any_sync(SETUP, leader && t.active(spec.guard)) {
+                enclosure::project(t, spec.a);
+            }
+            warp::sync_mask(SETUP);
         }
-        if spec.guard == 0 || t.values.get(spec.guard as usize - 1).lo != 0 {
+        if leader && t.active(spec.guard) {
             t.shapes.set(k, resolve(t, spec));
         }
+    }
+    if project && draw != 0 {
+        warp::sync_mask(SETUP);
+        if warp::any_sync(SETUP, leader && t.error.read(0) == 0) {
+            super::placement::enclose(t, Array::at(draw));
+        }
+        warp::sync_mask(SETUP);
+    }
+    if leader && fixed && t.error.read(0) != 0 {
+        t.shapes.set(end - 1, Shape::default());
     }
 }
 

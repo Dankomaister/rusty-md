@@ -1055,3 +1055,138 @@ fn live_projection_tracks_changes_and_does_not_cache_failed_resolution() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn clipped_solid_masks_and_draws_span_compact_and_streamed_projections() -> Result<()> {
+    // The first four normals bound a tetrahedron. Successive cuts vary
+    // both signs, exact cancellations and the number of parallel faces.
+    let normals: [[i32; 3]; 17] = [
+        [1, 1, 1],
+        [1, -1, -1],
+        [-1, 1, -1],
+        [-1, -1, 1],
+        [1, 1, -1],
+        [-1, -1, -1],
+        [-1, 1, 1],
+        [1, -1, 1],
+        [1, 1, -2],
+        [-1, 2, -1],
+        [2, -1, 1],
+        [-2, 1, -1],
+        [1, 0, 1],
+        [0, 1, -1],
+        [-1, 1, 0],
+        [1, 0, -1],
+        [1, 1, 0],
+    ];
+    let cell = Cell::new([[32., 0., 0.], [3., 32., 0.], [-5., 4., -32.]])?;
+    let shift = cell.cartesian([2., -1., 1.]);
+    let center = [16., -2_f64.powi(40), 32.];
+    let grid = [-3., -1., 0., 1., 3.];
+    let points: Vec<Vec3> = (0..125)
+        .map(|i| std::array::from_fn(|k| center[k] + grid[(i / [1, 5, 25][k]) % 5]))
+        .collect();
+    let sys = System::new(
+        cell,
+        ["Ar"; 125],
+        points
+            .iter()
+            .map(|p| std::array::from_fn(|k| p[k] + shift[k]))
+            .collect(),
+    )?;
+    for backend in backends() {
+        clipping_contradiction_order(backend)?;
+        let mut md = gas(sys.clone(), backend, 1)?;
+        let mut poly: Option<Region> = None;
+        // Redundant faces also test the end of a word in each
+        // projection, with different normal scales.
+        for i in 0..40 {
+            let n = normals[i % normals.len()];
+            let p = std::array::from_fn(|k| center[k] - f64::from(n[k]));
+            let scale = 2_f64.powi([-450, 0, 450][i % 3]);
+            let cut = Region::plane(p, n.map(|x| f64::from(x) * scale))?;
+            poly = Some(match poly {
+                None => cut,
+                Some(r) => r.intersect(cut),
+            });
+            if !matches!(i + 1, 4 | 5 | 7 | 9 | 10 | 11 | 12 | 17 | 31 | 32 | 33 | 40) {
+                continue;
+            }
+            // Every coordinate in the search box is a multiple of 2^-50.
+            let inside = |x: Vec3| {
+                normals.iter().take(i + 1).all(|n| {
+                    let unit = 1_i128 << 50;
+                    (0..3)
+                        .map(|k| {
+                            let v = i128::from(n[k]);
+                            let offset = ((x[k] - center[k]) * unit as f64) as i128;
+                            v * (offset + v * unit)
+                        })
+                        .sum::<i128>()
+                        >= 0
+                })
+            };
+            let expected: Vec<_> = points
+                .iter()
+                .enumerate()
+                .filter(|&(_, p)| inside(*p))
+                .map(|(j, _)| j as i64 + 1)
+                .collect();
+            let r = poly.as_ref().unwrap();
+            let g = Group::dynamic(Selection::Inside(r.clone().periodic()?.into()));
+            assert_eq!(
+                g.ids(md.spatial()?)?,
+                expected,
+                "{backend:?} at {} faces",
+                i + 1
+            );
+            let shape = r.clone().into();
+            for draw in 0..3 {
+                let p = md.sample_region(&shape, 211, draw, 1024)?;
+                assert_eq!(p, r.sample(&cell, 211, draw, 1024)?);
+                assert!(inside(p), "{backend:?} at {} faces {p:?}", i + 1);
+            }
+        }
+    }
+    Ok(())
+}
+
+// With 24 copies of y <= h, and 12 each of y >= ±(x + z), eliminating
+// y creates 288 rows of each sign. Their 82,944 pairs exceed the common
+// 65,536-row work limit. A negative h gives an earlier contradiction,
+// leaving only the sphere in the union. Repeat after an error.
+fn clipping_contradiction_order(backend: Backend) -> Result<()> {
+    let c = Cell::orthorhombic([16.; 3])?;
+    let mut md = gas(
+        System::new(c, ["Ar"; 2], vec![[1.; 3], [5.; 3]])?,
+        backend,
+        1,
+    )?;
+    let plane = |p: &str| md.geometry_expression(p, &[]);
+    let upper = plane("plane point 0 (2 - 4 * (step % 2)) 0 A normal 0 -1 0")?;
+    let left = plane("plane point 0 0 0 A normal 1 1 1")?;
+    let right = plane("plane point 0 0 0 A normal -1 1 -1")?;
+    let both = left.intersect(right);
+    let ceiling = upper.clone().intersect(upper);
+    let mut part = both.clone().intersect(ceiling.clone());
+    for _ in 1..12 {
+        part = part.intersect(both.clone()).intersect(ceiling.clone());
+    }
+    let sphere = plane("sphere center 1 1 1 A radius 0.125 A")?;
+    let group = Group::dynamic(Selection::Inside(part.union(sphere).periodic()?));
+    for step in 0..4 {
+        let ids = group.ids(md.spatial()?);
+        if step % 2 == 0 {
+            assert!(
+                ids.unwrap_err()
+                    .to_string()
+                    .contains("plane intersection exceeds sampling limits"),
+                "{backend:?}"
+            );
+        } else {
+            assert_eq!(ids?, [1], "{backend:?}");
+        }
+        md.advance(1)?;
+    }
+    Ok(())
+}

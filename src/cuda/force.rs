@@ -77,12 +77,17 @@ fn single_candidates(v: &View, c: &Cell, i: usize) {
         if j < v.n && i != j {
             let b = v.p.get(j);
             let d = sub(b, a);
-            let center = mul(fractional(c, d), -1.);
+            // The pad allows for three products and two additions on
+            // each axis. A fused pair reduces roundoff and instruction
+            // count. A half-integer cannot pass the narrow slab test.
+            let center = c
+                .inv
+                .map(|r| -r[2].mul_add(d[2], r[1].mul_add(d[1], r[0] * d[0])));
             let width = limit + 4. * INVERSE_PAD * norm * maxabs(d);
             if !finite(center) || maxabs(center) > 1024. || width >= 0.5 {
                 retry = true;
             } else {
-                image = center.map(f64::round);
+                image = center.map(f64::round_ties_even);
                 if maxabs(sub(image, center)) <= width {
                     let cutoff = super::nep::radius(v, i, j);
                     if let Some(yes) = screen_list(c, a, b, image, cutoff, v.skin) {
@@ -162,7 +167,8 @@ pub(super) fn candidate_rows(v: &View) {
                 let mut bound = r;
                 if span >= half {
                     for k in 0..3 {
-                        image[k] = (-d[k] * c.inv[k][k]).round();
+                        // Ties are outside the padded half-cell guard.
+                        image[k] = (-d[k] * c.inv[k][k]).round_ties_even();
                         d[k] += h[k] * image[k];
                     }
                     replay |= maxabs(image) > 8.;
@@ -171,7 +177,7 @@ pub(super) fn candidate_rows(v: &View) {
                         .max(maxabs(b))
                         .max(maxabs(h) * maxabs(image));
                 }
-                let d2 = dot(d, d);
+                let d2 = d[2].mul_add(d[2], d[1].mul_add(d[1], d[0] * d[0]));
                 let r2 = r * r;
                 let e = 32. * f64::EPSILON * bound;
                 replay |=
@@ -370,6 +376,91 @@ fn law<const LJ: bool>(p: [f64; 4], d: Vec3) -> (f64, Vec3) {
     }
 }
 
+#[inline(always)]
+fn earlier(a: Edge, j: usize, image: Vec3) -> bool {
+    a.j < j
+        || (a.j == j
+            && (a.shift[0] < image[0]
+                || (a.shift[0] == image[0]
+                    && (a.shift[1] < image[1]
+                        || (a.shift[1] == image[1] && a.shift[2] < image[2])))))
+}
+
+/// Find the reverse edge in a complete, lexicographically ordered
+/// row. Pair forces use only local rows. NEP waits for the peer join.
+#[inline(always)]
+pub(super) fn reverse_slot(rank: &View, i: usize, edge: Edge) -> Option<usize> {
+    let base = (edge.j - rank.begin) * rank.stride;
+    let image = mul(edge.shift, -1.);
+    let count = rank.degree.get(edge.j) as usize;
+    let mut lo = 0;
+    let mut hi = count;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if earlier(rank.edge.get(base + mid), i, image) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo < count {
+        let e = rank.edge.get(base + lo);
+        if e.j == i && e.shift == image {
+            return Some(lo);
+        }
+    }
+    None
+}
+
+// On this rank the lower index writes both signed forces. For a
+// cross-rank pair each side computes just its own directed force.
+// Self images have zero net force and still occupy their usual slots.
+#[inline(always)]
+fn deposit(v: &View, i: usize, t: usize, edge: Edge, force: Vec3) {
+    let slots = Array::<Exchange>::at(v.exchange);
+    let mut reverse = 0;
+    if i < edge.j && edge.j < v.end {
+        reverse = if v.root.get(REBUILD) != 0 || v.flags.get(MAPPED) == 0 {
+            let Some(k) = reverse_slot(v, i, edge) else {
+                v.fail(BAD_REVERSE);
+                return;
+            };
+            (edge.j - v.begin) * v.stride + k
+        } else {
+            slots.get(t).reverse
+        };
+        slots.set(
+            reverse,
+            Exchange {
+                force: mul(force, -1.),
+                reverse: 0,
+            },
+        );
+    }
+    slots.set(t, Exchange { force, reverse });
+}
+
+#[inline(always)]
+fn reuse(v: &View, i: usize, lane: usize) -> bool {
+    let slots = Array::<Exchange>::at(v.exchange);
+    let mut k = lane;
+    let mut f = [0.; 3];
+    while k < v.degree.get(i) as usize {
+        f = add(f, slots.get((i - v.begin) * v.stride + k).force);
+        k += 32;
+    }
+    let total = [sum(f[0]), sum(f[1]), sum(f[2])];
+    // An unresolved edge is stored as NaN. Fall through to the exact
+    // law for the complete row, retaining the original summation order.
+    if warp::any_sync(u32::MAX, lane == 0 && !finite(total)) {
+        return false;
+    }
+    if lane == 0 {
+        v.f.set(i, total);
+    }
+    true
+}
+
 /// The first pass of a screened force evaluation gives the exact
 /// kernel only unresolved rows. Both passes use the same summation
 /// order. The order array is free outside an edit plan or output gather.
@@ -379,10 +470,25 @@ pub(super) fn pair<const LJ: bool, const QUICK: bool>(v: &View, need: u32, scree
         return;
     }
     let i = v.begin + index() / 32;
-    if i >= v.end || (!QUICK && screened && v.order.get(i) == 0) {
+    if i >= v.end {
         return;
     }
     let lane = warp::lane_id() as usize;
+    if !QUICK {
+        if v.exchange != 0 {
+            // Only the preceding screen reads this flag. Invalidate the
+            // map on a full rebuild and defer its construction until
+            // the next screen. Other full evaluations leave it alone.
+            if i == v.begin && lane == 0 && (screened || v.root.get(REBUILD) != 0) {
+                v.flags.set(MAPPED, u32::from(screened));
+            }
+            if screened && reuse(v, i, lane) {
+                return;
+            }
+        } else if screened && v.order.get(i) == 0 {
+            return;
+        }
+    }
     let a = v.p.get(i);
     let cell = v.cell.get(0);
     let mut k = lane;
@@ -393,16 +499,25 @@ pub(super) fn pair<const LJ: bool, const QUICK: bool>(v: &View, need: u32, scree
     let mut virial = [[0.; 3]; 3];
     while k < v.degree.get(i) as usize {
         let edge = v.edge.get((i - v.begin) * v.stride + k);
+        let share = QUICK && v.exchange != 0;
+        if share && edge.j < i && edge.j >= v.begin {
+            k += 32;
+            continue;
+        }
+        let mut stored = [0.; 3];
+        if share {
+            retry = false;
+        }
         let b = v.p.get(edge.j);
         let (inside, d) = if QUICK {
-            if let Some(hit) = screen(&cell, a, b, edge.shift, v.model.cutoff, 0.) {
+            if let Some(hit) = screen::<true>(&cell, a, b, edge.shift, v.model.cutoff, 0.) {
                 hit
             } else {
                 retry = true;
                 (false, [0.; 3])
             }
         } else {
-            interaction(&cell, a, b, edge.shift, v.model.cutoff, 0.)
+            interaction::<true>(&cell, a, b, edge.shift, v.model.cutoff, 0.)
         };
         if inside {
             if maxabs(d) == 0. {
@@ -410,7 +525,11 @@ pub(super) fn pair<const LJ: bool, const QUICK: bool>(v: &View, need: u32, scree
             } else {
                 let (u, f) = law::<LJ>(coefficients, d);
                 if i != edge.j {
-                    force = add(force, f);
+                    if share {
+                        stored = f;
+                    } else {
+                        force = add(force, f);
+                    }
                 }
                 let [x, y, z] = edge.shift;
                 let unique = i < edge.j
@@ -427,7 +546,15 @@ pub(super) fn pair<const LJ: bool, const QUICK: bool>(v: &View, need: u32, scree
                 }
             }
         }
+        if share {
+            let value = if retry { [f64::NAN; 3] } else { stored };
+            let t = (i - v.begin) * v.stride + k;
+            deposit(v, i, t, edge, value);
+        }
         k += 32;
+    }
+    if QUICK && v.exchange != 0 {
+        return;
     }
     if QUICK {
         let replay = warp::any_sync(u32::MAX, retry);

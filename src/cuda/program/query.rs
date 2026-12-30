@@ -22,7 +22,12 @@ enum Launch {
     Isolate(usize, u32),
     Mask(usize),
     Inside(usize),
-    Resolve(usize, usize),
+    Resolve {
+        begin: usize,
+        end: usize,
+        draw: u64,
+        project: bool,
+    },
 }
 
 pub(crate) struct Builder<'a> {
@@ -91,11 +96,19 @@ impl<'a> Builder<'a> {
             spec.period = self.periods;
             self.periods += 1;
         }
+        let composite =
+            spec.code == PERIODIC && (UNION..=COMPLEMENT).contains(&self.specs[spec.a].code);
         self.specs.push(spec);
-        if let Some(Launch::Resolve(_, end)) = self.launches.last_mut() {
+        if let Some(Launch::Resolve { end, project, .. }) = self.launches.last_mut() {
             *end += 1;
+            *project |= composite;
         } else {
-            self.launches.push(Launch::Resolve(slot, slot + 1));
+            self.launches.push(Launch::Resolve {
+                begin: slot,
+                end: slot + 1,
+                draw: 0,
+                project: composite,
+            });
         }
         slot
     }
@@ -194,20 +207,19 @@ impl<'a> Builder<'a> {
         if self.specs.is_empty() {
             self.specs.push(Spec::default());
         }
-        // Each hull and its first elimination reuse the same scratch.
         let mut jobs = None;
         let mut planes = None;
         let mut reduced = None;
         if self
-            .specs
+            .launches
             .iter()
-            .any(|op| (UNION..=COMPLEMENT).contains(&op.code))
+            .any(|op| matches!(op, Launch::Resolve { project: true, .. }))
         {
             let max = hull_capacity(&self.specs);
             let extra = crate::exact::clipping::capacity(max);
             jobs = Some(allocation(stream, self.specs.len())?);
             planes = Some(allocation(stream, max)?);
-            reduced = Some(allocation(stream, extra)?);
+            reduced = Some(allocation(stream, AXES as usize * extra)?);
         }
         let specs = Buffer::from_host(stream, &self.specs)?;
         let shapes = allocation(stream, specs.len())?;
@@ -245,8 +257,13 @@ impl<'a> Builder<'a> {
                 BLOCK | SPHERE | UNION | INTERSECT | DIFFERENCE | COMPLEMENT | PERIODIC
             )
         });
+        let fixed_shapes = self
+            .specs
+            .iter()
+            .all(|s| s.guard == 0 && s.register == [0; 12]);
         Ok(Prepared {
             simple,
+            fixed_shapes,
             trajectory: self.gpu.trajectory,
             symbols: self.gpu.symbols.len(),
             cap,
@@ -311,6 +328,7 @@ fn property(p: AtomProperty) -> Result<usize> {
 
 pub(crate) struct Prepared {
     simple: bool,
+    fixed_shapes: bool,
     trajectory: u64,
     symbols: usize,
     cap: usize,
@@ -483,10 +501,21 @@ impl Prepared {
                             .moments(&r.stream, grid(1, 8), r.addr(), t, slot, guard)?
                     }
                     Launch::Isolate(slot, guard) => self.isolate(g, slot, guard)?,
-                    Launch::Resolve(begin, end) => {
-                        r.code
-                            .region_setup(&r.stream, grid(1, 1), r.addr(), t, begin, end)?
-                    }
+                    Launch::Resolve {
+                        begin,
+                        end,
+                        draw,
+                        project,
+                    } => r.code.region_setup(
+                        &r.stream,
+                        grid(1, if project { PROJECT_THREADS } else { 1 }),
+                        r.addr(),
+                        t,
+                        begin,
+                        end,
+                        draw,
+                        u32::from(self.fixed_shapes),
+                    )?,
                     Launch::Inside(i) if self.simple => {
                         r.code
                             .contains_simple(&r.stream, grid(g.n, 64), r.addr(), t, i)?

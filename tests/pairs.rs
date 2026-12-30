@@ -1522,3 +1522,199 @@ fn periodic_collisions_between_two_compact_intervals() {
         }
     }
 }
+
+#[test]
+fn zero_skin_rebuilds_only_for_a_changed_position() {
+    // All nonzero velocities are one least subnormal. At y = 1
+    // they round away. At y = 0 the displacement is representable,
+    // although its square is always zero. Include a block tail.
+    let tiny = f64::from_bits(1);
+    let n = 129;
+    for backend in backends() {
+        for moving in [None, Some(31), Some(32), Some(n - 1)] {
+            let positions = (0..n)
+                .map(|i| [2. * i as f64, if Some(i) == moving { 0. } else { 1. }, -0.])
+                .collect();
+            let mut s = System::new(
+                Cell::orthorhombic([260., 20., 20.]).unwrap(),
+                vec!["Ar"; n],
+                positions,
+            )
+            .unwrap();
+            s.velocities.fill([0., tiny, 0.]);
+            for skin in [0., -0., 2. * tiny, 0.25] {
+                let mut sim = Simulation::new(
+                    s.clone(),
+                    Potential::LennardJones {
+                        epsilon: 0.,
+                        sigma: 1.,
+                        cutoff: 1.,
+                    },
+                    Settings {
+                        backend,
+                        skin,
+                        ..Settings::default()
+                    },
+                )
+                .unwrap();
+                for step in 1..=4 {
+                    sim.advance(1).unwrap();
+                    let changes = if moving.is_none() || skin == 0.25 {
+                        0
+                    } else if skin == 0. {
+                        step
+                    } else {
+                        step / 2
+                    };
+                    assert_eq!(sim.statistics().neighbor_builds, 1 + changes);
+                    if let Some(i) = moving {
+                        assert_eq!(sim.system().positions[i][1].to_bits(), step);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pair_rows_follow_population_and_stride_changes() {
+    use rusty_md::{
+        Atom, Edit, Sampling,
+        spatial::{Group, Selection},
+    };
+
+    // The last 65 atoms have exactly 64 buffered neighbors each.
+    // The next insertion doubles their row stride. Exercise both a
+    // growing population and a smaller one reusing wider edit buffers.
+    let mut positions = (0..256)
+        .map(|i| [16. + 8. * i as f64, 0., 0.])
+        .collect::<Vec<_>>();
+    for x in 2..6 {
+        for y in 2..6 {
+            for z in 2..6 {
+                positions.push([x as f64, y as f64, z as f64]);
+            }
+        }
+    }
+    positions.push([1., 3., 3.]);
+    let s = System::new(
+        Cell::orthorhombic([2080., 20., 20.]).unwrap(),
+        vec!["Ar"; positions.len()],
+        positions,
+    )
+    .unwrap();
+    let extra = Atom::new("Ar", [6., 4., 4.]).unwrap();
+    let trim = Group::dynamic(Selection::Ids((1..=52).collect()));
+
+    // Direct unordered pairs. All periodic images and all rows at
+    // x >= 16 are farther away than the buffered cutoff.
+    let check =
+        |law: &Potential, state: &System, forces: &[Vec3], sample: Option<rusty_md::Sample>| {
+            let mut u = 0.;
+            let mut f = vec![[0.; 3]; state.positions.len()];
+            let mut w = [[0.; 3]; 3];
+            for (i, &a) in state.positions.iter().enumerate() {
+                if a[0] >= 16. {
+                    continue;
+                }
+                for (j, &b) in state.positions.iter().enumerate().skip(i + 1) {
+                    let d: Vec3 = std::array::from_fn(|k| b[k] - a[k]);
+                    let r = d.iter().map(|x| x * x).sum::<f64>().sqrt();
+                    let (e, g) = energy_and_derivative(law, r);
+                    u += e;
+                    for (k, x) in d.iter().enumerate() {
+                        let component = g * x / r;
+                        f[i][k] += component;
+                        f[j][k] -= component;
+                        for (row, y) in w.iter_mut().zip(d) {
+                            row[k] -= y * component;
+                        }
+                    }
+                }
+            }
+            assert_eq!(forces.len(), f.len());
+            for (&value, want) in forces.iter().flatten().zip(f.into_iter().flatten()) {
+                close(value, want, 2e-13, 2e-13);
+            }
+            if let Some(obs) = sample {
+                close(obs.potential.unwrap(), u, 5e-13, 5e-13);
+                for (value, want) in obs
+                    .virial
+                    .unwrap()
+                    .into_iter()
+                    .flatten()
+                    .zip(w.into_iter().flatten())
+                {
+                    close(value, want, 5e-13, 5e-13);
+                }
+            }
+        };
+    for law in [
+        Potential::LennardJones {
+            epsilon: 0.002,
+            sigma: 0.8,
+            cutoff: 5.125,
+        },
+        Potential::Morse {
+            depth: 0.002,
+            alpha: 1.5,
+            equilibrium: 1.,
+            cutoff: 5.125,
+        },
+    ] {
+        for backend in backends() {
+            let copies = if backend == rusty_md::Backend::Portable {
+                1
+            } else {
+                2
+            };
+            for shrink in [false, true] {
+                let run = |sampling| {
+                    Simulation::new(
+                        s.clone(),
+                        law.clone(),
+                        Settings {
+                            dt: 0.125,
+                            skin: 0.625,
+                            sampling,
+                            backend,
+                            ..Settings::default()
+                        },
+                    )
+                    .unwrap()
+                };
+                let mut a = run(Sampling::Full(7));
+                let mut b = run(Sampling::Full(1));
+                for sim in [&mut a, &mut b] {
+                    assert_eq!(sim.statistics().buffered_entries, 65 * 32 * copies);
+                    sim.advance(1).unwrap();
+                    if shrink {
+                        assert_eq!(sim.delete_group(&trim).unwrap(), 52);
+                        sim.delete(53).unwrap();
+                    }
+                    let before = sim.statistics();
+                    let reject = sim
+                        .trial(Edit::Insert(extra.clone()), |trial| {
+                            check(&law, trial.system, trial.forces, Some(trial.sample));
+                            false
+                        })
+                        .unwrap();
+                    assert_eq!(reject, None);
+                    same_work(before, sim.statistics());
+                    check(&law, sim.system(), sim.forces(), sim.sample());
+                    let id = sim.insert(extra.clone()).unwrap();
+                    assert_eq!(id, 322);
+                    assert_eq!(sim.statistics().buffered_entries, 33 * 65 * copies);
+                    check(&law, sim.system(), sim.forces(), sim.sample());
+                    sim.advance(6).unwrap();
+                    check(&law, sim.system(), sim.forces(), sim.sample());
+                    assert_eq!(sim.trial(Edit::Delete(id), |_| true).unwrap(), Some(id));
+                    sim.advance(1).unwrap();
+                    check(&law, sim.system(), sim.forces(), sim.sample());
+                }
+                assert_eq!(a.system(), b.system());
+                assert_eq!(a.forces(), b.forces());
+            }
+        }
+    }
+}

@@ -9,7 +9,7 @@ mod probes {
     use crate::thermostat::Control;
 
     #[kernel]
-    pub fn exact_probe(input: u64, output: u64, n: usize) {
+    pub fn exact_probe(input: u64, output: u64, shifts: u64, n: usize) {
         use crate::exact;
         let i = force::index();
         if i >= n {
@@ -24,22 +24,25 @@ mod probes {
         let p = exact::device_displacement([0.; 3], b, m, &h);
         // Exercise the fast cutoff and direction code independently of the
         // exact fallback. A zero sign below denotes an inconclusive screen.
-        let mut cell = storage::Cell {
-            h,
-            ..storage::Cell::default()
-        };
-        let mut single = true;
-        for j in 0..3 {
-            single &= h[j][j].abs() > 2. * (x[18] + x[19])
-                && h[j][(j + 1) % 3] == 0.
-                && h[j][(j + 2) % 3] == 0.;
+        let (mut cell, _) = geometry::screen_cell(h);
+        for (j, axis) in h.iter().enumerate() {
+            if axis[j].abs() <= 2. * (x[18] + x[19]) {
+                cell.single = 0;
+            }
         }
-        cell.single = usize::from(single);
-        let mut y = [0.; 20];
-        if let Some((inside, d)) = geometry::screen(&cell, a, b, m, x[18], x[19]) {
+        cell.shifts = Array::at(shifts).offset(i * storage::TRANSLATIONS);
+        geometry::prepare_translations(&cell);
+        let mut y = [0.; 24];
+        if let Some((inside, d)) = geometry::screen::<true>(&cell, a, b, m, x[18], x[19]) {
             y[15] = if inside { -1. } else { 1. };
             if inside {
                 y[16..19].copy_from_slice(&d);
+            }
+        }
+        if let Some((inside, d)) = geometry::screen::<false>(&cell, a, b, m, x[18], x[19]) {
+            y[20] = if inside { -1. } else { 1. };
+            if inside {
+                y[21..24].copy_from_slice(&d);
             }
         }
         if let Some(inside) = geometry::screen_list(&cell, a, b, m, x[18], x[19]) {
@@ -86,7 +89,7 @@ impl Resident {
         unsafe {
             probe.reverse_momenta(s, grid(self.n, 128), r.addr(), output.cu_deviceptr())?;
         }
-        self.host.take();
+        self.host.advance();
         read(s, &output)
     }
 }
@@ -192,21 +195,23 @@ fn exact_arithmetic_oracle() -> Result<()> {
         }
         for (stream, code) in streams.iter().zip(&modules) {
             let data = Buffer::from_host(stream, &values)?;
-            let out = allocation::<[f64; 20]>(stream, n)?;
+            let out = allocation::<[f64; 24]>(stream, n)?;
+            let shifts = allocation::<storage::Translation>(stream, n * storage::TRANSLATIONS)?;
             // SAFETY: Each lane reads one checked input and owns one
-            // output, with both buffers retained through the download.
+            // output and its 27 shifts. Retain all through the download.
             unsafe {
                 code.exact_probe(
                     stream,
                     grid(n, 64),
                     data.cu_deviceptr(),
                     out.cu_deviceptr(),
+                    shifts.cu_deviceptr(),
                     n,
                 )?;
             }
             for (i, y) in prefix(stream, &out, n)?.into_iter().enumerate() {
                 let x = &rows[i];
-                for sign in [y[15], y[19]] {
+                for sign in [y[15], y[19], y[20]] {
                     if sign != 0. {
                         assert_eq!(
                             sign, x[20],
@@ -215,14 +220,17 @@ fn exact_arithmetic_oracle() -> Result<()> {
                         );
                     }
                 }
-                if y[15] < 0. {
-                    translated += usize::from(x[6..9] != [0.; 3]);
+                translated += usize::from(y[15] < 0. && y[20] < 0. && x[6..9] != [0.; 3]);
+                for base in [15, 20] {
+                    if y[base] >= 0. {
+                        continue;
+                    }
                     for k in 0..3 {
                         // Either sign of an exact zero is equivalent.
-                        let (actual, want) = (y[16 + k], x[21 + k]);
+                        let (actual, want) = (y[base + 1 + k], x[21 + k]);
                         assert!(
                             actual == want,
-                            "incorrect screened displacement for {:?}, axis {k}: {actual:?} != {want:?}",
+                            "incorrect screened displacement for {:?}, screen {base}, axis {k}: {actual:?} != {want:?}",
                             values[i]
                         );
                     }

@@ -283,3 +283,20 @@ fn short_rows_at_every_projection_width() {
         }
     }
 }
+
+#[test]
+fn odd_angular_order_and_derivative_row_boundaries() {
+    // Fifteen angular orders at degree eight leave an unpaired order.
+    // The total network width is 127, 128 or 129. Adjacent environments
+    // can start in the same block or straddle a block boundary.
+    let cell = primitive();
+    let repeated = cell.replicate([3, 1, 1]).unwrap();
+    for radial in 7..=9 {
+        let fit = model([radial, 15], [9, 16], 8, 0, 7);
+        compare_models(fit.clone(), &cell);
+        compare_models(fit.clone(), &repeated);
+        for backend in backends() {
+            check_derivatives(&cell, fit.clone().into(), backend, &[0, 2], 1e-8);
+        }
+    }
+}

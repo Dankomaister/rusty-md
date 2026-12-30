@@ -26,6 +26,7 @@ unsafe impl GlobalAlloc for Counting {
 
 #[test]
 fn no_allocations_between_rebuilds() {
+    compile_replicas();
     spatial_feedback();
     post_edit_steps();
     idle_helpers();
@@ -345,4 +346,21 @@ fn active(backend: Backend, workers: usize) -> usize {
         Backend::Cuda(devices) => devices.ordinals().count(),
         _ => workers,
     }
+}
+
+fn compile_replicas() {
+    // Both source strings have identical lengths. Preflight should
+    // reason about ID assignment without allocating one entry per replica.
+    let count = |k| {
+        let script = format!(
+            "system argon-fcc.xyz repeat {k} {k} {k}\n\
+             potential lj epsilon 0 eV sigma 1 A cutoff 1 A\n\
+             timestep 1 fs\nensemble nve\noutput print mass(25) id(31)\n"
+        );
+        let before = ALLOCATIONS.load(SeqCst);
+        let _protocol = rusty_md::Protocol::compile(&script, "examples/repeat.rmd").unwrap();
+        ALLOCATIONS.load(SeqCst) - before
+    };
+    count(2);
+    assert_eq!(count(2), count(8));
 }

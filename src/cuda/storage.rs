@@ -23,7 +23,7 @@ use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
 use std::marker::PhantomData;
 
 #[repr(transparent)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Array<T>(u64, PhantomData<T>);
 
 // SAFETY: An address is a copyable number, including the null value for
@@ -144,6 +144,16 @@ pub(super) struct Atom {
     pub species: usize,
 }
 
+/// Integer translations with each index in -1..=1.
+pub(super) const TRANSLATIONS: usize = 3 * 3 * 3;
+
+#[repr(C)]
+#[derive(Clone, Copy, DeviceCopy, Default)]
+pub(super) struct Translation {
+    pub high: Vec3,
+    pub low: Vec3,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, DeviceCopy, Default)]
 pub(super) struct Cell {
@@ -151,7 +161,15 @@ pub(super) struct Cell {
     pub inv: Tensor,
     pub volume: f64,
     pub defect: f64,
+    /// At most one candidate per pair in a diagonal cell.
     pub single: usize,
+    pub diagonal: usize,
+    /// Immutable one-period shifts, shared by trials and peer ranks.
+    pub shifts: Array<Translation>,
+    /// Maximum absolute row sum of the Cartesian lattice matrix.
+    pub width: f64,
+    /// Smallest nonzero absolute lattice coefficient.
+    pub minimum: f64,
     /// Largest radius for species admitted to the current trajectory.
     pub cutoff: f64,
 }
@@ -161,6 +179,15 @@ pub(super) struct Cell {
 pub(super) struct Edge {
     pub j: usize,
     pub shift: Vec3,
+}
+
+/// One slot per directed edge. Only the lower-index owner of a local
+/// pair uses the reverse index. No peer ever writes these slots.
+#[repr(C)]
+#[derive(Clone, Copy, DeviceCopy)]
+pub(super) struct Exchange {
+    pub force: Vec3,
+    pub reverse: usize,
 }
 
 #[repr(C)]
@@ -252,7 +279,10 @@ pub(super) struct Change {
 pub(super) const ERROR: usize = 0;
 pub(super) const REBUILD: usize = 1;
 pub(super) const REQUIRED: usize = 2;
-pub(super) const FLAGS: usize = 3;
+// Reverse slots are valid only after a screen since the last rebuild.
+// Zero is always safe, including when a failed configuration clears flags.
+pub(super) const MAPPED: usize = 3;
+pub(super) const FLAGS: usize = 4;
 
 pub(super) const OVERLAP: u32 = 1;
 pub(super) const BAD_IMAGE: u32 = 2;
@@ -314,6 +344,8 @@ pub(super) struct View {
     pub status: Array<Status>,
     pub flags: Array<u32>,
     pub root: Array<u32>,
+    // Optional directed pair scratch on the same rank as edge.
+    pub exchange: u64,
 }
 
 #[inline(always)]

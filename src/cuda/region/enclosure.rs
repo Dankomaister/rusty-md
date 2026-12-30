@@ -1,6 +1,7 @@
 //! Fourier–Motzkin projection of bounded Boolean sets, for example four
 //! oblique planes forming a tetrahedron. Projection is only a conservative
 //! source of candidates. The original predicates accept or reject a point.
+mod rows;
 use super::*;
 use crate::exact::clipping::{self, Plane};
 
@@ -139,29 +140,48 @@ pub(in crate::cuda) fn project(t: &Table, root: usize) {
     if s.bounded() || code < UNION || code == PERIODIC {
         return;
     }
+    let lane = thread::threadIdx_x() as usize;
     if s.pieces[0] > MAX_PIECES {
-        t.fail(PIECE_LIMIT);
+        if lane == 0 {
+            t.fail(PIECE_LIMIT);
+        }
         return;
     }
-    s.lo = [f64::INFINITY; 3];
-    s.hi = [f64::NEG_INFINITY; 3];
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
     for i in 0..s.pieces[0] {
-        let n = hull(t, root, i);
-        let mut scratch = t.reduced;
-        // SAFETY: One owner builds the hull and projects it. Each terminal
-        // contributes at most six planes. The builder reserves that maximum
-        // and a distinct initialized scratch span for its first elimination.
-        let result = unsafe {
-            clipping::project(t.planes.slice(n), scratch.slice_mut(clipping::capacity(n)))
-        };
-        let Some(slab) = result else {
-            t.fail(PLANE_LIMIT);
+        let n = if lane == 0 { hull(t, root, i) } else { 0 };
+        warp::sync_mask(SETUP);
+        let n = warp::shuffle_u64_sync(SETUP, n as u64, 0) as usize;
+        let width = clipping::capacity(n);
+        let scratch = t.reduced.offset((lane / WIDTH as usize) * width);
+        // SAFETY: hull_capacity bounds all pieces, including six faces
+        // for each collapsed subtree. Each axis has a disjoint row span.
+        // All lanes share these initialized planes until the next barrier.
+        let planes = unsafe { t.planes.slice(n) };
+        let result = rows::project(planes, scratch, width);
+        let failed = warp::ballot_sync(SETUP, result.is_none()) & LEADERS;
+        let [a, b] = result.unwrap_or([f64::INFINITY, f64::NEG_INFINITY]);
+        let empty = warp::ballot_sync(SETUP, a > b) & LEADERS;
+        warp::sync_mask(SETUP);
+        // Match the axis order of scalar early exits.
+        if failed != 0 && failed.trailing_zeros() <= empty.trailing_zeros() {
+            if lane == 0 {
+                t.fail(PLANE_LIMIT);
+            }
             return;
-        };
-        for (k, axis) in slab.iter().enumerate() {
-            s.lo[k] = s.lo[k].min(axis[0]);
-            s.hi[k] = s.hi[k].max(axis[1]);
+        }
+        if empty == 0 {
+            lo = lo.min(a);
+            hi = hi.max(b);
         }
     }
-    t.shapes.set(root, s);
+    for k in 0..3 {
+        s.lo[k] = warp::shuffle_f64_sync(SETUP, lo, k as u32 * WIDTH);
+        s.hi[k] = warp::shuffle_f64_sync(SETUP, hi, k as u32 * WIDTH);
+    }
+    if lane == 0 {
+        t.shapes.set(root, s);
+    }
+    warp::sync_mask(SETUP);
 }

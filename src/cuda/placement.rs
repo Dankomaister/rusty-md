@@ -142,15 +142,16 @@ struct Cover {
     volume: f64,
 }
 
-fn prepare(t: &Table, cell: &crate::Cell, s: &Draw) -> Cover {
+// Project composite proposals while resolving geometry. No sampler or
+// contact worker needs the scratch space for exact plane elimination.
+// Cache the prefix volumes for repeated draws at this boundary.
+pub(super) fn enclose(t: &Table, draw: Array<Draw>) {
+    let leader = thread::threadIdx_x() == 0;
+    let s = draw.get(0);
     let root = t.specs.get(s.root);
-    let periodic = root.code == PERIODIC;
-    let base = if periodic { root.a } else { s.root };
-    if t.shapes.get(base).repeats == 0 {
-        enclosure::project(t, base);
+    if root.code != PERIODIC && t.shapes.get(s.root).repeats == 0 {
+        enclosure::project(t, s.root);
     }
-    let mut total = volume(t, base);
-    let mut split = 0;
     if s.n_pieces > 1 {
         let mut sum = 0.;
         for i in 0..s.n_pieces {
@@ -158,12 +159,27 @@ fn prepare(t: &Table, cell: &crate::Cell, s: &Draw) -> Cover {
             enclosure::project(t, piece);
             let end = sum + volume(t, piece);
             if !end.is_finite() || end <= sum {
-                sum = f64::INFINITY;
+                if leader {
+                    s.ends.set(s.n_pieces - 1, f64::INFINITY);
+                }
                 break;
             }
             sum = end;
-            s.ends.set(i, sum);
+            if leader {
+                s.ends.set(i, sum);
+            }
         }
+    }
+}
+
+fn prepare(t: &Table, cell: &crate::Cell, s: &Draw) -> Cover {
+    let root = t.specs.get(s.root);
+    let periodic = root.code == PERIODIC;
+    let base = if periodic { root.a } else { s.root };
+    let mut total = volume(t, base);
+    let mut split = 0;
+    if s.n_pieces > 1 {
+        let sum = s.ends.get(s.n_pieces - 1);
         if sum < total {
             total = sum;
             split = s.n_pieces;

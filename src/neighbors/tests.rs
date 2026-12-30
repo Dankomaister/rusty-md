@@ -151,7 +151,19 @@ fn check<const HALF: bool>(cell: Cell, p: &[Vec3], r: f64, skin: f64) {
 
 #[test]
 fn exact_boundary_image_sets_including_self_replicas() {
-    struct Uniform<const HALF: bool, const IMAGES: bool = false>(f64, bool);
+    struct Uniform<const HALF: bool, const IMAGES: bool = false>(
+        f64,
+        #[cfg(target_arch = "x86_64")] bool,
+    );
+    impl<const H: bool, const I: bool> Uniform<H, I> {
+        fn new(cutoff: f64, _wide: bool) -> Self {
+            Self(
+                cutoff,
+                #[cfg(target_arch = "x86_64")]
+                _wide,
+            )
+        }
+    }
     impl<const H: bool, const I: bool> Range for Uniform<H, I> {
         const ORDER: PairOrder = if I {
             PairOrder::ByImage
@@ -220,6 +232,7 @@ fn exact_boundary_image_sets_including_self_replicas() {
                 }
             }
         }
+        let cutoff = radius - 0.5;
         for (half, wide, images) in [
             (false, false, false),
             (true, false, false),
@@ -229,13 +242,13 @@ fn exact_boundary_image_sets_including_self_replicas() {
         ] {
             let mut list = Neighbors::default();
             if images {
-                list.build(&cell, &p, &Uniform::<true, true>(radius - 0.5, wide), 0.5)
+                list.build(&cell, &p, &Uniform::<true, true>::new(cutoff, wide), 0.5)
                     .unwrap();
             } else if half {
-                list.build(&cell, &p, &Uniform::<true>(radius - 0.5, wide), 0.5)
+                list.build(&cell, &p, &Uniform::<true>::new(cutoff, wide), 0.5)
                     .unwrap();
             } else {
-                list.build(&cell, &p, &Uniform::<false>(radius - 0.5, wide), 0.5)
+                list.build(&cell, &p, &Uniform::<false>::new(cutoff, wide), 0.5)
                     .unwrap();
             }
             let mut actual = BTreeSet::new();
