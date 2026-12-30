@@ -1,22 +1,38 @@
 # rusty-md
 
-Run molecular dynamics for a single periodic system from a [script](docs/PROTOCOL.md) or the Rust API. Equilibrate under NVT, start NVE production in place, change the target temperature, schedule measurements, follow atom groups, or insert and remove atoms in moving regions. The force evaluator and CPU worker team stay resident across runs.
+Run molecular dynamics for a single periodic system from a [script](docs/PROTOCOL.md) or the Rust API. Equilibrate under NVT, start NVE production in place, change the target temperature, schedule measurements, follow atom groups, or insert and remove atoms in moving regions. Each trajectory retains its force evaluator and CPU worker team or CUDA device resources across runs.
 
 Development version **0.2.1** targets a few hundred to a few thousand atoms. It supports Lennard-Jones, Morse, NEP4 and NEP4 with universal ZBL. The [design](DESIGN.md) and [implementation notes](docs/ARCHITECTURE.md) describe the specialized velocity Verlet integrators.
 
 ## Quick start
 
-Install Rust 1.89 or later. From the repository root, build once and run a fixed-count simulation of a 108-atom argon crystal.
+Install Rust 1.89 or later. From the repository root, cache the locked dependencies, build and run a fixed-count simulation of a 108-atom argon crystal.
 
 ```sh
+cargo fetch --locked
 cargo build --locked --offline --release
 target/release/rusty-md --backend portable --workers 4 --check examples/fixed.rmd
 target/release/rusty-md --backend portable --workers 4 examples/fixed.rmd
 ```
 
-The first command needs only the Rust toolchain. The build, examples and tests use the standard library and local code. The check initializes the selected backend, neighbors, thermostat and forces without advancing or writing files. The simulation prints step, time in fs, atom count, temperature in K and kinetic, potential and total energies in eV at steps 0, 50, 100, 150 and 200. This example starts with Maxwell velocities at 35 K. Under NVE, the kinetic temperature changes as the crystal exchanges kinetic and potential energy.
+The first fetch uses the network, including for the optional NVIDIA Git source. CPU builds and tests need only the Rust toolchain and the cached sources. The check initializes the selected backend, neighbors, thermostat and forces without advancing or writing files. The simulation prints step, time in fs, atom count, temperature in K and kinetic, potential and total energies in eV at steps 0, 50, 100, 150 and 200. This example starts with Maxwell velocities at 35 K. Under NVE, the kinetic temperature changes as the crystal exchanges kinetic and potential energy.
 
-Choose **one backend explicitly**. `--backend portable` uses portable CPU code. On compatible x86-64 machines, try `--backend avx512` with exactly the same input. A missing, unsupported or unavailable backend is an error. The worker count includes the caller and defaults to one. Paths inside an input are relative to that file.
+Choose **one backend explicitly**. `--backend portable` uses portable CPU code. On compatible x86-64 machines, try `--backend avx512` with the same input. CPU worker counts include the caller and default to one. Paths inside an input are relative to that file.
+
+### NVIDIA CUDA
+
+Follow the [pinned cuda-oxide setup](docs/CUDA.md#toolchain) with Rust 1.99.1 and set the target architecture for your GPU. Build with the device compiler and use the same script.
+
+```sh
+tools/cuda-oxide.sh build --release
+target/cuda/release/rusty-md --backend cuda --device 0 --check examples/fixed.rmd
+target/cuda/release/rusty-md --backend cuda --device 0 examples/fixed.rmd
+tools/test_cuda.sh 0
+```
+
+CUDA defaults to visible device 0. Use `--devices 0,1` for one trajectory distributed over two peer-connected GPUs. The CUDA CLI takes no `--workers` option. An unavailable backend, device or required peer link is an error. The [operation inventory](docs/COVERAGE.md) records the single-GPU evidence and outstanding multi-GPU checks.
+
+For small systems, check the CPU worker count on your own input before choosing a backend. The [comparison guide](docs/CUDA.md#interleaved-trajectory-measurements) runs the same public workloads with both CPU paths and two CUDA builds. The [device audit](docs/CUDA.md#release-verification) checks which kernels actually ran. Physical multi-GPU operation and scaling remain unverified.
 
 ## Run a protocol
 
@@ -81,13 +97,14 @@ The example distances and zero-strength potential are for testing. The sphere re
 
 ```sh
 cargo test --locked --offline
-cargo test --locked --offline --all-features
+cargo test --locked --offline --features profile
 cargo doc --locked --offline --no-deps
 cargo run --release --locked --offline --example argon -- --backend portable lj 4
 cargo run --release --locked --offline --example argon -- --backend portable morse 4
 cargo run --release --locked --offline --example nep -- --backend portable tests/fixtures/synthetic/nep/FeC 4
 cargo run --release --locked --offline --example nep -- --backend portable tests/fixtures/synthetic/nep/YC 4
 cargo run --release --locked --offline --example continuity -- --backend portable lj 5000 4
+cargo run --release --locked --offline --example feedback -- --backend portable
 ```
 
 [Argon](examples/argon.rs) runs a triclinic crystal with NHC. [The NEP example](examples/nep.rs) takes a directory containing `nep.txt` and `model.xyz` and reports energies and peak forces across two SVR segments. [Continuity](examples/continuity.rs) takes `lj` or a NEP directory, at least 400 steps and a worker count. It compares an uninterrupted trajectory with irregular segments on the selected backend and reports temperature statistics by element. Global temperature control can leave different groups at different temperatures.
@@ -97,33 +114,33 @@ cargo run --release --locked --offline --example continuity -- --backend portabl
 Use the `rusty_md` library from a local example or reference this repository by path from an application.
 
 ```rust
-use rusty_md::{Backend, Ensemble, Potential, Sampling, Settings, Simulation, System};
+use rusty_md::{Backend, Ensemble, Initialization, Potential, Sampling, SimulationSpec, System};
 
 fn main() -> rusty_md::Result<()> {
-    let mut system = System::read_xyz("examples/argon-fcc.xyz")?.replicate([3, 3, 3])?;
-    system.thermalize(20.0, 4815)?;
+    let system = System::read_xyz("examples/argon-fcc.xyz")?;
     let potential = Potential::LennardJones { epsilon: 0.01032, sigma: 3.405, cutoff: 8.5 };
-    let mut md = Simulation::new(system, potential, Settings {
-        backend: Backend::Portable,
-        workers: 4,
-        ensemble: Ensemble::Svr { temperature: 35.0, tau: 100.0, seed: 7301 },
-        sampling: Sampling::Energy(100),
-        ..Settings::default()
+    let mut spec = SimulationSpec::new(system, potential);
+    spec.ensemble = Ensemble::Svr { temperature: 35.0, tau: 100.0, seed: 7301 };
+    let (backend, workers) = (Backend::Portable, 4);
+    let mut md = spec.start_with(backend, workers, Sampling::Energy(100), Initialization {
+        repeats: Some([3, 3, 3]),
+        thermal: Some((20.0, 4815)),
     })?;
     md.advance(3000)?;
     md.set_ensemble(Ensemble::Nve)?;
-    let initial = md.sample().unwrap().total_energy().unwrap();
-    md.run(5000, |frame| {
-        let s = frame.sample;
+    let initial = md.try_sample()?.unwrap().total_energy().unwrap();
+    md.run_samples(5000, |s| {
         println!("{} fs   {} K   ΔE = {} eV", s.time, s.temperature,
                  s.total_energy().unwrap() - initial);
     })?;
-    assert_eq!(md.statistics().force_evaluations, 8001);
+    assert_eq!(md.try_statistics()?.force_evaluations, 8001);
     Ok(())
 }
 ```
 
-Both `advance` and `run` honor the absolute sampling interval. During NVT, call `set_temperature_ramp` or `set_temperature_function` for a driven segment. See [the Rust equivalents](docs/PROTOCOL.md#rust-and-diagnostics). Keep the simulation to continue with the same forces, neighbor history, random stream and thermostat. Constructing a new simulation from the final positions and velocities starts a new trajectory.
+For CUDA change the tuple to `(Backend::cuda(&[0])?, 1)` or `(Backend::cuda(&[0, 1])?, 1)` in a device build. Replication and thermalization run on the chosen backend. `advance`, `run_samples` and `run` honor the same absolute sampling interval. On CUDA, `run_samples` requests scalar observations and `run` requests complete host frames. See [host and device boundaries](docs/CUDA.md#host-and-device-boundaries).
+
+During NVT, call `set_temperature_ramp` or `set_temperature_expression` for a driven segment. The [feedback example](examples/feedback.rs) combines live geometry, group membership and a ramp. CPU backends additionally accept Rust closures. See [the Rust equivalents](docs/PROTOCOL.md#rust-and-diagnostics). Keep the simulation to continue with the same forces, neighbor history, random stream and thermostat. Constructing a new simulation from the final positions and velocities starts a new trajectory.
 
 * `Simulation::new` computes the initial force once. Step zero is available through `sample()` whenever sampling is enabled. Run callbacks start at the next scheduled step. A callback borrows the system and forces in the input atom order. Copy only what you need to keep.
 * `system()` and `forces()` give the current state even between samples. `sample()` returns `None` there. `statistics()` reports cumulative work including setup. If numerical integration fails, discard that simulation and adjust the initial state, model or timestep.
@@ -178,7 +195,7 @@ Use Å, fs, amu, eV and K. Positions are unwrapped, velocities in Å/fs, forces 
 
 ## Measurement and validation
 
-The [CPU execution audit](docs/NATIVE.md) maps each simulation feature to the two backend paths. The [v0.8 validation guide](docs/VALIDATION.md#spatial-and-measurement-checks-for-design-08) covers temperature programs and regression tests. The [script benchmarks](docs/SCRIPT_BENCHMARKS.md) separate bare MD, CLI execution, analysis and real file output and include the commands for reproducing the workloads. To time full MD steps with the public synthetic inputs, run
+The [execution guide](docs/NATIVE.md) and [coverage table](docs/COVERAGE.md#operation-inventory) connect scientific operations to CPU paths, device kernels and regression tests. The [script benchmarks](docs/SCRIPT_BENCHMARKS.md) separate integration, startup, analysis and file output. To time full MD steps with the public synthetic inputs, run
 
 ```sh
 cargo run --release --locked --offline --bin rmd-bench -- --help

@@ -8,6 +8,216 @@ Before the 0.8 revision the native checks ran on Linux x86-64 with Portable and 
 
 AddressSanitizer and the serial ThreadSanitizer runner each passed 252 unit and integration tests using prebuilt, uninstrumented standard libraries. The portable suite passed 224 unit and integration tests on each of 32-bit x86 Linux and AArch64 Linux emulated with QEMU. The CLI rejected AVX-512 on both, and on QEMU's Nehalem CPU model. The Windows GNU target passed an all-targets, all-features compile check. Native Windows execution remains unverified.
 
+## Design 0.9
+
+The [native inventory](COVERAGE.md) maps each operation to its tests,
+timing driver and CUDA kernels. Use the [pinned build](CUDA.md) before
+running the CUDA checks. The CPU build uses stable Rust 1.89 or later.
+Populate Cargo's cache once with `cargo fetch --locked` before using
+the offline commands below. The CPU feature `profile` includes
+`profile-workers`. Historical all-feature counts through design 0.8
+predate the optional CUDA dependencies.
+
+The [allocation test](../tests/allocations.rs) also checks that
+protocol compilation can handle repeated structures without building
+a second host copy of the future system. The
+[allocator comparison](../src/protocol/preflight/ids.rs) checks
+wraparound and deletion against explicit enumeration. The
+[CLI regression](../tests/cli.rs) exercises accepted and rejected
+references in both execution modes.
+
+These regressions cover three fixes on the CPU paths and the required CUDA backend.
+
+| Fix | Test targets | Evidence |
+|---|---|---|
+| Output | [CLI](../tests/cli.rs) | `failed_record_leaves_files_and_stdout_untouched` covers an absent destination and a sentinel. `failed_recurring_record_retains_complete_rows_from_all_writers` checks earlier successful rows. `evaluation_precedes_io_and_physical_writes_can_still_fail_mid_record` distinguishes a rejected field from a partial physical write. |
+| Capture identity | [CLI](../tests/cli.rs), [protocol](../tests/protocol.rs) | `captured_deletion_conflicts_precede_md_and_all_output` checks both launch modes. `deletion_identity_follows_values_not_variable_names` follows copies, branches, known short circuits and reassignment. `captured_fractional_deadlines_match_half_step_enumeration` compares 3,072 schedules with independent enumeration. |
+| Closed periodic regions | [CLI](../tests/cli.rs), [spatial](../tests/native_spatial.rs) | `periodic_block_and_prism_include_their_translated_origin` checks the three counts. `periodic_candidate_bounds_preserve_closed_endpoints_in_packets_and_tails` uses integer coordinates. `repeated_thin_solid_counts_both_rounded_placement_endpoints` checks placement multiplicity. `periodic_derived_boxes_enclose_faces_between_representable_coordinates` checks curved surfaces and prism faces. |
+
+```bash
+cargo test --locked --offline --release --test cli --test protocol --test native_spatial
+export CUDA_TOOLKIT_PATH=/opt/cuda CUDA_OXIDE_DEVICE_ARCH=sm_89
+RMD_CUDA_REQUIRED=0 tools/cuda-oxide.sh test --release --test cli --test protocol --test native_spatial
+RMD_CUDA_COVERAGE="$(mktemp -d)/activity" tools/test_cuda.sh 0
+```
+
+The deletion checks also exercise pure expressions with captured
+operands. `composed_captures_follow_immutable_operands` covers copies,
+short circuits, branch joins, loop indices, a fractional period and
+reassignment. `deletion_joins_distinguish_id_equality_from_operand_equality`
+checks the boundary between ID comparison and arithmetic. Even when
+two slots both select atom 1 on every branch, adding 2⁵³ to an integer
+or a binary64 operand can give different results. The tests execute
+the valid pair of edits and check the surviving IDs.
+
+The full gate requires the selected hardware, checks the release
+executables and runs the independent integer, nearest-image and RDF
+oracles. The optional activity directory adds a mandatory CUPTI check
+of each reachable kernel. Run the gate again with `0,1` on a machine
+with reciprocal peer access. A single-device run cannot validate
+the peer join or cross-device reproducibility. Use the original
+[componentwise error bounds](#numerical-reference-suite) for every
+backend. Compare forces along diverging trajectories by evaluating
+the independent reference at the same instantaneous coordinates.
+
+### System and compiler checks for design 0.9
+
+The CPU-only archive excluded the private assets. With its cached
+dependencies and without an SDK, driver, GPU or CUDA compiler, it
+passed 377 tests on both stable Rust 1.100.1 and Rust 1.89.0.
+The two tests beyond the 375 library and integration tests are
+documentation tests. The same 375 library and integration tests
+passed under AddressSanitizer with leak detection on the x86-64
+host, using a prebuilt standard library. See
+[the sanitizer commands](../tools/sanitizers.sh).
+
+The portable test set on Linux musl contained 346 tests on each of
+32-bit x86 and emulated AArch64. Their names matched. The remaining
+29 are specific to x86-64. The first 32-bit run exposed an incorrect
+test expectation. On x86-64 with no usable AVX-512, the program
+reports the missing CPU or OS capability. On a different target it
+reports the x86-64 requirement. The [CLI test](../tests/cli.rs) now
+checks each diagnostic, empty stdout and preserved destinations
+in both launch modes. The [image test](../src/neighbors/tests.rs)
+stores its vector search flag only on x86-64. It retains all the
+fixed-point comparisons on portable systems.
+
+The three targets passed strict Clippy for all targets with `profile`
+and repeated all library and CLI tests with warnings denied.
+A separate emulated Nehalem run, with FMA and AVX-512 unavailable,
+passed 18 group, 19 native spatial and 16 CLI tests. Both the
+parent test executable and each CLI child ran under that CPU model.
+All four CPU configurations reproduced the five printed rows of the
+fixed example at the original precision. Only native runs contribute
+performance data.
+
+To run the portable checks, install the two Rust musl targets and
+configure QEMU user-mode execution for AArch64, including child
+processes. The Linux host must support 32-bit execution. From an
+x86-64 Linux checkout with cached dependencies run
+
+```bash
+(
+    set -e
+    linker="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+    export CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_LINKER="$linker"
+    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$linker"
+    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=qemu-aarch64-static
+    for target in i686-unknown-linux-musl aarch64-unknown-linux-musl; do
+        cargo clippy --frozen --target "$target" --all-targets --features profile -- -D warnings
+        RUSTFLAGS="-D warnings" cargo test --frozen --target "$target" --release \
+            --lib --tests -- --test-threads=2
+    done
+)
+```
+
+The [PTX target checks](CUDA.md#checking-a-second-ptx-target) use the
+same RTX 4070 Laptop GPU on ordinal 0.
+
+### Checks for the revised execution paths
+
+* The [anchor test](../tests/groups.rs) selects each signed ID extreme,
+  including the maximum ID as the only member. It places the winner
+  inside a full vector and in the scalar tail.
+* The [zero-skin test](../tests/pairs.rs) moves individual atoms by
+  one binary64 subnormal unit. Its square is zero. A rounded-away
+  displacement must leave the list intact, while any representable
+  change at zero skin must rebuild it. A positive skin still uses
+  the strict half-skin comparison.
+* The [changing row test](../tests/pairs.rs) crosses the 64-neighbor
+  capacity with both pair laws. A rejected insertion, a committed
+  insertion, deletion and intervening steps exercise the two edit
+  buffers at different populations. An unordered sum checks forces
+  against the radial derivative and checks the energy and all nine
+  virial entries on observed steps. The test also compares trajectories
+  with full output every step and every seventh step.
+* The [one-period test](../tests/translated.rs) places 257 Morse dimers
+  exactly at equilibrium across a long diagonal period. The short axis
+  forces a search over multiple candidate images. Both input orders and
+  shift signs must give zero force and stress. Offsets include the
+  smallest subnormal and adjacent values at the exponent guard.
+* [Network widths of 127, 128 and 129](../tests/shapes.rs) exercise
+  blocks that span successive environments, with an odd number of
+  angular orders. A left-handed skew cell and its replicas test the
+  descriptors. Finite differences check the force and strain derivatives.
+
+Run the [padded memory check](CUDA.md#checking-storage-across-edits)
+when changing list capacity, edit storage or the lifetime of a device view.
+
+See the [operation inventory](COVERAGE.md#operation-inventory) for
+the kernels, tests and timing drivers used by each operation. Use
+[unprofiled runs](CUDA.md#interleaved-trajectory-measurements) to compare
+wall time, and separate traces for launch and transfer counts.
+
+### Recovering from a full neighbor list
+
+The [capacity diagnostic](CUDA.md#following-an-interrupted-neighbor-rebuild)
+creates two groups of 80 and 144 argon atoms. It uses the seeded velocities
+generated by the selected backend to place them on straight paths in a
+65,536 Å periodic box. Their paths converge at steps 8 and 13. This is
+a storage test with a zero-strength pair interaction and zero skin.
+The kinetic energy stays constant. A separate minimum-image enumeration
+checks the directed counts on both sides of each focus. At steps
+7, 8, 9, 12, 13 and 14 the counts were 0, 6,320, 0, 2, 20,592 and 2.
+
+Both GPU 0 builds completed each of the six schedules with the two
+expected expansions. The 80-step batch submitted 219 drifts. Of these,
+139 were suppressed once a resize became necessary. Sampling energy
+every step reduced this count to zero. A tensor sample every four steps
+left three suppressed drifts. An uninterrupted segment after the two
+warmup expansions passed the residency check. Separate reader tests
+reject mismatched steps, truncated traces, inconsistent metadata and
+host operations crossing an integration boundary.
+
+### Checking a feedback history
+
+The [standalone checker](../tools/check_observations.rs) runs the
+[observation stress script](../tools/observation_stress.rmd) twice.
+The second run writes an XYZ snapshot on every step, records all
+scheduled values and writes extra frames immediately after each
+insertion and bulk deletion. It must reproduce the original standard
+output byte for byte. The checker uses only the Rust standard library.
+Run from the repository root with a new directory for each capture.
+
+```bash
+cargo build --locked --offline --release
+rustc --edition 2024 -Dwarnings -O tools/check_observations.rs -o target/check-observations
+target/check-observations target/release/rusty-md target/history-p 1000 --backend portable
+target/check-observations target/release/rusty-md target/history-a 1000 --backend avx512
+tools/cuda-oxide.sh build --release
+target/check-observations target/cuda/release/rusty-md target/history-g 50000 --backend cuda --devices 0
+target/check-observations --replay target/history-g 50000
+```
+
+Both lengths work on every backend. A full capture takes about 780 MiB.
+The checker verifies every saved ID, step, sample count, contributing
+population and lag. The first 108 rows remain Ar. The script inserts Ne
+every 50 steps and deletes both Ne atoms every 100 steps. It switches
+from SVR to NHC halfway through. The transient 110-atom state must have
+the expected peak force, kinetic energy, potential energy and pressure
+before the population returns to 108.
+
+The reference pairs each atom with all preceding atoms. Both cutoffs
+are shorter than half the edge of this cubic cell, so each pair has at
+most one contributing image. The full sum and the Ar-only sum give
+independent pressure, energy, maximum force norm and shear references.
+The checker follows the Ar IDs for unwrapped displacement and diffusion,
+integrates viscosity by trapezoids with a fresh origin after edits, and
+averages the 24 individually normalized [RDF bins](PROTOCOL.md#radial-distribution-function).
+The midpoint of the two unwrapped marker atoms and half their separation
+determine the moving sphere. Each step's target uses the preceding
+results and the membership after any edits. Output rows can mix values
+from different sampling times.
+
+The CSV gives the count, peak absolute error and largest fraction of the
+componentwise error limit for each field. The energy and force limits
+are the [direct pair limits](#forces-and-geometry). Pressure and the
+isolated value use the same bounds as energy. The RDF and target
+use 1e−13 absolute and relative. Viscosity uses 1e−20 absolute and 1e−12
+relative. Displacement, diffusion, geometry, kinetic energy and temperature
+use 1e−14 absolute and 1e−12 relative. The extra observations make this a
+correctness check. Use the original script for performance measurements.
+
 ## CPU regression checks
 
 The [CLI](../tests/cli.rs) and [protocol](../tests/protocol.rs) tests check that a provably repeated fixed-ID deletion fails at registration before opening output files. They cover loop transfers, index-dependent periods, captured variables and live ID lookups. [Selected expressions](../tests/spatial_protocol.rs) guard undefined fields through same-step changes in population.
@@ -19,7 +229,7 @@ Run these checks using the bundled synthetic fixtures. On hosts with AVX-512 the
 ```sh
 cargo test --locked --offline --test cli --test protocol --test spatial_protocol
 cargo test --locked --offline --test groups --test native_spatial --test rdf
-cargo test --locked --offline --all-features --test edits
+cargo test --locked --offline --features profile --test edits
 cargo test --locked --offline --release --lib neighbors::
 ```
 
@@ -92,15 +302,15 @@ AddressSanitizer passed all 221 unit and integration tests. ThreadSanitizer pass
 
 **All 184 default and 185 all-feature tests passed** in debug and release on Rust 1.100.1, x86-64, at `cdbec3b`. Both CPU backends ran natively. The default count includes 183 unit and integration tests and one doctest. Enabling either profiler adds one test. See the [5,349,654-state comparison](#current-replay-at-cdbec3b), [thermostat tests](#four-link-thermostat-transient) and [offline and CPU checks](#offline-and-cpu-checks). Earlier numerical examples use `9a56ddd` unless another revision is specified.
 
-Run the offline suite from the repository root. Tests use every available backend. The release command below prints numerical residuals. To include the six additional model references, first follow the [fixture instructions](../tests/fixtures/README.md) and set `RMD_EXTRA_REFERENCES=target/reference/extra`.
+Run the offline suite from the repository root. Tests use every available CPU backend by default. The release command below prints numerical residuals. To include the six additional model references, first follow the [fixture instructions](../tests/fixtures/README.md) and set `RMD_EXTRA_REFERENCES=target/reference/extra`.
 
 ```sh
 cargo test --locked --offline
-cargo test --locked --offline --all-features
+cargo test --locked --offline --features profile
 cargo test --locked --offline --release -- --nocapture --test-threads=1
 ```
 
-To run all extended Rust sweeps together, use the following command.
+To run the extended CPU sweeps together, use the following command.
 It exercises up to 33 workers in one simulation and needs no external programs
 or downloaded inputs. The individual sections below give shorter commands to
 isolate specific checks.
@@ -109,7 +319,7 @@ isolate specific checks.
 RMD_MATH_SWEEP=1 RMD_IMAGE_SWEEP=1 RMD_WRAP_SWEEP=1 \
 RMD_ENDPOINT_SWEEP=1 RMD_TRANSLATION_SWEEP=1 RMD_MANY_WORKERS=1 \
 RMD_CHAIN_SWEEP=1 RMD_CHAIN_LONG=1 RMD_REVERSAL_SWEEP=1 \
-cargo test --locked --offline --release --all-features -- --test-threads=1
+cargo test --locked --offline --release --features profile -- --test-threads=1
 ```
 
 Production and external MD references use binary64. The boundary and thermostat checks below also use integer and higher-precision oracles. For componentwise comparisons, the bound is `|actual − reference| ≤ atol + rtol |reference|`. Energies and total configurational virials are in eV, forces in eV/Å, positions in Å, velocities in Å/fs. Absolute terms protect zeros and cancellations. Relative terms allow roundoff to grow with the magnitude. Tests never change the cutoff to get agreement.
@@ -276,6 +486,47 @@ RMD_INITIAL_XYZ=target/initial-FeCH.xyz target/release/rmd-bench nep:FeCH portab
 OMP_NUM_THREADS=1 target/reference/nep_reference assets/nep/FeCH/nep.txt target/initial-FeCH.xyz --time 50
 ```
 
+### Independent integration from step zero
+
+[check_integrators.py](../tools/check_integrators.py) exports the initialized
+positions, velocities and masses before warmup. The [NEP_CPU loop](../tools/nep_reference.cpp)
+or a serial [LAMMPS run](../tools/lammps_reference.py) advances this state
+independently for 100 steps of 1 fs in NVE. For triclinic LAMMPS inputs
+the positions and velocities undergo the same rotation. The check compares
+the final total kinetic energy using the existing 1e−10 eV absolute limit
+in [benchmark.py](../tools/benchmark.py). Time measurements in these
+diagnostic files play no role in the performance tables.
+
+Each system uses seed 4815, two skins (0 and 0.6 Å) and two output
+schedules (full observations every step and no observations). The four
+initial snapshots must match by SHA-256 on that backend. A zero skin
+must rebuild on all 50 steps after the first 50. For pairs it tests LJ
+and Morse on 48, 108 and 500 Ar atoms at 35 K in both cell shapes.
+For NEP it checks every directory under the selected corpus's `nep`
+directory, starting at 300 K. This includes the five public examples
+or all 16 supplied inputs.
+
+Build the [NEP_CPU driver](../tests/fixtures/README.md#nep4) and the
+[serial LAMMPS executable](../tests/fixtures/README.md#pair-trajectories-and-four-link-chains)
+from the pinned sources. Build the release executables you want to test. Use a new directory for the raw coordinates, CSVs
+and external outputs. These commands exercise the public cases.
+
+```bash
+out=$(mktemp -d target/integrators.XXXXXXXX)
+for cpu in portable avx512; do
+    python3 -B tools/check_integrators.py --backend "$cpu" "$out/$cpu" > "$out/$cpu.csv"
+done
+python3 -B tools/check_integrators.py --backend cuda --devices 0 "$out/cuda" > "$out/cuda.csv"
+```
+
+Use `--inputs assets` for the supplied set. Use `--bench`, `--reference`
+and `--lmp` to point to a different release benchmark, NEP_CPU driver
+or serial LAMMPS executable. CPU-only runs need the two independent
+reference programs and a CPU release benchmark. The CUDA path checks
+that the selected ordinals and active device count match in every
+result. Missing inputs, reference failures and failed simulations
+stop the check.
+
 ### Forces on the thermal diagnostic trajectories
 
 [The moving-frame validator](../tools/check_frames.rs) uses the FeC set 5 benchmark temperatures, seed, eight workers, dt, τ, skin and segment lengths. For each backend and temperature it compares the end state and forces of a 1,000 + 4,000 step run sampling energy every 100 steps with a replay advancing the second segment one step at a time with full output. These must agree exactly with 5,001 force evaluations each. For the measured segment NEP_CPU evaluates the same stored positions at every natural list build and its successor, every 37th step, and at the end. Apply the static NEP tolerances to each energy, virial and force component at these positions. This is separate from the timed benchmark.
@@ -298,7 +549,7 @@ The `RMD_FRAME_SWEEP` command checks **every** step in the 4,000-step measured i
 | Rebuild | 1,100 | 3.183e−12 | 4.533e−12 | 1.522e−12 |
 | Reuse | 14,900 | 4.320e−12 | 5.450e−12 | 1.572e−12 |
 
-For the general replay options below, setting `RMD_FRAME_SWEEP` also includes the initial positions and every warmup step. The checker requires finite numbers on both sides. Set `RMD_REFERENCE_PEAKS=1` to print the reference value and allowed error to standard error whenever a new peak needs the relative part of the tolerance. The machine-readable summary on standard output stays unchanged.
+For the general replay options below, setting `RMD_FRAME_SWEEP` also includes the initial positions and every warmup step. The checker requires finite numbers on both sides. Set `RMD_REFERENCE_PEAKS=1` to print the reference value and allowed error to standard error whenever a new peak needs the relative part of the tolerance. Each completed comparison then reports the number of components checked and the maximum fraction of the allowed error for energy, virial and force, in that order. The fraction is `abs(computed − reference) / (atol + rtol × abs(reference))`, evaluated separately for each component. The component with the largest absolute error can have a smaller fraction than another component. The machine-readable summary on standard output stays unchanged.
 
 ### Replay benchmark configurations
 
@@ -678,6 +929,27 @@ For 40,960 [one- and two-bond environments](../src/nep/portable/two_bonds/tests.
 
 The [optional model checks](../tools/shape_cases.py) cover 32 sparse projections. Radial and angular widths each span 1–32. The two C–C cutoffs exchange order on consecutive inputs. An unused He species gives the external search its full required radius. Without this precaution, the pinned reference's radial binning missed five of 153 angular interactions on the odd cases. A separate all-pairs calculation confirmed the result. For 13 additional layers up to 480 inputs and 1,024 neurons, the script raises the private reference's fixed limits including the descriptor scaler. The standalone wrapper checks the scaler size before parsing fitted weights.
 
+The `--projections` sweep generates five more cases at each width in a
+temporary directory. Compare one-species C on the same sparse geometry
+and on perturbed 256- and 500-site FCC lattices. Repeat both dense inputs
+with He mixed into the lattice. The He network and coefficients involving
+He are zero. With only one species in the model, use a 5.13 Å radial
+cutoff to cover the angular range in NEP_CPU. These artificial parameters
+test indexing, short tails and accumulation. Each case checks every force
+component, energy and virial at initialization and after nine NVE steps
+at 0.1 fs, for 1,600 frame checks per backend. This sweep needs only
+the pinned NEP_CPU checkout and the build tools. Pass `--devices 0` or
+`--devices 0,1` to require the named CUDA devices.
+
+Use `--degrees` to isolate the angular force derivative. Hold the
+perturbed 256-site lattice fixed within each input series and vary
+the maximum degree from zero (radial only) through eight, with all
+optional couplings off. This covers 0, 3, 8, 15, 24, 35, 48, 63 and 80
+harmonic components. Each degree has a one-species and a two-species
+model with either 9 radial and 9 angular basis functions or 4 radial
+and 28 angular basis functions. The 36 inputs use the same ten-frame
+checks as the projection sweep.
+
 The [close-contact fixtures](../tests/fixtures/README.md#close-gaas-contacts) isolate an effect of coordinates on the external reference. All relevant pairs are in a single Cartesian cluster. An internal conversion of positions to fractional coordinates and back changes the last bits even without image moves. This matters when closely spaced atoms lie far from the origin. On three frames, a force component from the stock double reference differed from a wider evaluation by 1.15 to 2.58 times the stated tolerance. Both Rust backends passed the wider comparison. Expanding only the vacuum to a 256 Å cube makes the scaling exact and brings the stock double calculation within 0.0063 of the tolerance on all three frames. Leaving in-cell positions unchanged in the original cell also works. The [diagnostic](../tools/check_precision.py) runs all three checks with unchanged error limits. The primary timing matrix uses the stock double arithmetic.
 
 The fourth frame is an even closer encounter, also retested at `cdbec3b`. At 138 fs two atoms were 0.02444 Å apart, with forces above 17,600 eV/Å. Restarting NVE at 137 fs on the 18 isolated atoms with their stored velocities, both backends showed a peak over the next 3 fs of 2,454.64 **eV per atom** at 1 fs. At 1/4,096, 1/8,192 and 1/16,384 fs it fell to 0.42432, 0.10926 and 0.02727 **meV per atom**. The trend approaches the expected fourfold decrease on halving dt. Do not interpret these artificially compressed clusters as stable trajectories or a test of material properties.
@@ -687,6 +959,7 @@ After preparing the [optional inputs](STUDY.md#reproduction), the local NEP_CPU 
 ```bash
 python3 tools/motifs.py
 RMD_FRAME_SWEEP=1 python3 tools/shape_cases.py --short
+RMD_REFERENCE_PEAKS=1 python3 tools/shape_cases.py --projections --degrees
 RMD_FRAME_SWEEP=1 python3 tools/shape_cases.py --layers --validate
 python3 tools/check_holdouts.py --suite layers --workers 1 --jobs 3
 python3 tools/check_precision.py
@@ -990,11 +1263,21 @@ Memcheck needs symbols for the dynamic loader. The host lacked matching symbols.
 
 ## Offline and CPU checks
 
-Native builds at `cdbec3b` ran on an AVX-512-capable x86-64 CPU. The all-feature suite also passed on Rust 1.89.0, the minimum version, and in a separate Rust 1.100.1 release build with `RUSTFLAGS='-C target-cpu=znver5'`. The ordinary portable builds and timing comparisons use no such global flags. A separate clean checkout from `git archive` built all release targets and ran the release tests with an empty Cargo home, `--frozen` and offline mode. It had no optional models, external programs or generated files from the working tree. Both `cargo metadata` and the following command report one package with no dependencies.
+For the current design, see [design 0.9](#design-09) for the test matrix
+and [the build guide](CUDA.md) for the optional dependency pin.
+To list only the default CPU dependency graph after fetching, use
 
 ```sh
-cargo tree --workspace --all-features --target all --offline
+cargo tree --workspace --locked --offline --target all
 ```
+
+The following results are historical. At `cdbec3b` the project was one
+package with no external dependencies. Its all-feature suite passed on
+Rust 1.89.0 and in a Rust 1.100.1 release build with
+`RUSTFLAGS='-C target-cpu=znver5'`. A clean export ran the frozen
+release suite with an empty Cargo home. The 0.3.0 lockfile includes
+the optional CUDA crates and their transitive dependencies. The CPU
+measurements use no global architecture flags.
 
 The same Linux host ran a statically linked 32-bit i686 musl binary directly. All 155 applicable tests passed in release mode, including the optional reference models. A four-worker YC chain trajectory completed and an explicit AVX-512 request was rejected. To reproduce on a host with 32-bit execution enabled and the i686 musl Rust target installed, run
 

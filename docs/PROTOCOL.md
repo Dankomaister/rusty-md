@@ -1,6 +1,6 @@
 # Simulation protocols
 
-The same UTF-8 input runs on either CPU backend. From the repository root, try
+The same UTF-8 input runs on Portable CPU, AVX-512 and CUDA. After the [initial fetch](../README.md#quick-start), try these commands from the repository root.
 
 ```sh
 cargo run --release --locked --offline -- --backend portable --workers 4 examples/fixed.rmd
@@ -11,7 +11,7 @@ target/release/rusty-md --backend portable --workers 4 examples/sinusoid.rmd
 target/release/rusty-md --backend portable --workers 4 examples/regions.rmd
 ```
 
-On a compatible machine, try `target/release/rusty-md --backend avx512 --workers 4 --check examples/growth.rmd`. Choose exactly one of `portable` and `avx512` on the command line. An unavailable or missing backend is an error. The team includes the caller and defaults to one worker. The allowed range is 1 through 1,024. The script contains only physical settings and protocol commands.
+On a compatible machine, try `target/release/rusty-md --backend avx512 --workers 4 --check examples/growth.rmd`. After the [CUDA build](CUDA.md), use `target/cuda/release/rusty-md --backend cuda --device 0 --check examples/growth.rmd`. For one trajectory on two peer-connected devices, pass `--devices 0,1`. The selection uses visible CUDA ordinals and defaults to device 0. An unavailable or missing backend or unavailable requested device is an error. The CPU team includes the caller and defaults to one worker. The allowed range is 1 through 1,024. The script contains only physical settings and protocol commands.
 
 Save the following input under `examples/` or use [the supplied file](../examples/fixed.rmd).
 
@@ -60,6 +60,7 @@ ensemble nvt svr temperature bath K tau 100 fs seed 7301
 
 - `system [xyz] PATH [repeat NX NY NZ] [skin R A] [temperature T K seed KEY]` reads the first extended XYZ frame. Supply a fully periodic orthorhombic or triclinic lattice. The skin defaults to 0.6 Å. Replication counts are positive integers. Without thermalization, use file velocities or zeros. Supplying both a temperature and a seed draws independent Maxwell velocities after replication and keeps center-of-mass motion. Seeds are unsigned 64-bit integers.
 - A declared `id:I:1` requires one unique signed 64-bit integer on every row. Negative and zero IDs are valid. Without a declaration, IDs start at 1 in file order. The first replica keeps its IDs. Additional replicas and insertions receive fresh positive IDs. See [XYZ details](../README.md#physics-and-inputs).
+- The Maxwell seed and stable ID determine each atom's three Gaussian draws. Default IDs 1 through N preserve the sequential stream used before design 0.9. Explicit IDs out of row order or with gaps can produce a different initial trajectory from 0.8. Permuting these rows now leaves each ID's draws unchanged. Use file velocities to continue a saved state.
 - `timestep DT fs` takes a positive time. Choose it for the model, masses and velocities.
 
 Choose one interaction model. Example parameters show the required names and dimensions.
@@ -246,7 +247,7 @@ modify insert C in feed seed 73 temperature 1500 K avoid group metal 1.4 A avoid
 
 The example distances illustrate syntax. Choose distances appropriate to the fit and environment. The required unsigned seed identifies a sequence of events, beginning at ordinal 1. Reusing the seed continues that sequence even at the same step. Changing output, splitting a run or using another seed cannot advance it. The optional mass and velocity use the same units as direct insertion. With `temperature`, add three independent zero-mean Maxwell components with variance kb T / mass (converted to Å²/fs²) to the supplied drift, default zero. No momentum is removed. Position retries use a separate stream from this draw, initial thermalization and SVR.
 
-Resolve the shape and exclusion groups once per event. Draw by volume, irrespective of how many atoms are inside. Spherical proposals use a uniform direction and the cube root of the radial uniform variate. Frusta use integrated disk area. For Boolean regions reject points outside the set after drawing in an enclosing box. Oblique plane intersections can require projecting half-space constraints.
+Resolve the shape and exclusion groups once per event. Draw by volume, irrespective of how many atoms are inside. Spherical proposals use a uniform direction and the cube root of the radial uniform variate. Frusta use integrated disk area. For Boolean regions reject points outside the set after drawing in an enclosing box. Oblique plane intersections can require projecting half-space constraints. The box conservatively encloses the region. All proposals still have to satisfy the original planes. The corrected box can change the positions obtained with an old seed for clipped regions, even when the underlying random draws are identical.
 
 For a sparse union the sum of separate proposal volumes can be smaller than the joint bounding box. In that case select an operand in proportion to its proposal volume, using the true volume for directly sampled shapes and the box volume for clipped pieces. Accept points in an overlap only from the first containing piece. This gives the same density in the overlap as elsewhere. For a repeated region, thin by the reciprocal number of overlapping copies before wrapping into the primary cell. If the primary cell is smaller than the proposal volume, sample in the cell directly and test membership. For a Boolean combination of independently repeated regions, draw uniformly in fractional coordinates in the primary cell and test the combined predicate. A mix of repeated and unwrapped operands needs a finite unwrapped proposal box. Unbounded half-spaces alone are invalid sources.
 
@@ -317,7 +318,7 @@ The displacement, diffusion and viscosity estimates retain one origin through un
 
 ## Output
 
-Each command accepts `[to PATH] [every PERIOD]`. Output defaults to standard output. For XYZ, `to` before the path is optional. Parent directories must already exist. At its first write in an execution, a file is created or truncated. Subsequent writes to the same file append, including across run segments. Keep tabular data and XYZ in separate files. The compiler rejects output paths that refer to the script, structure or potential, including hard links. Separate output names may not be hard links to each other. The runner checks again before starting MD and compares the open file's identity before truncating it. Repeating the same output path shares a writer. Use separate output paths for simultaneous executions.
+Each command accepts `[to PATH] [every PERIOD]`. Output defaults to standard output. For XYZ, `to` before the path is optional. Parent directories must already exist. Each record evaluates its fields once in order, honoring logical guards. An evaluation error leaves earlier rows intact, emits no part of the failed record to any destination and leaves a new file absent. At its first successful evaluation in an execution, a file is created or truncated. Physical write and flush errors can still leave partial data. Subsequent writes to the same file append, including across run segments. Keep tabular data and XYZ in separate files. The compiler rejects output paths that refer to the script, structure or potential, including hard links. Separate output names may not be hard links to each other. The runner checks again before starting MD and compares the open file's identity before truncating it. Repeating the same output path shares a writer. Use separate output paths for simultaneous executions.
 
 | Command | One record contains |
 | --- | --- |
@@ -339,7 +340,7 @@ modify delete id visitor
 
 `modify insert ELEMENT at X Y Z A` appends one atom with a fresh ID. The optional `velocity` and `mass` default to zero velocity and the elemental mass. Coordinates and velocities may be expressions. `modify delete id ID` removes one atom and preserves the order of survivors. Deleting the last atom is an error. Both commands accept `every`. Each accepted change rebuilds neighbors and computes forces before the next action. No time passes. The trajectory keeps its clock, SVR stream, NHC coordinates and friction rates. Temperature, inertia and thermostat degrees of freedom use the updated population. An ID is never reused within this trajectory.
 
-A recurring deletion with a fixed ID cannot succeed twice. The compiler rejects it if the known run lengths reach its second deadline, including split runs and two deadlines on a single step. It also checks for two guaranteed deletions of the same known ID under separate registrations, even when each fires only once. Loop analysis keeps progress before a `break` or `continue`, checks captured periods, and sums direct index step counts in simple ranges. For complex loops it uses a bounded number of passes and a conservative lower bound on progress. Ordinary variables and loop indices are captured at registration. Use a live selection such as `modify delete id id(0) every 200 steps` to remove the first active row on each firing. Future membership and state-dependent selections are checked when the event runs.
+A recurring deletion with a fixed ID cannot succeed twice. The compiler rejects it if the known run lengths reach its second deadline, including split runs and two deadlines on a single step. It also checks for two guaranteed deletions of the same known or captured ID under separate registrations, even when each fires only once. Copies of an ordinary variable refer to the same captured value until reassigned. This also applies to expressions with identical operations and captured operands. For example, two registrations using `(victim + 1)` still target the same ID if `victim` keeps its value. A logical shortcut proved from setup values can make an expression constant even if its skipped operand reads live state. Loop analysis keeps progress before a `break` or `continue`, checks captured periods, and sums direct index step counts in simple ranges. For complex loops it uses a bounded number of passes and a conservative lower bound on progress. Ordinary variables and loop indices are captured at registration. Use a live selection such as `modify delete id id(0) every 200 steps` to remove the first active row on each firing. Future membership and state-dependent selections are checked when the event runs.
 
 The [growth example](../examples/growth.rmd) uses an illustrative synthetic Fe/C network. It has no physical validity. Four Fe atoms start with IDs 0, 7, 31 and 90. A carbon atom arrives every 40 fs. At steps 40 and 80 the insertion precedes removal of the oldest carbon, then the XYZ writer sees the updated population. The run split at step 30 leaves the clocks and the original Fe displacement reference intact.
 
@@ -371,7 +372,21 @@ fn main() -> rusty_md::Result<()> {
 
 `Protocol::compile(text, path)` accepts source in memory. `Protocol::from_spec(spec, body, path)` takes the physical setup from a Rust `SimulationSpec` and compiles the remaining commands. Both use the path for diagnostics and relative paths. `Protocol::execute` starts a fresh trajectory each time. It returns the live simulation and the latest sampled readings of top-level computations. `Reading::integer` preserves an exact integer alongside the binary64 value when applicable. Schedules belong to the execution. To retain scheduled actions, put all the run segments in that execution. A subsequent direct `advance` on the returned simulation continues the trajectory with no further script events.
 
-Call `simulation.set_ensemble(ensemble)?` between runs. This also cancels a previous temperature program. For either NVT variant use `simulation.set_temperature_ramp(1300., 10_000.)?` to ramp from the current target over 10,000 fs. A function can instead prescribe the value from each starting frame.
+The example explicitly requests the host setup through `specification()`. For GPU setup from the script, call `protocol.execute(Backend::cuda(&[0])?, 1, std::io::stdout())?` directly. Use `Protocol::run` when only the simulation and scripted output are required. The result fields of `execute` can involve additional downloads.
+
+Call `simulation.set_ensemble(ensemble)?` between runs. This also cancels a previous temperature program. For either NVT variant use `simulation.set_temperature_ramp(1300., 10_000.)?` to ramp from the current target over 10,000 fs. All three backends can execute feedback expressions. The following example drives an existing NVT trajectory with the radius of a live group, in Å.
+
+```rust
+use rusty_md::Simulation;
+
+fn follow(md: &mut Simulation) -> rusty_md::Result<()> {
+    let iron = md.group_expression("element Fe", &[], &[])?;
+    md.set_temperature_expression("1500 + (fe.count and fe.rg > 5)", &[("fe", iron)])?;
+    md.advance(1000)
+}
+```
+
+The expression adds 1 K if the group is nonempty and its radius exceeds 5 Å. Short-circuiting avoids the undefined empty-group radius. The [feedback example](../examples/feedback.rs) also binds a moving region. For CUDA use expressions for numerical feedback. Arbitrary host closures are rejected. The CPU backends additionally accept a function of each starting frame.
 
 ```rust
 use rusty_md::{Ensemble, Simulation, TargetInputs};
@@ -388,7 +403,7 @@ fn drive(md: &mut Simulation) -> rusty_md::Result<()> {
 
 `TargetInputs::Kinetic` includes the clock, system and forces. Select `Energy` or `Full` for potential energy or virial and make that quantity available at installation via the sampling schedule. The Rust callback first runs when the next integration step starts. Until then, `Simulation::target_temperature()` reports the existing bath setting. After each step it reports the applied value, also available as `Sample::target_temperature` during sampling. The program survives direct `advance` calls, including on a returned script simulation. Named results used by a script target retain their last values after script scheduling ends.
 
-For feedback that uses groups or live geometry, use `md.set_spatial_temperature_function(TargetInputs::Kinetic, move |s| Ok(1500. + fe.moments(s)?.radius))?`. Here `fe` is a group and the coefficient of its radius is 1 K/Å. The resolver receives a `SpatialState` with exactly the requested inputs, even if output collects additional quantities. An error in the resolver stops execution before entering that step.
+For CPU callbacks that use groups or live geometry, use `md.set_spatial_temperature_function(TargetInputs::Kinetic, move |s| Ok(1500. + fe.moments(s)?.radius))?`. Here `fe` is a group and the coefficient of its radius is 1 K/Å. The resolver receives a `SpatialState` with exactly the requested inputs, even if output collects additional quantities. An error in the resolver stops execution before entering that step.
 
 For direct sampling, create a `Measurement` with `Measurement::new(analysis, &simulation)` and call `sample(&simulation)` at the chosen completed steps. `reading()` returns the latest result. Viscosity needs a virial at its origin and at every sample, available with `Sampling::Full` at the corresponding steps.
 

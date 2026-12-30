@@ -1,10 +1,25 @@
 # Execution and physics
 
-The [CPU execution audit](NATIVE.md) maps commands to their implementations and tests on each backend.
+The [execution inventory](COVERAGE.md) maps commands to CPU paths,
+CUDA kernels, tests and timing drivers. The [CPU execution audit](NATIVE.md)
+describes the portable and AVX-512 paths. [Device execution](#cuda-execution)
+explains how CUDA stores the same state and schedules work.
 
 ## Preparing a program
 
-`Simulation::new` checks the state and settings, matches symbols, packs the active model, builds the first list and evaluates the initial force. The public state is in atom order. A boxed `Program` erases the type only at the boundary of a run segment. The resident `Verlet<K>` retains the force kernel and backend. Each segment dispatches once to an integrator specialized over the controller and, for constant targets, the output level. Timesteps, masses, interaction parameters, fitted weights, shapes and observation intervals remain data.
+The protocol compiler checks static atom references before opening
+outputs. For `system ... repeat`, it keeps a sorted copy of the input
+IDs. A new positive ID has a known rank in the allocator's sequence,
+which starts above the largest positive ID, wraps to one and skips
+existing IDs. Comparing this rank with the number issued lets
+[preflight](../src/protocol/preflight/ids.rs) check a repeated
+structure without allocating a table of replicas. Deletion never
+releases an ID. If an edit's effect depends on live data, execution
+checks the remaining uncertain references.
+
+`Simulation::new` checks the state and settings, matches symbols, prepares the model, builds the first list and evaluates the initial force. The public state is in atom order. `SimulationSpec::start_with` can also replicate source rows and generate velocities on the chosen backend. The compiler defers these operations until backend selection. An explicit `Protocol::specification()` materializes the equivalent initial conditions for a host reader.
+
+On the CPU a boxed `Program` erases the type only at the boundary of a run segment. The resident `Verlet<K>` retains the force kernel and backend. Each segment dispatches once to an integrator specialized over the controller and, for constant targets, the output level. Timesteps, masses, interaction parameters, fitted weights, shapes and observation intervals remain data.
 
 The loop in [simulation.rs](../src/simulation.rs) advances in this order.
 
@@ -19,11 +34,11 @@ The force buffer, unwrapped coordinates, displacement reference, control state a
 
 The [language compiler](../src/protocol/compile.rs) and Rust constructors produce a [`SimulationSpec`](../src/simulation/spec.rs) containing the initial system, interaction model, timestep, skin and ensemble. The backend and team size enter when starting it. The compiler resolves names to slots, folds constants, converts units, reads the inputs and checks both arms of conditionals. A [forward pass](../src/protocol/preflight.rs) checks known atom IDs and the first deadlines at which results become available. It drops facts that depend on runtime control flow.
 
-For recurring deletions of a fixed or captured ID, a [timeline pass](../src/protocol/preflight/timeline.rs) tracks the remaining steps to the second firing relative to registration. It also keeps the earliest known deletion per concrete ID. A later registration can conflict on its first firing, with nominal deadlines defining the order within each step. The pass uses the runtime period and rounding rules. Fallthrough and continue paths join at the next iteration. Break paths join the loop exit. Only progress guaranteed on every incoming path counts. Direct integer-index runs can be summed as an arithmetic series. Other loops have a fixed budget of extra body visits per syntax node. The pass can conservatively summarize the middle of a long range and retain its last two indices for descending periods and final captures. Decisions that need live state retain runtime checks.
+For recurring deletions of a fixed or captured ID, a [timeline pass](../src/protocol/preflight/timeline.rs) tracks the remaining steps to the second firing relative to registration. It also keeps the earliest known deletion per concrete ID or captured value. Each assignment from a live lookup gets a fresh identity. Copies share that identity. The [capture table](../src/protocol/expr/capture.rs) gives the same number to a pure operation on the same ordered operand versions. It distinguishes integer operands from binary64 bit patterns. A chain of assignments like `let x = x + x` needs only one new operation per visit. At a join, two slots still agree if they agree on each incoming edge. This is checked separately for IDs and arithmetic operands. For example, `1` and `1.0` delete the same atom but behave differently when added to 2⁵³. A deletion survives the join only if both edges guarantee it for the value in question. A later registration can conflict on its first firing, with nominal deadlines defining the order within each step. The pass uses the runtime period and rounding rules. Fallthrough and continue paths join at the next iteration. Break paths join the loop exit. Only progress guaranteed on every incoming path counts. Direct integer-index runs can be summed as an arithmetic series. Other loops have a fixed budget of extra body visits per syntax node. The pass can conservatively summarize the middle of a long range and retain its last two indices for descending periods and final captures. Decisions that need live state retain runtime checks.
 
 A [backward pass](../src/protocol/plan.rs) finds the highest observable level a statement's successors may need before the next change of state. It takes the union at branches, iterates loop requirements to a fixed point and allows zero-length runs to pass demand through. An edit separates the reads used to specify the proposal from reads of the resulting state. The [scheduler](../src/protocol/schedule.rs) applies this rule backwards to each group of events due on the same step. It then executes them forwards in the order specified in the [language guide](PROTOCOL.md#event-order).
 
-The [interpreter](../src/protocol/runtime.rs) requests a segment up to the next event or run boundary. The program dispatches once to the specialized integrator at the selected sampling level. For a terminal observation at absolute step S, interval S has only one multiple in the segment. This reuses the same force and reduction code as a Rust sampling schedule. A long run without events needs one dispatch. Statements, ordinary expressions, file I/O, analyses and edits execute on the caller outside the timestep loop. A switch replaces just the controller and sampling metadata. If a direct API switch follows an unsampled NVE step, the engine can run the same backend kinetic reduction without applying a kick. Scripted switches request that reduction at the preceding boundary.
+The [interpreter](../src/protocol/runtime.rs) requests a segment up to the next event or run boundary. For a terminal observation at absolute step S, interval S has only one multiple in the segment. This reuses the same force and reduction code as a Rust sampling schedule. On CPU a long run without events needs one dispatch. On CUDA the scheduler can enqueue measurements across many boundaries in one submission window. The caller handles control flow and file I/O. A switch replaces the controller and sampling metadata. If a direct API switch follows an unsampled NVE step, the engine can run the same backend kinetic reduction without applying a kick. Scripted switches request that reduction at the preceding boundary.
 
 The [target compiler](../src/protocol/expr/target.rs) binds dynamic target arithmetic, slots and physical reads into numeric functions. A named result used for feedback publishes its latest value only when sampled. The [driven loop](../src/simulation/temperature.rs) resolves ramp versus prepared function at segment entry. The ramp instantiation inlines the two endpoint branches and direct interpolation from an absolute step offset. The expression instantiation calls the bound function before a step. Both share the existing Verlet implementation. It combines feedback and output dependencies on each force evaluation. No parser, symbol lookup or statement interpreter enters that loop. Constant targets use the original specialized loop without a per-step check for a temperature program.
 
@@ -33,11 +48,15 @@ The [target compiler](../src/protocol/expr/target.rs) binds dynamic target arith
 
 Static groups save IDs. Dynamic predicates memoize masks by trajectory, population revision and relevant state changes. A version for published results covers updates at the same physical time. The key for live resolvers also includes the applied target and which observables are available. A feedback callback can require less than a simultaneous output. Mass moments have a separate cache, since even an unchanged population can move. A live region supplies geometry only to a consumer. Placement holds the resolved solid and exclusion masks across attempts for one event. Group tasks work on disjoint row ranges. Selected expressions borrow the membership mask first. Count, kinetic energy and temperature use group methods directly. Only an evaluated field needing interactions requests an isolated sample. The command can reuse this sample for further fields, and a short-circuited branch cannot trigger a sample or an empty-group error. Isolated evaluations use the spare state without committing its list or counters.
 
-Each composite live geometry [reuses two operand slots](../src/spatial/region/operands.rs) while branches move to the next revision. The last reader of a slot releases its children before returning the slot for reuse. A Rust reader retaining a historical snapshot keeps its original value. The [enclosure solver](../src/spatial/region/enclosure.rs) streams clipped convex pieces through reusable plane buffers. It projects two coordinates out at a time for a conservative Cartesian sampling box. For fully periodic Boolean expressions a uniform draw in the primary lattice cell suffices.
+Each composite live geometry [reuses two operand slots](../src/spatial/region/operands.rs) while branches move to the next revision. The last reader of a slot releases its children before returning the slot for reuse. A Rust reader retaining a historical snapshot keeps its original value. The [enclosure solver](../src/spatial/region/enclosure.rs) streams clipped convex pieces through reusable plane buffers. For each Cartesian axis it eliminates the other two coordinates to obtain a conservative sampling interval. For fully periodic Boolean expressions a uniform draw in the primary lattice cell suffices.
+
+The [shared projection routine](../src/exact/clipping.rs) keeps the input plane equations. It carries a signed residual and an error bound through each elimination. When cancellation, overflow or underflow makes a sign or quotient unreliable, it reconstructs the expression from the original values in fixed-width integer bins. A nearly parallel pair can also be discarded if it provably accepts the entire interval found from the other faces. Otherwise the solver retries without that shortcut. Only the resulting enclosure expands outwards. A CPU operand stores that result with its immutable snapshot. Recycling the slot clears the cached result.
 
 The [region predicates](../src/spatial/region.rs) first classify points in binary64, eight at a time on AVX-512. Recheck uncertain lanes using [signed products](../src/exact/regions.rs) on the stack. For ellipsoids clear the denominators by multiplying by the product of the three semiaxes. For a frustum with axis u and point offset d, test both end planes, then compare |u|² |u × d|² with the square of the radius interpolant multiplied by |u|⁴. Both sides are sums of squared cubic forms. This retains closed rims and excludes points just outside even when an intermediate quotient rounds onto the boundary.
 
 Each prism stores two projection bounds derived from the residual of its computed inverse times the edge matrix. The bound for repeated images includes the rounding of a translation near the origin of the solid. When an estimated coordinate approaches 0 or 1, the exact test compares all three signed determinant numerators to zero and the signed volume using the original points, edges and shifts. The bounds only select which points need replay.
+
+For periodic image candidates, compute the displacement to a box center as (lower corner − query) + half width. This keeps the common translation out of the midpoint rounding error. Use the sign of the addition residual when rounding derived primitive boxes outwards. Scalar queries, vector packets and placement multiplicities all use these conservative boxes. A candidate still has to satisfy the original closed predicates.
 
 Repeated solids carry the original coordinates and integer lattice shifts through Boolean operations. Error bounds include rounding of the translation. A point close to a face is classified with those original terms, even when adding a cell length rounds it exactly onto the face. The [closest-image search](../src/spatial/periodic.rs) also checks ambiguous half-period choices and ties in skew cells before rounding the displacement. Near a distance threshold, `within` includes exact equality and `avoid` rejects only strictly closer contacts. An exact overlap always precludes placement.
 
@@ -227,6 +246,187 @@ A drive samples the starting state once per step and holds the prescription fixe
 
 Floating-point state and force arithmetic use binary64. Boundary predicates also use exact integers. Portable code needs no architecture-specific features. On x86-64 the AVX-512 capability checks F, DQ and VL, AVX2, FMA, POPCNT and OS vector-state support using Rust runtime detection. Only functions with local target features execute the specialized instructions. The gather helper relies on the list builder, worker remapping and NEP permutation preserving valid indices into a nonempty array. Other vector accesses use checked slice bounds, exact lane masks and padded bin arrays. The AVX-512 integration passes process eight xyz triples at a time, with the scalar Verlet kernel covering partial groups. Squared displacement is summed per atom in xyz order in both backends. The vector exponential uses split ln 2 reduction. Cutoff and exponential coefficients are computed at compile time by interpolation at Chebyshev roots. See [validation](VALIDATION.md) for measured errors.
 
-Setup accepts 1–1024 workers subject to available OS resources. The absolute determinant must exceed 10⁻¹² times the product of lattice-vector lengths. The conservative image bound is 2²⁷ packed candidates, and the maximum buffered fractional radius is 10⁵ along any axis. Coordinates beyond 4.5 × 10¹⁵ cell lengths are rejected. Floating-point resolution degrades much earlier for enormous translations, tiny cell heights and extreme parameter scales. Size memory for the actual environment, especially highly replicated cells. No constraints, changing cells, tail corrections, checkpoint format or GPU backend are implemented.
+CPU setup accepts 1–1024 workers subject to available OS resources. The absolute determinant must exceed 10⁻¹² times the product of lattice-vector lengths. The conservative image bound is 2²⁷ packed candidates, and the maximum buffered fractional radius is 10⁵ along any axis. Coordinates beyond 4.5 × 10¹⁵ cell lengths are rejected. Floating-point resolution degrades much earlier for enormous translations, tiny cell heights and extreme parameter scales. Size memory for the actual environment, especially highly replicated cells. Constraints, changing cells, tail corrections and checkpoint files are outside the current model.
 
 To add a pair interaction, implement its scalar law, exceptional radial derivative, zero-strength test and vector values. A many-body model supplies its range, preparation and force kernels. A thermostat supplies control hooks and its kinetic requirements. New integrator or device programs can implement the segment interface and own different resident storage. The existing programs share physical parameters and scheduling semantics while specializing layout and traversal.
+
+## CUDA execution
+
+The [device builder](../src/cuda/program.rs) prepares a `Resident` for
+the lifetime of one trajectory. Each selected GPU has a stream, a loaded
+module, a contiguous range of central atoms and local force workspace.
+The first visible ordinal in the selection owns the global atom arrays,
+Verlet reference, bath, event streams, clock, counters, observations,
+selections and measurement histories. The [view tables](../src/cuda/storage.rs)
+contain device addresses and scalar dimensions. The driver checks
+available memory on each allocation. New storage invalidates affected
+graphs before their addresses can be used again.
+
+The input transfer supplies source rows and model parameters.
+[Initialization](../src/cuda/dynamics.rs) expands the lattice and
+atom rows, assigns replica IDs, preserves supplied velocities or draws
+from the shared ID-keyed Maxwell stream, and prepares kick factors.
+Device kernels normalize the model, build the list, evaluate forces
+and configure the thermostat. A check uses the same numerical setup.
+
+### Dependencies within a step
+
+1. The primary stream resolves a ramp or prepared expression from the
+   completed state. It applies the first NHC half-step when needed.
+   The drift checks displacements and sets a device rebuild flag.
+2. Each rank builds or reuses its directed rows. A warp scans neighbors
+   of a central atom, keeping ordered image shifts. On longer searches
+   an initial pass screens diagonal and tilted rows. A tilted row
+   can use one candidate per pair if each reciprocal slab, including
+   its floating-point error bound, spans less than one lattice period.
+   Its only possible integer is the nearest integer to the slab center.
+   A separate Cartesian comparison tests the actual species cutoff.
+   With distant shifts that comparison can certify list membership even
+   when a force still needs the exact displacement. A wide slab, large
+   translation or uncertain cutoff sends the entire row back through
+   the general image search. All ranks read the same positions and
+   rebuild decision.
+3. [Pair forces](../src/cuda/force.rs) have one owner per center and
+   canonical energy and virial contributions. The [NEP fit](../src/cuda/fit.rs)
+   selects projection widths, harmonic and adjoint variants and
+   workspace dimensions from the file. The [NEP passes](../src/cuda/nep.rs)
+   resolve geometry, project directed bonds, accumulate harmonics and
+   invariants, evaluate neurons and differentiate each site energy. At
+   rebuild, a rank reserves warp-aligned spans from its scratch arrays.
+   When most nonempty rows fit a warp, a permutation groups four
+   neighbors from each of eight spans. Angular values stay compact
+   and each contraction keeps its summation order. A reverse lookup
+   on rebuild gives the partner derivative for each directed image.
+4. The primary waits for all ranks, combines status and assembles the
+   NEP force by gathering the two directed derivatives. It applies the
+   final velocity kick, reduces requested observables and finishes the
+   thermostat. Global SVR draws use the absolute step. Unsampled NVE
+   can defer the kinetic reduction until a caller or controller needs it.
+
+For the angular moments, each thread follows one harmonic component
+through a row of neighbors and accumulates up to two angular channels.
+An odd final channel uses only the first accumulator. The radial part
+of the same launch uses one warp per radial channel. The derivative
+of the site network with respect to each input is independent. A flat
+grid of 128-thread blocks packs successive centers, so a partially
+occupied block at a row boundary can also work on the next center.
+Dividing the linear index by the input width recovers the local row.
+The remainder names the descriptor. This changes neither the neuron
+order in a contraction nor the summation order along a neighbor row.
+
+With one GPU, the execution plan caches [CUDA graphs](../src/cuda/driver/replay.rs)
+for the required reduction levels. Longer homogeneous pair segments
+can replay eight steps per graph. With multiple GPUs, stream events
+order the same work across contexts. Each secondary accesses the
+primary's state directly, and the primary reads each secondary's status,
+image and derivative arrays through peer mappings. Setup and changes of
+storage check both directions of these links. No host buffers carry
+inter-device contributions. The [hardware gate](CUDA.md#release-verification)
+requires a separate run on a peer-connected host for multi-GPU evidence.
+
+### Completing work and growing buffers
+
+A capacity shortfall latches the required size before a force pass can
+consume an incomplete list. Remaining queued steps see the interruption.
+At a completion boundary the host grows the affected buffers and
+resumes the interrupted force calculation with its original reduction
+level. The drift, callback and scheduled samples each occur once.
+A numerical error latches a failure instead. Completion also checks
+driver errors on each participating stream.
+
+### Pair storage and accumulation
+
+The [drift test](../src/cuda/geometry.rs) checks the finite displacement
+before comparing with the half skin. At zero skin it compares the
+coordinates directly. This handles a nonzero component whose square
+rounds to zero, and treats both signed zeros as the same coordinate.
+
+The [displacement calculation](../src/cuda/geometry.rs) also checks
+the accuracy of a short bond formed by cancellation across cell
+boundaries. It compares binary64 magnitudes to guard the exponent
+range, and uses FastTwoSum with the larger term first to recover
+each addition's rounding residual. In a diagonal cell, a shift by
+one period multiplies each nonzero component of the lattice by
+exactly +1 or −1. There is no product residual on these axes, and
+an unshifted axis needs just one subtraction. More general shifts
+retain the product residuals. The same guard sends wide exponent
+ranges to the exact device calculation.
+
+On a buffered rank large enough for the force screen, a local pair can
+share a force calculation. Each row keeps the full ordered neighborhood.
+For an edge from a lower atom index to a higher one in the same range,
+the lower index owns both contributions. A binary search matches the
+reverse atom and opposite lattice image. The owner writes one force to
+its own slot and the opposite force to the reverse slot. Self images
+have no net force. Across rank boundaries each GPU computes its own
+directed contribution. No force atomics or remote writes are needed.
+
+The next kernel on the same stream sums each row in the original lane
+and neighbor order. A nonfinite marker for an uncertain edge sends
+both affected rows to the full calculation. Steps that request energy
+or virial use the full law directly and count each pair once. Small
+ranks, isolated selections and zero-skin lists keep the directed
+calculation without a reverse table.
+
+Each shared slot holds three binary64 components and a reverse index,
+32 additional bytes per directed edge of capacity. The current and
+trial states own their tables independently. When storage is reused,
+the logical extent may change without replacing the allocation. When
+an edge buffer is replaced, the rank retires its reverse table and
+checks the full new capacity before publishing the replacement view.
+Rebuilds invalidate the previous reverse indices. Requests for energy
+or virial every step through the API avoid the table entirely.
+See the [storage regression](CUDA.md#checking-storage-across-edits) for a check across list growth and rejected edits.
+
+### Measurements, feedback and population changes
+
+The [device expression compiler](../src/protocol/expr/device.rs) and
+[query builder](../src/cuda/program/query.rs) bind registers, guards,
+group masks and region parameters. A [sampling queue](../src/cuda/program/samples.rs)
+submits due computations in statement order and publishes the results in
+device memory. The host resolves control decisions and destinations.
+An isolated selection filters the parent's complete rows into its own
+compact index space on the primary GPU. It uses the original cell and
+normal force evaluator. [Analysis kernels](../src/cuda/analysis.rs)
+retain the origin cohort, shear history and RDF accumulator. Shell
+ties take a separate exact pass.
+
+[Edits](../src/cuda/program/edit.rs) use a second resident state.
+A device plan computes survivor counts and the new active search range.
+Placement resolves geometry and contacts on the primary. A program
+containing only spheres, blocks and their Boolean or periodic
+combinations uses kernels without the larger exact arithmetic arrays
+needed for other solids. This check covers live parameter dependencies.
+A [region setup](../src/cuda/region.rs) resolves live operands in
+order. When a repeated composite or a placement needs a projection,
+one lane collects the planes of each piece. Three groups of eight
+lanes then [project the coordinates](../src/cuda/region/enclosure/rows.rs)
+in disjoint workspaces. Within each group, votes pack the signs into
+32-bit masks. The lanes share the Cartesian products of opposite signs
+and handle parallel rows once. Both elimination rounds stream blocks
+of rows. At the second round's work limit, one lane repeats the
+projection in input order on the GPU. This preserves the order of
+a contradiction and a resource error. The shape tree bounds the number
+of constraints. Other requests use one lane
+and need no elimination workspace. A fixed, unguarded program reuses
+a successfully resolved range, including the proposal volumes.
+
+In [rejection sampling](../src/cuda/placement.rs) one thread draws
+proposals in event order. Up to eight warps check distances and vote
+on each proposal before a new point can be drawn. Direct API draws
+reuse resolved geometry until the step, edits or published values
+change. A failed draw invalidates that cache. The point and status
+travel back together in one read.
+
+The host needs dimensions and status for storage
+management. Only acceptance publishes the candidate rows, forces,
+thermostat and ID cursor. The old buffers are available for the next
+trial. Calls that ask for a frame, a reading, output columns or an
+acceptance callback make the corresponding data visible to the caller.
+An explicit frame at a new step can reuse host storage and metadata
+from the previous frame. Only positions, velocities and forces need
+to cross again. A candidate invalidates its snapshot and metadata,
+even for edits that leave the population size unchanged. The
+[refresh](../src/cuda/program.rs) publishes a snapshot only
+after all requested transfers succeed.
+See [API boundaries](CUDA.md#host-and-device-boundaries).

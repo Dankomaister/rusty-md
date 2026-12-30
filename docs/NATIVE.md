@@ -1,4 +1,69 @@
-# CPU execution audit for design 0.8
+# Native execution audit
+
+## Design 0.9
+
+The [coverage table](COVERAGE.md#operation-inventory) maps each operation
+to its Portable, AVX-512 and CUDA implementations. The
+[device program](ARCHITECTURE.md) uses primary-resident trajectory state
+and partitions force environments by central atom. When an additional
+GPU participates, peer reads supply the full environment and an ordered
+join precedes the global reduction. Only one physical GPU was available
+for this audit. The [release verification commands](CUDA.md#release-verification)
+check the PTX in the binaries and use CUPTI to identify launched kernels,
+memory copies and synchronization points on the selected ordinals.
+
+The [review regressions](VALIDATION.md#design-09) cover both CPU paths
+and the CUDA gate.
+
+### Auditing the released trajectory
+
+Use the [public comparison drivers](CUDA.md#interleaved-trajectory-measurements)
+to measure completed steps and whole scripts. Record device activity on
+a separate run of the same input with the same observation schedule.
+A launch count identifies execution. The independent physical checks
+in [validation](VALIDATION.md#design-09) determine whether its answer
+is accurate.
+
+The CUDA build embeds PTX in the CLI, benchmark, library clients and
+test programs. The [package workflow](CUDA.md) can also include a
+native image for a specific architecture. Check the installed programs,
+the image observed at module load and the commands that ran on it.
+Two builds with equal SASS can still use different grids or launch
+sequences. Use the [counter reader](CUDA.md#hardware-counters-on-a-single-gpu)
+to inspect the work submitted to the GPU.
+
+An uninterrupted unsampled advance keeps positions, velocities, forces,
+neighbor lists, thermostat state and numerical feedback on the GPU.
+Setup copies the initial inputs. A completion status, an edit decision
+or a requested measurement can cross a run boundary. A frame callback
+requests positions, velocities and forces. The cached host copy becomes
+stale on advance or commit. To isolate the cost of readback, compare
+[frame and sample callbacks](CUDA.md#frame-and-sample-callbacks) at
+the same cadence.
+
+The stream-partition tests split one GPU into several row ranges.
+They exercise ownership, including ranges with no centers. Only the
+[physical peer checks](CUDA.md#physical-peer-tests) can establish device-to-device
+visibility, link traffic and speedup for a second GPU.
+
+### CPU changes in design 0.9
+
+The [group reduction](../src/spatial/group.rs) finds the lowest
+selected signed ID before unwrapping. Portable scans packed membership
+bytes for sparse groups. For denser groups it starts with the smaller
+ID at the ends of the selected span, then checks the interior. Input
+order can be arbitrary. The [AVX-512 path](../src/spatial/wide.rs)
+reduces masked packets of eight signed IDs and searches for the winning
+member. It reapplies the mask when locating the winner because the
+maximum signed ID is both a valid atom ID and the neutral minimum
+operand. Both paths include the tail.
+
+The [clipping arithmetic](../src/exact/clipping.rs) keeps the
+outward-rounded intervals and the original elimination order. On
+x86-64, runtime FMA detection selects an inlined implementation of
+the product residual. Other hosts retain the portable `mul_add` path.
+
+## CPU execution for design 0.8
 
 The CLI requires a backend. The Rust API and the compiler enter the same [simulation builder](../src/simulation.rs). It checks the ISA once, prepares a specialized force evaluator and creates one team, including the caller. A checked capability also travels with the resident state for operations outside the loop. The AVX-512 build requires F, DQ, VL, FMA, POPCNT, AVX2 and OS support. No global target flags are needed. A missing capability is an error.
 

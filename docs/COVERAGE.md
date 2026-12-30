@@ -1,4 +1,10 @@
-# Native execution for design 0.9
+# Design 0.9 execution and evidence
+
+Use the [CUDA setup and verification guide](CUDA.md) to build the device
+program and exercise the [public fixtures](../tests/fixtures/README.md).
+The [numerical checks](VALIDATION.md#design-09) use the same tolerances
+on all three backends. The [architecture](ARCHITECTURE.md) explains
+how the CPU and GPU programs implement the same physics.
 
 ## Entry points
 
@@ -73,3 +79,33 @@ results. The timing column names the separate measurement drivers.
 | Viscosity | Shear and trapezoids | Vector shear | `measure` · Membership reset, correlation and integral | analysis, groups, check_observations | observable_bench |
 | Output, event ordering and callbacks | Scheduled boundary | Same | `pack_rows`, `scalar`, `sampling_status` · Evaluate and compact requested records | cli, protocol, device | rdf_protocol, trajectory_comparison |
 | One trajectory across devices | Worker team | Worker team | `join` · Peer exchange, global results, no host staging | Requires multiple GPUs | Requires multiple GPUs |
+
+## Explicit frame readbacks
+
+The sample and frame variants of [the same client](../tools/frame_bench.rs)
+advance an identical trajectory. A sample requests the selected observables.
+A frame also requests positions, velocities and forces. Compare the copies
+and synchronization at a fixed sampling interval with the
+[CUDA tracing tools](CUDA.md). Include the final read and separate setup
+from the steady integration window.
+
+## Release checks on public fixtures
+
+On an AMD Ryzen 9 9955HX, the default CPU suite passed 377 tests in
+debug and release. Each CPU profiling configuration passed 378. On one
+RTX 4070 Laptop GPU (sm_89), the required CUDA suite passed 386 tests.
+The PTX and native builds each recorded 27,487 launches across 69 of
+the 70 production kernels. The native run disabled PTX JIT.
+
+The [independent integrations](VALIDATION.md#independent-integration-from-step-zero)
+covered 17 systems with two skins and two output schedules each. Across
+portable CPU, AVX-512, CUDA PTX and native CUDA, the largest absolute
+difference in kinetic energy after 100 fs was about 6.82 × 10⁻¹³ eV.
+The limit was 10⁻¹⁰ eV.
+
+## Physical device coverage
+
+The single-GPU suite checks all production entries except the peer join.
+A second physical GPU with reciprocal peer access is required to verify
+inter-device traffic, synchronization, error propagation and scaling.
+See the [physical peer tests](CUDA.md#physical-peer-tests).
