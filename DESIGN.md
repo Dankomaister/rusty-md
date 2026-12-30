@@ -1,6 +1,6 @@
 # rusty-md design philosophy
 
-**Document version 0.8**
+**Document version 0.9**
 
 rusty-md is a high-performance molecular dynamics (MD) code written in Rust for systems of **a few hundred to a few thousand atoms**. The goal is to minimize time to solution for a single trajectory, targeting **microseconds of simulated time per wall-clock day (µs/day)**.
 
@@ -89,7 +89,7 @@ Compute quantities only when required. An NVE run sampling energy every 100 step
 
 Physical models define equations, dependencies, and state transitions. Each backend chooses layouts, traversal, and scheduling. Allow compatible operations to share a pass over the atoms without forcing intermediate arrays or synchronization at module boundaries.
 
-Keep simulation state resident on the backend. Reuse worker-local scratch space so ordinary timesteps require no heap allocation. Neighbor-list rebuilds may grow storage as needed.
+Keep simulation state resident on the backend. Reuse CPU worker scratch space and GPU work buffers so ordinary timesteps require no allocation. Neighbor-list rebuilds may grow storage as needed.
 
 Splitting an unchanged run into segments must preserve the dynamics, thermostat state, random streams, observation schedule, and neighbor-list displacement history.
 
@@ -109,20 +109,19 @@ Keep IDs stable across run segments, internal reordering, and changes in atom co
 
 ## Execution backends
 
-All backends must implement the same physics for a given protocol. Reject unsupported combinations of potential, integrator, and ensemble at setup.
+All backends must preserve the physics, command order, requested observables, and accuracy requirements of a given protocol. Reject unsupported combinations of potential, integrator, and ensemble at setup.
 
 - **Portable CPU** runs across architectures without requiring a specific SIMD instruction set.
 - **AVX-512** targets the AVX-512 subsets of the AMD Zen 5 (`znver5`) ISA profile. Isolate specialized instructions from portable code and verify CPU and operating system support at setup.
+- **NVIDIA CUDA** keeps numerical state in NVIDIA GPU memory and runs all numerical work on NVIDIA GPUs.
 
-Keep the physical specification independent of CPU execution choices so future backends can use NVIDIA CUDA or AMD ROCm.
+The same GPU execution requirements apply to future backends such as **AMD ROCm**.
 
 ### Feature parity and native execution
 
 **Every simulation feature must be implemented for every supported backend.** This includes potentials, integrators, ensembles, thermostats, neighbor lists, scientific computations and analyses, atom groups, selections, spatial regions, particle modifications, and any other simulation-related functionality.
 
-Each backend must execute these operations natively, exploiting its hardware capabilities and preferred data layouts, parallelization strategies, and instruction sets. Keep simulation data resident on the selected backend and avoid unnecessary data transfers and synchronization.
-
-For example, radial distribution function (RDF) computation must have a native implementation for Portable CPU, AVX-512, and any future CUDA or ROCm backend. An AVX-512 implementation must exploit SIMD where beneficial, and a GPU implementation must perform the computation on the GPU.
+Implement these operations natively on the selected backend. For example, radial distribution function (RDF) computation must exploit SIMD where beneficial on AVX-512 and run entirely on the GPU with CUDA.
 
 Share algorithms, mathematical expressions, and implementation code across backends wherever appropriate through generics, macros, and other specialization mechanisms. Never silently fall back to another backend or route performance-sensitive operations through a generic CPU implementation.
 
@@ -130,11 +129,25 @@ Backend-independent functionality, such as input parsing, protocol compilation, 
 
 Consider a simulation feature complete only when it has been implemented, validated, and performance-tested on every supported backend. Apply the same requirement to existing features when introducing a new backend.
 
-### One persistent worker team per CPU simulation
+### Parallel execution
 
-Create one fixed team at setup and reuse it across all timesteps and run segments. Every threaded phase shares this team. Never spawn threads in the hot loop or create separate pools per phase.
+**Use one execution path per backend, independent of CPU worker count or GPU count.** Vary the distribution of work by phase. Exploit parallelism across atoms and within each atomic environment. For small systems, NEP can expose additional parallelism across neighbors, descriptor channels, and hidden neurons.
 
-Vary work assignments and active participation as costs change. Run a phase serially when that is faster. Exploit parallelism across atoms and within each environment. For small systems, NEP can expose additional parallelism across neighbors, descriptor channels, and hidden neurons.
+Each CPU simulation creates one fixed worker team at setup and reuses it across all timesteps and run segments. Every threaded phase shares this team. Never spawn threads in the hot loop or create separate pools per phase. Vary active participation and run a phase serially when that is faster.
+
+When several GPUs advance one trajectory, exchange data directly between GPUs without staging it in host memory. Preserve atom IDs and count every physical contribution exactly once as work moves between devices.
+
+### GPU execution starts at setup
+
+**The GPUs perform all numerical work from initialization through final analysis.** The host handles input parsing, protocol compilation, high-level control, and I/O.
+
+- At setup, generate velocities when requested, build the initial neighbor list, and evaluate the initial forces on the GPU.
+- Run the entire MD hot loop on the GPU, including integration, force evaluation, thermostat updates, random draws, and reductions. Decide when to rebuild the neighbor list and perform the rebuild on the GPU.
+- Compute observables, evaluate expressions that depend on simulation state, and perform particle modifications on the GPU. For example, the GPU can compute the Fe cluster’s center of mass and radius of gyration and sample a position in the resulting insertion sphere without a host round trip.
+
+Retain device resources and compatible state across run segments, ensemble changes, and particle edits. Limit host transfers to inputs, essential control information, and requested results. Minimize kernel launch overhead and avoid host synchronization on ordinary timesteps. Allow asynchronous execution while preserving the order in which script commands observe and modify state.
+
+Check device capabilities, available memory, and required peer connectivity at setup and whenever requirements change, including when atom or neighbor storage grows. If a requirement cannot be met, stop with a clear diagnostic. Never fall back to CPU computation or host storage for working data.
 
 ## Physical conventions
 
@@ -142,7 +155,7 @@ Vary work assignments and active participation as costs change. Run a phase seri
 
 Use Å, fs, amu, eV, and K. Use the same degrees of freedom for temperature and thermostatting. For unconstrained dynamics, this gives 3N degrees of freedom for N active atoms. Sample kinetic quantities after the full integration step, including any thermostat scaling.
 
-Tie random draws to the simulation events that use them. For global stochastic velocity rescaling (SVR), assign draws by seed and absolute MD step. Worker count, worker scheduling, and output frequency must leave the draw sequence unchanged.
+Tie random draws to the seed and simulation event. Use stable atom IDs for per-atom draws and the absolute MD step for global stochastic velocity rescaling (SVR). Changing the worker count, GPU count, work distribution, or output frequency must leave the draws for a given event unchanged.
 
 ### Interatomic potentials
 
@@ -162,9 +175,9 @@ Check energies, forces, and virials against independent double-precision referen
 
 Away from cutoff discontinuities, check forces by finite differences of energy. Check the total configurational virial (eV) by deforming cell and positions together. For `r′ = (I + ε)r`, verify `W[a,b] = −∂U/∂ε[b,a]` at zero deformation.
 
-Compare short-time integration, NVE conservation, and NVT statistics across backends and worker counts. Account for energy jumps when pairs cross unshifted cutoffs. Long trajectories may diverge even when both implementations are correct.
+Compare short-time integration, NVE conservation, and NVT statistics across backends, CPU worker counts, and GPU counts. Apply the same documented tolerances across configurations. Account for energy jumps when pairs cross unshifted cutoffs. Long trajectories may diverge even when both implementations are correct.
 
-Test geometry and membership independently, including boundary points, overlapping regions, periodic crossings, particle edits, and split runs.
+Test geometry and membership independently, including boundary points, overlapping regions, periodic crossings, particle edits, and split runs. Verify that changing the distribution of work preserves atom identities and the random draws assigned to each event.
 
 Prefer safe Rust. Isolate `unsafe` operations behind narrow interfaces with documented safety invariants.
 
@@ -173,6 +186,8 @@ Prefer safe Rust. Isolate `unsafe` operations behind narrow interfaces with docu
 **Optimizations must generalize across supported potential parameterizations and system sizes.** Use hardware capabilities and workload properties such as neighbor populations and descriptor dimensions. Never hard-code execution paths, worker counts, or tuning tables for particular benchmark systems, atom counts, NEP models, or parameter combinations.
 
 Measure complete timesteps, including rebuilds, synchronization, and reductions. Report wall time per step, µs/day (1 fs timestep), and variability across repeated runs under matched settings and hardware budgets. Use kernel timings to locate bottlenecks.
+
+For GPU runs, also time complete scripted trajectories from setup through final output, including completion of asynchronous work. Report setup time separately. Track peak memory per GPU, host–device transfers, inter-GPU communication, and synchronization. Measure how a single trajectory scales as the GPU count changes.
 
 Check gains and regressions on systems and models held out from tuning. Vary size, composition, geometry, and NEP parameterization. When performance is equivalent, prefer the simpler design.
 
@@ -184,6 +199,7 @@ Check gains and regressions on systems and models held out from tuning. Vary siz
 | Regions and groups | LAMMPS documentation on [regions](https://docs.lammps.org/region.html), [groups](https://docs.lammps.org/group.html), [center of mass](https://docs.lammps.org/compute_com.html), and [radius of gyration](https://docs.lammps.org/compute_gyration.html). |
 | Rust specialization | The Rust Reference on [generics](https://doc.rust-lang.org/reference/items/generics.html) and [macros](https://doc.rust-lang.org/reference/macros.html), and the Rust Compiler Development Guide on [monomorphization](https://rustc-dev-guide.rust-lang.org/backend/monomorph.html). |
 | CPU features and safety | LLVM’s [Zen 5 feature set](https://llvm.org/doxygen/X86TargetParser_8cpp_source.html#l00242), Rust’s [code generation attributes](https://doc.rust-lang.org/reference/attributes/codegen.html), [runtime feature detection](https://doc.rust-lang.org/std/macro.is_x86_feature_detected.html), and [unsafe Rust](https://doc.rust-lang.org/book/ch20-01-unsafe-rust.html). |
+| GPU execution | NVIDIA [CUDA Best Practices Guide](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html) and AMD [HIP Performance Guidelines](https://rocm.docs.amd.com/projects/HIP/en/latest/how-to/performance_guidelines.html). |
 | Velocity Verlet | W. C. Swope et al., [J. Chem. Phys. **76**, 637–649 (1982)](https://doi.org/10.1063/1.442716), Appendix. |
 | Buffered neighbor lists and periodic images | L. Verlet, [Phys. Rev. **159**, 98–103 (1967)](https://doi.org/10.1103/PhysRev.159.98). LAMMPS documentation on [neighbor lists](https://docs.lammps.org/stable/Developer_par_neigh.html) and [periodic replicas](https://docs.lammps.org/stable/Developer_par_comm.html). |
 | Pair potential equations | LAMMPS documentation for [Lennard-Jones 12–6](https://docs.lammps.org/pair_lj.html) and [Morse](https://docs.lammps.org/pair_morse.html). |
