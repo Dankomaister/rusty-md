@@ -17,6 +17,7 @@ pub(crate) struct Snapshot {
 #[derive(Clone, Copy)]
 enum Launch {
     Scalar(usize, usize),
+    Peak(usize),
     Reduce(usize, u32),
     Moments(usize, u32),
     Isolate(usize, u32),
@@ -480,9 +481,17 @@ impl Prepared {
         unsafe {
             for op in &self.launches {
                 match *op {
+                    Launch::Peak(i) => r.code.peak(
+                        &r.stream,
+                        grid(1, crate::cuda::reduction::PEAK_THREADS),
+                        r.addr(),
+                        0,
+                        t,
+                        i,
+                    )?,
                     Launch::Scalar(start, end) => {
                         r.code
-                            .scalar(&r.stream, grid(1, 1), r.addr(), t, start, end)?
+                            .scalar(&r.stream, grid(1, 32), r.addr(), t, start, end)?
                     }
                     Launch::Reduce(slot, guard) => {
                         r.code

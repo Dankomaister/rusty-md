@@ -1,5 +1,9 @@
 # Native execution audit
 
+## Design 0.10
+
+See the [implementation notes](ARCHITECTURE.md#cuda-execution) and [release checks](RELEASE-0.4.0.md) for 0.4.0. CPU changes since 0.3.0 address correctness. Performance work in this release applies to CUDA.
+
 ## Design 0.9
 
 The [coverage table](COVERAGE.md#operation-inventory) maps each operation

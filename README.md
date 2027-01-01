@@ -2,7 +2,9 @@
 
 Run molecular dynamics for a single periodic system from a [script](docs/PROTOCOL.md) or the Rust API. Equilibrate under NVT, start NVE production in place, change the target temperature, schedule measurements, follow atom groups, or insert and remove atoms in moving regions. Each trajectory retains its force evaluator and CPU worker team or CUDA device resources across runs.
 
-Development version **0.3.0** targets a few hundred to a few thousand atoms. It supports Lennard-Jones, Morse, NEP4 and NEP4 with universal ZBL. The [design](DESIGN.md) and [implementation notes](docs/ARCHITECTURE.md) describe the specialized velocity Verlet integrators.
+**rusty-md 0.4.0** targets a few hundred to a few thousand atoms. It supports Lennard-Jones, Morse, NEP4 and NEP4 with universal ZBL. The [design](DESIGN.md) and [implementation notes](docs/ARCHITECTURE.md) describe the specialized velocity Verlet integrators.
+
+See the [0.4.0 release notes](docs/RELEASE-0.4.0.md) for CUDA settings, measured throughput, precision limits and correctness fixes. The design document has its own version, v0.10.
 
 ## Quick start
 
@@ -29,6 +31,15 @@ target/cuda/release/rusty-md --backend cuda --device 0 --check examples/fixed.rm
 target/cuda/release/rusty-md --backend cuda --device 0 examples/fixed.rmd
 tools/test_cuda.sh 0
 ```
+
+CUDA uses FP64 by default. To request mixed precision for eligible NEP4 models, run this example with the bundled synthetic model after the CUDA build.
+
+```sh
+tools/cuda-oxide.sh build --release --examples
+RMD_CUDA_PRECISION=mixed target/cuda/release/examples/nep --backend cuda --device 0
+```
+
+The precision setting applies to the CLI and the Rust API. Check new models at matched coordinates against FP64 before using mixed precision. See [model selection and limitations](docs/RELEASE-0.4.0.md#precision-and-limits).
 
 CUDA defaults to visible device 0. Use `--devices 0,1` for one trajectory distributed over two peer-connected GPUs. The CUDA CLI takes no `--workers` option. An unavailable backend, device or required peer link is an error. The [operation inventory](docs/COVERAGE.md) records the single-GPU evidence and outstanding multi-GPU checks.
 

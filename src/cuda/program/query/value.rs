@@ -69,7 +69,11 @@ impl Builder<'_> {
     pub fn emit(&mut self, mut o: Op) -> usize {
         let slot = self.ops.len();
         o.guard = self.guard;
-        if let Some(Launch::Scalar(_, end)) = self.launches.last_mut() {
+        // All forces are already resident even at the lowest observation
+        // level. Keep the guard and scope in the original instruction.
+        if o.code == FIELD && o.a == crate::protocol::expr::Field::MaxForce as usize {
+            self.launches.push(Launch::Peak(slot));
+        } else if let Some(Launch::Scalar(_, end)) = self.launches.last_mut() {
             *end += 1;
         } else {
             self.launches.push(Launch::Scalar(slot, slot + 1));
@@ -182,24 +186,40 @@ impl Prepared {
         Ok(read_at(&g.ranks[0].stream, &self.values, self.out, 1)?[0])
     }
     pub fn publish(&mut self, g: &Resident, p: &Publication) -> Result<()> {
-        self.launch(g)?;
-        self.commit(g, p)?;
+        self.error.zero_async(&g.ranks[0].stream)?;
+        self.commit(g, p, 0)?;
         self.check(g)
     }
-    pub(in crate::cuda::program) fn commit(&self, g: &Resident, p: &Publication) -> Result<()> {
+    pub(in crate::cuda::program) fn commit(
+        &self,
+        g: &Resident,
+        p: &Publication,
+        sample: u32,
+    ) -> Result<()> {
         let r = &g.ranks[0];
-        // SAFETY: One owner writes the destination. Input and output
-        // records remain pinned by this expression until stream completion.
+        // A scalar-only program can run in the publication warp. Programs
+        // with masks, reductions or isolation retain their ordered launches.
+        let (start, end) = if let [Launch::Scalar(start, end)] = self.launches[..] {
+            (start, end)
+        } else {
+            self.enqueue(g)?;
+            (0, 0)
+        };
+        // SAFETY: A nonempty range requires one complete warp. Only lane
+        // zero publishes. The expression pins both records until completion.
         unsafe {
             r.code.publish(
                 &r.stream,
-                grid(1, 1),
+                grid(1, if start < end { 32 } else { 1 }),
                 r.addr(),
                 self.address(),
                 self.out,
                 self.scope,
                 p.record.cu_deviceptr(),
                 p.values.cu_deviceptr(),
+                sample,
+                start,
+                end,
             )?;
         }
         Ok(())

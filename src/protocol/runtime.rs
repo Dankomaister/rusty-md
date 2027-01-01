@@ -641,6 +641,12 @@ fn write<'a>(
             let u = s
                 .potential
                 .ok_or_else(|| Error("missing potential energy".into()))?;
+            let total = u + s.kinetic;
+            // Validate the entire record before opening the destination.
+            // Even two finite energies can have an unrepresentable sum.
+            for value in [s.time, s.temperature, s.kinetic, u, total] {
+                Number::real(value)?;
+            }
             out = open()?;
             writeln!(
                 out,
@@ -651,7 +657,7 @@ fn write<'a>(
                 s.temperature,
                 s.kinetic,
                 u,
-                u + s.kinetic
+                total
             )?;
         }
         Format::Result(slot, name) => {

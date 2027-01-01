@@ -36,9 +36,11 @@ directory for each architecture. The build disables implicit FMA
 contraction to preserve the operation order of geometric predicates.
 Running Cargo alone with `--features cuda` bypasses device code generation.
 
+See the [0.4.0 release checks](RELEASE-0.4.0.md) for current validation and single-GPU measurements.
+
 ### Checking a second PTX target
 
-On the validation GPU with compute capability 8.9, the default
+In 0.3.0 on the validation GPU with compute capability 8.9, the default
 `sm_80` build and the `sm_89` build passed the same 166 selected
 tests. The `sm_90` library, `--check` and execution rejected this GPU
 before the protocol ran. All three builds contained the same 70 entry
@@ -87,6 +89,7 @@ The [packager](../tools/cuda_package.py) verifies the PTX in the release
 executables and library, then adds a cubin to a copy of the compiler's
 relocatable artifact before linking fresh executables and examples.
 It preserves the PTX, entry names, metadata and compilation flags.
+The assembler uses `--fmad=false` to match the compiler's `--no-fmad`.
 The pinned loader selects the cubin first. A binary for an incompatible
 device fails to load. Rebuild for the intended architecture or use the
 ordinary PTX build for a mixed device set. The optional library's
@@ -118,6 +121,18 @@ tools/cuda-oxide.sh build --release --examples
 "$bin/examples/feedback" --backend cuda --device 0
 ```
 
+The default is FP64. To try mixed precision for a CUDA NEP simulation,
+set `RMD_CUDA_PRECISION=mixed` before starting the process. This applies
+to the CLI and the Rust API. Pair forces stay in FP64. A model outside
+the [tested envelope](CUDA_V010.md#setup-policy-for-the-mixed-trials)
+uses the FP64 CUDA path. Check a new fit against independent energies,
+forces and virials at matched coordinates. To force the FP64 control,
+set `RMD_CUDA_PRECISION=fp64` or unset the variable.
+
+```bash
+RMD_CUDA_PRECISION=mixed "$bin/examples/nep" --backend cuda --device 0
+```
+
 In Rust use `Backend::cuda(&[0])?` or, for example, `Backend::cuda(&[0, 1])?`
 and one host worker. The [argon example](../examples/argon.rs) requests
 velocity generation in `SimulationSpec::start_with` and reads scalar
@@ -144,6 +159,10 @@ expressions and a ramp, then requests one MSD and one point.
   to also retrieve the final named results.
 * `advance` waits for completion and checks status without downloading
   particle state. `run_samples` requests each scheduled scalar sample.
+  At a period of one step on one device, it can read 16 records at
+  once and deliver the callbacks in order. A failure still delivers
+  all earlier completed records. If a callback panics, discard the
+  CUDA simulation.
   `run` requests the complete system and forces for each `Frame` callback.
   The acceptance closure passed to `trial` also asks for the trial frame.
   The device computes its forces and thermodynamics before the callback.
@@ -218,8 +237,9 @@ the source declarations and target, runs `--check` and a 200-step argon
 script, executes the library and integration suites and evaluates the
 independent image and histogram oracles. It also checks a
 [1,000-step feedback history](VALIDATION.md#checking-a-feedback-history)
-using saved particle states before and after each edit. The gate includes 18,000 exact
-arithmetic cases from Python integers (including 6,000 translated bonds),
+using saved particle states before and after each edit. The gate includes 30,000 exact
+arithmetic cases from Python integers (including 6,000 translated bonds
+and 6,000 force screens each in diagonal and tilted cells),
 chain reversal and the generated multiple-species cutoff tests. It requires
 Python 3.10+.
 The gate sets `RMD_CUDA_REQUIRED` to the entire supplied list. The Rust
@@ -363,6 +383,14 @@ compute-sanitizer --tool memcheck --padding 1048576 --leak-check full \
     --error-exitcode 7 "$test_program" --exact "$case_name" --test-threads=1
 ```
 
+For the release sanitizer suite, assemble the native package above, then run
+
+```bash
+tools/cuda-sanitize.sh 0 target/native89 target/sanitizer89
+```
+
+Choose a new log directory each time. This runs memcheck, initcheck, synccheck and racecheck. The packed NEP growth test covers repeated insertions into alternating buffers at unchanged row stride in both precision modes.
+
 ## Profiling release builds
 
 The `profile-workers` and `profile` features measure CPU work.
@@ -389,7 +417,7 @@ python3 -B tools/check_cuda_binary.py target/cuda/release/{rusty-md,rmd-bench} \
     --require initialize --require nep_assemble --require finish
 python3 -B tools/cuda_occupancy.py target/cuda/release/rmd-bench \
     target/occupancy.csv target/trace.csv --devices 0
-ptxas -arch=sm_89 -v -o target/rusty-md.cubin target/release-module.ptx
+ptxas -arch=sm_89 --fmad=false -v -o target/rusty-md.cubin target/release-module.ptx
 cuobjdump -sass target/rusty-md.cubin > target/rusty-md.sass
 for tool in memcheck initcheck synccheck racecheck; do
     compute-sanitizer --tool "$tool" --error-exitcode 7 target/cuda/release/rmd-bench \
@@ -468,6 +496,14 @@ finishes the interrupted step from the original drift, then submits
 the remaining steps. Counting each drift launch as an integration
 step would overstate the work completed.
 
+This applies to graphs that include a recurring computation, too.
+Check the published sample count and values against separate steps.
+One regression forces the fourth step of an eight-step recording
+to grow the list and checks all 97 RDF contributions. Another
+compares feedback across controller changes, edits and a failure.
+See [device tests](../tests/device.rs) and
+[protocol tests](../tests/protocol.rs).
+
 Run the standalone [capacity check](../tools/check_cuda_resize.py) from
 the repository root. It uses a new directory, the release benchmark
 and one physical device. No external models or inputs are needed.
@@ -481,6 +517,22 @@ python3 -B tools/cuda_trace.py "$scratch/check/batch.csv" --balanced \
     --stepwise "$scratch/check/batch-step.csv" --interval 0
 ```
 
+For a rebuild breakdown that also works with divergent trajectories,
+use the diagnostic's own activity. The capture wrapper saves the digests
+of both outputs together in `batch-step.csv.work`. The reader verifies
+the digests, requires one launch per completed step and accounts for any
+resumption. Use this mode to classify work. Synchronization after every
+step perturbs timings.
+
+```bash
+python3 -B tools/cuda_trace.py "$scratch/check/batch-step.csv" --balanced \
+    --steps 80 --warmup 0 --rebuilds "$scratch/check/batch.steps" --same-run
+```
+
+Only combine two traces when the simulation replays exactly within the
+same build and precision policy. Never use a different backend, release
+or policy to infer rebuild times.
+
 For another fixed-size `rmd-bench` command, first capture its unmodified
 CUPTI trace. Repeat the command with `RMD_REBUILD_STEPS` naming a new
 file and capture this second trace separately. Use one repetition.
@@ -493,7 +545,11 @@ durations.
 The [reader](../tools/cuda_resize.py) aligns each direct kick with the
 diagnostic rebuild and the absolute sample or run boundary. It checks
 allocated and released volumes, control uploads and downloads, including
-the extra bytes requested for a sample. It keeps all intervening launches
+the extra bytes requested for a sample. With every-step output it
+recognizes aligned blocks of 16 and checks the length of each interrupted
+read. An energy block takes 912 bytes and a tensor block takes 2,064,
+including the 16-byte status. A resumed step gets its own read.
+The reader keeps all intervening launches
 and the host allocation delay in the resized step's elapsed span.
 Ordinary and rebuild medians exclude such steps. Whole-process counts
 include every launch, copy, allocation and synchronization. Use
@@ -519,6 +575,10 @@ RMD_INPUTS=tests/fixtures/synthetic python3 -B tools/cuda_counters.py \
 The arguments after the directory are those of `rmd-bench`. Select
 one visible device, one host worker and one repetition. Use `--release`
 before the directory to point to a different CUDA release directory.
+Run with the kernel declarations from the same revision as the release.
+For a packaged release the tool also checks both binaries against the
+exact `rusty_md.cubin` beside the benchmark and records its SHA-256.
+Set `CUDA_DISABLE_PTX_JIT=1 CUDA_CACHE_DISABLE=1` to require native code.
 Each `--metrics` group must fit one hardware pass. Repeat the option
 for additional groups. Counter names and availability depend on the
 GPU and installed driver. A missing privilege or an incomplete pass
@@ -542,13 +602,14 @@ starts a fresh process for each group and for `--pc`. The
 [CUPTI host code](../tools/cuda_counters.cpp) runs at benchmark phase
 boundaries. Whole-window counters and PC sampling start after warmup.
 Per-launch profiling begins **before graph capture**, with kernel
-replay enabled. This includes warmup. A separate activity trace provides
-kernel names, grid sizes and phase boundaries. Each `nodes-*.csv`
-lists the phase, launch ordinal, grid, register count, kernel duration
-from the trace and the requested counters. This mapping requires a
-repeatable single-stream schedule with numeric CUPTI range labels.
-The reader checks the ordinal, block and warp counts at every launch.
-Grid dimensions alone cannot distinguish adjacent equal-sized launches.
+replay enabled. This includes warmup. Each pass records its own activity
+in `nodes-*.activity.csv`. The reader verifies each kernel name, phase,
+grid, register count and ordinal against a separate timed activity trace.
+It checks the block and warp counters against each pass's actual launches.
+CUPTI can omit timestamps during replay and insert `WaitNs` kernels on a
+private stream. The `activity_us` column in `nodes-*.csv` therefore comes
+from the timed activity trace. This mapping requires a repeatable
+single-stream schedule with numeric CUPTI range labels.
 
 Every process must match the control on all reported trajectory fields,
 including rebuilds, neighbor entries and final kinetic energy. The output
@@ -570,18 +631,21 @@ for definitions and interpretation.
 
 ## Interleaved trajectory measurements
 
-Use unprofiled release executables. Commit `627c93e` contains
-the initial CUDA implementation used as the control. Build it alongside
-the current release with the same toolchain and architecture. The two
-programs use the same commands, warmup boundaries and physical inputs.
+Use unprofiled release executables. The example compares public 0.3.0
+(`03e91cf`) with the current release using the same toolchain, architecture,
+commands, warmup boundaries and physical inputs. It uses FP64 by default.
+The earlier control `627c93e` in the historical CUDA study was a 0.2.1
+development build. For the native 0.4.0 mixed configuration and its
+separate fitted-model results, see the [release notes](RELEASE-0.4.0.md).
 Start at the repository root with the [toolchain](#toolchain) installed
 and the selected toolkit and architecture exported.
 
 ```bash
 set -euo pipefail
+unset RMD_CUDA_PRECISION
 cargo build --release --locked --offline
 tools/cuda-oxide.sh build --release
-INITIAL_REV=627c93ef4453abdd72db6af98a62ec1db88d62bf
+INITIAL_REV=03e91cfb1d9f50086dc25f19258e68d7fd224946
 mkdir target/cuda-control
 git archive "$INITIAL_REV" | tar -x -C target/cuda-control
 export INITIAL_TARGET="$PWD/target/cuda-control/target/cuda"

@@ -6,13 +6,13 @@ use super::{
     storage::*,
 };
 use crate::{
-    KB, MASS_VELOCITY_TO_EV,
+    KB, MASS_VELOCITY_TO_EV, Vec3,
     geometry::{add, dot, mul},
     positive,
     random::Stream,
     thermostat::{Chain, Control, Svr, cycles},
 };
-use cuda_device::warp;
+use cuda_device::{SharedArray, thread, warp};
 
 /// Positive IDs wrap at i64::MAX and skip every original ID, even after
 /// deletion. Only the single owner of a committed edit advances the cursor.
@@ -179,7 +179,14 @@ pub(super) fn configure(v: &View, mode: u32, t: f64, tau: f64, seed: u64) {
         v.fail(BAD_KINETIC);
         return;
     }
-    if mode != 0 && !coefficients(v, next, obs.kinetic, old.mode != mode || old.tau != tau) {
+    // The applied target can differ from the host prescription under a
+    // ramp or feedback. Cancel the drive on the host as usual, but keep
+    // the chain's original integration resolution at an unchanged target.
+    let reset = old.mode != mode || old.tau != tau;
+    if mode != 0
+        && (mode != 1 || reset || old.target != t)
+        && !coefficients(v, next, obs.kinetic, reset)
+    {
         return;
     }
     if mode == 1 {
@@ -206,6 +213,41 @@ pub(super) fn control(v: &View, driven: u32, query: u64, slot: usize) {
     }
     let mut bath = v.bath.get(0);
     let k = v.obs.get(0).kinetic;
+    if driven != 0 {
+        if bath.mode != 1 {
+            // SVR needs just the new prescription, with no pre-scale.
+            retarget(v, driven, query, slot, k, &mut bath);
+            if !v.failed() {
+                v.bath.set(0, bath);
+            }
+            return;
+        }
+        // Both lanes have read the input status before the leader can
+        // change it. Publish any failure or updated chain before either
+        // lane reads the new state. Only the leader commits the bath.
+        warp::sync_mask(3);
+        if warp::lane_id() == 0 {
+            retarget(v, driven, query, slot, k, &mut bath);
+        }
+        warp::sync_mask(3);
+        if v.failed() {
+            return;
+        }
+    }
+    let mut chain = v.chain.get(0);
+    bath.scale = chain.paired_step(k, None).0;
+    warp::sync_mask(3);
+    if warp::lane_id() == 0 {
+        if !positive(bath.scale) {
+            v.fail(BAD_SCALE);
+        }
+        v.chain.set(0, chain);
+        v.bath.set(0, bath);
+    }
+}
+
+#[inline(always)]
+fn retarget(v: &View, driven: u32, query: u64, slot: usize, k: f64, bath: &mut Bath) {
     let previous = bath.target;
     if driven == 2 {
         let t = super::query::table(query);
@@ -227,39 +269,51 @@ pub(super) fn control(v: &View, driven: u32, query: u64, slot: usize) {
             bath.end + (bath.start - bath.end) * (1. - t)
         };
     }
-    if bath.target != previous && !coefficients(v, bath, k, false) {
+    if bath.target != previous && !coefficients(v, *bath, k, false) {
         let mut status = v.status.get(0);
         status.error = v.flags.read(ERROR);
         v.status.set(0, status);
-        return;
     }
-    if bath.mode == 1 {
-        let mut chain = v.chain.get(0);
-        bath.scale = chain.half_step::<true>(k);
-        if !positive(bath.scale) {
-            v.fail(BAD_SCALE);
-        }
-        v.chain.set(0, chain);
-    }
-    v.bath.set(0, bath);
 }
 
-pub(super) fn drift(v: &View, mode: u32) {
-    let i = index();
-    if i >= v.n || v.failed() {
-        return;
+struct Particle {
+    velocity: Vec3,
+    kick: Vec3,
+    position: Vec3,
+    reference: Vec3,
+}
+
+#[inline(always)]
+fn particle(v: &View, i: usize) -> Particle {
+    Particle {
+        velocity: v.v.get(i),
+        kick: mul(v.f.get(i), v.atom.get(i).kick),
+        position: v.p.get(i),
+        reference: v.reference.get(i),
     }
-    let mut velocity = v.v.get(i);
-    if mode == 1 {
+}
+
+#[inline(always)]
+fn drift_at(v: &View, i: usize, atom: Particle, mode: u32, deferred: bool) {
+    let mut velocity = atom.velocity;
+    if deferred {
+        // Preserve the two separate roundings at an NHC boundary.
+        // SVR has only the post-scale from the preceding step.
+        let bath = v.bath.get(0);
+        velocity = mul(velocity, bath.scale);
+        if mode == 1 {
+            velocity = mul(velocity, bath.next_scale);
+        }
+    } else if mode == 1 {
         velocity = mul(velocity, v.bath.get(0).scale);
     }
-    velocity = add(velocity, mul(v.f.get(i), v.atom.get(i).kick));
-    let p = add(v.p.get(i), mul(velocity, v.dt));
+    velocity = add(velocity, atom.kick);
+    let p = add(atom.position, mul(velocity, v.dt));
     if !finite(p) || !finite(velocity) {
         v.fail(BAD_STEP);
         return;
     }
-    if moved(v, p, v.reference.get(i)) {
+    if moved(v, p, atom.reference) {
         let frac = fractional(&v.cell.get(0), p);
         if !finite(frac) || maxabs(frac) > 4.5e15 {
             v.fail(BAD_IMAGE);
@@ -270,13 +324,46 @@ pub(super) fn drift(v: &View, mode: u32) {
     v.v.set(i, velocity);
 }
 
+#[inline(always)]
+pub(super) fn drift(v: &View, mode: u32, deferred: bool) {
+    let i = index();
+    if i < v.n && !v.failed() {
+        drift_at(v, i, particle(v, i), mode, deferred);
+    }
+}
+
+/// One block at an internal graph boundary. Only the leading warp
+/// touches status, reductions and bath before the barrier. A failed
+/// kick or a capacity request must suppress every subsequent drift.
+#[inline(always)]
+pub(super) fn finish_drift<const MODE: u32, const REDUCE: bool>(v: &View) {
+    let t = index();
+    let i = t.wrapping_sub(32);
+    let atom = (i < v.n).then(|| particle(v, i));
+    if t < 32 {
+        finish::<REDUCE>(v, MODE, 0, 1, MODE != 0, false);
+    }
+    cuda_device::thread::sync_threads();
+    if let Some(atom) = atom
+        && !v.failed()
+    {
+        drift_at(v, i, atom, MODE, MODE != 0);
+    }
+}
+
 pub(super) fn kick(v: &View, kinetic: bool) {
     let i = index();
     if i >= v.n || v.failed() || v.flags.get(REQUIRED) != 0 {
         return;
     }
+    kick_at(v, i, v.f.get(i), kinetic);
+}
+
+/// Complete the second half-kick after the last force contribution.
+#[inline(always)]
+pub(super) fn kick_at(v: &View, i: usize, force: crate::Vec3, kinetic: bool) {
     let atom = v.atom.get(i);
-    let velocity = add(v.v.get(i), mul(v.f.get(i), atom.kick));
+    let velocity = add(v.v.get(i), mul(force, atom.kick));
     if !finite(velocity) {
         v.fail(BAD_STEP);
     }
@@ -284,6 +371,34 @@ pub(super) fn kick(v: &View, kinetic: bool) {
     if kinetic {
         v.kinetic.set(i, atom.mass * dot(velocity, velocity));
     }
+}
+
+/// Four independent FP64 sums per lane. Finish and refresh must use the
+/// same tree so requesting kinetic energy cannot change the next step.
+/// On a rebuild the same warp also counts directed list entries.
+#[inline(always)]
+fn kinetic_partials(v: &View, rebuild: bool, read: impl Fn(usize) -> f64) -> (f64, f64) {
+    let mut i = warp::lane_id() as usize;
+    let mut partial = [0.; 4];
+    let mut entries = 0.;
+    while i < v.n {
+        for j in 0..8 {
+            let atom = i + j * 32;
+            if atom < v.n {
+                partial[j % 4] += read(atom);
+            }
+        }
+        if rebuild {
+            for j in 0..8 {
+                if i + j * 32 < v.n {
+                    entries += v.degree.get(i + j * 32) as f64;
+                }
+            }
+        }
+        i += 256;
+    }
+    let [a, b, c, d] = partial;
+    (a + b + c + d, entries)
 }
 
 // A force-only NVE step publishes the clock and a missing kinetic value.
@@ -296,14 +411,11 @@ pub(super) fn refresh_kinetic(v: &View) {
     if !missing {
         return;
     }
-    let mut i = lane;
-    let mut k = 0.;
-    while i < v.n {
+    let (partial, _) = kinetic_partials(v, false, |i| {
         let velocity = v.v.get(i);
-        k += v.atom.get(i).mass * dot(velocity, velocity);
-        i += 32;
-    }
-    k = 0.5 * MASS_VELOCITY_TO_EV * sum(k);
+        v.atom.get(i).mass * dot(velocity, velocity)
+    });
+    let k = 0.5 * MASS_VELOCITY_TO_EV * sum(partial);
     if lane == 0 {
         let mut obs = v.obs.get(0);
         obs.kinetic = k;
@@ -312,61 +424,114 @@ pub(super) fn refresh_kinetic(v: &View) {
     }
 }
 
-#[inline(always)]
-pub(super) fn finish<const REDUCE: bool>(v: &View, mode: u32, need: u32, advance: u32) {
-    if v.failed() {
-        return;
+/// Warp zero owns the kinetic reduction and thermostat. On observable
+/// steps a second warp sums site energies. Four more warps join it for
+/// full output, dividing all ten fields into pairs.
+pub(super) fn finish_threads(need: u32) -> u32 {
+    match need {
+        0 | 1 => 32,
+        2 => 64,
+        _ => 6 * 32,
     }
+}
+
+/// Keep each lane's sequence and the final reduction tree identical
+/// to the single-warp path. The other warps can finish these sums
+/// while the leading warp advances the thermostat.
+#[inline(always)]
+fn observables(v: &View, need: u32, result: Array<f64>) {
     let lane = warp::lane_id() as usize;
-    let mut status = v.status.get(0);
-    status.error = v.flags.read(ERROR);
-    status.required = v.flags.get(REQUIRED);
-    let rebuild = v.flags.get(REBUILD) != 0;
-    // All lanes must finish reading the old status and rebuild flag
-    // before lane zero publishes a failure or clears the rebuild flag.
-    warp::sync_mask(u32::MAX);
-    if status.required != 0 || status.error != 0 {
-        if lane == 0 {
-            v.status.set(0, status);
+    let mut i = lane;
+    if need == 2 {
+        let mut u = 0.;
+        while i < v.n {
+            for j in 0..8 {
+                if i + j * 32 < v.n {
+                    u += v.site.get(i + j * 32).energy;
+                }
+            }
+            i += 256;
+        }
+        let u = sum(u);
+        // The compiler can combine the energy and first virial loads
+        // into one 128-bit read even when the virial is unused. This
+        // is the only output warp, so initialize the entire record.
+        if lane < 10 {
+            result.set(lane, if lane == 0 { u } else { 0. });
         }
         return;
     }
-    let mut i = lane;
-    let mut k = 0.;
+    let start = 2 * (thread::threadIdx_x() as usize / 32 - 1);
+    let fields = v.site.fields();
+    let mut pair = [0.; 2];
+    let mut visit = |row: usize| {
+        let base = row * 10 + start;
+        pair[0] += fields.get(base);
+        pair[1] += fields.get(base + 1);
+    };
+    while i + 32 < v.n {
+        visit(i);
+        visit(i + 32);
+        i += 64;
+    }
+    if i < v.n {
+        visit(i);
+    }
+    for (j, value) in pair.into_iter().enumerate() {
+        let x = sum(value);
+        if lane == 0 {
+            result.set(start + j, x);
+        }
+    }
+}
+
+#[inline(always)]
+fn totals<const REDUCE: bool>(
+    v: &View,
+    need: u32,
+    rebuild: bool,
+) -> (f64, f64, f64, crate::Tensor) {
+    let mut i = warp::lane_id() as usize;
     let mut u = 0.;
     let mut virial = [[0.; 3]; 3];
-    let mut entries = 0.;
-    if REDUCE && !rebuild && need < 2 {
-        // Several independent loads per lane, with the original
-        // accumulation order. Leave full site rows in the general loop.
-        while i + 96 < v.n {
-            k += v.kinetic.get(i);
-            k += v.kinetic.get(i + 32);
-            k += v.kinetic.get(i + 64);
-            k += v.kinetic.get(i + 96);
-            i += 128;
-        }
-    }
-    while (REDUCE || rebuild) && i < v.n {
-        if REDUCE {
-            k += v.kinetic.get(i);
-        }
-        if rebuild {
+    let (partial, mut entries) = if REDUCE {
+        kinetic_partials(v, rebuild, |i| v.kinetic.get(i))
+    } else {
+        (0., 0.)
+    };
+    let mut visit = |i| {
+        if !REDUCE && rebuild {
             entries += v.degree.get(i) as f64;
         }
         if need >= 2 {
             let row = v.site.get(i);
             u += row.energy;
             if need >= 3 {
-                for (total, part) in virial.iter_mut().zip(row.virial) {
-                    *total = add(*total, part);
+                // Fixed indices keep the tensor in registers in NVPTX.
+                #[allow(clippy::needless_range_loop)]
+                for r in 0..3 {
+                    virial[r] = add(virial[r], row.virial[r]);
                 }
             }
         }
+    };
+    // Load four complete records per lane before the short tail. The
+    // extra independent loads hide latency when summing all nine virials.
+    // Keep each lane's addition order and the final warp tree unchanged.
+    if need >= 2 {
+        while i + 3 * 32 < v.n {
+            for block in 0..4 {
+                visit(i + block * 32);
+            }
+            i += 4 * 32;
+        }
+    }
+    while (need >= 2 || (!REDUCE && rebuild)) && i < v.n {
+        visit(i);
         i += 32;
     }
-    k = if REDUCE {
-        0.5 * MASS_VELOCITY_TO_EV * sum(k)
+    let k = if REDUCE {
+        0.5 * MASS_VELOCITY_TO_EV * sum(partial)
     } else {
         f64::NAN
     };
@@ -377,27 +542,112 @@ pub(super) fn finish<const REDUCE: bool>(v: &View, mode: u32, need: u32, advance
         u = sum(u);
     }
     if need >= 3 {
-        for row in &mut virial {
-            for x in row {
-                *x = sum(*x);
+        #[allow(clippy::needless_range_loop)]
+        for r in 0..3 {
+            for c in 0..3 {
+                virial[r][c] = sum(virial[r][c]);
             }
         }
     }
-    if lane != 0 {
+    (k, entries, u, virial)
+}
+
+#[inline(always)]
+pub(super) fn finish<const REDUCE: bool>(
+    v: &View,
+    mode: u32,
+    need: u32,
+    advance: u32,
+    defer: bool,
+    parallel: bool,
+) {
+    if v.failed() {
         return;
     }
-    let mut bath = v.bath.get(0);
+    let lane = warp::lane_id() as usize;
+    let t = if parallel {
+        thread::threadIdx_x() as usize
+    } else {
+        lane
+    };
+    let mut status = v.status.get(0);
+    status.error = v.flags.read(ERROR);
+    status.required = v.flags.get(REQUIRED);
+    let rebuild = v.flags.get(REBUILD) != 0;
+    // All lanes must finish reading the old status and rebuild flag
+    // before lane zero publishes a failure or clears the rebuild flag.
+    if parallel {
+        thread::sync_threads();
+    } else {
+        warp::sync_mask(u32::MAX);
+    }
+    if status.required != 0 || status.error != 0 {
+        if t == 0 {
+            v.status.set(0, status);
+        }
+        return;
+    }
+    static mut SITE: SharedArray<f64, 10> = SharedArray::UNINIT;
+    // SAFETY: Each field has one writing warp. A block barrier orders
+    // those writes before the leader reads exactly the requested fields.
+    let fields = Array::<f64>::at(unsafe { SharedArray::as_raw_mut_ptr(&raw mut SITE) } as u64);
+    let (mut k, entries, mut u, mut virial) = if parallel && t >= 32 {
+        observables(v, need, fields);
+        (0., 0., 0., [[0.; 3]; 3])
+    } else {
+        totals::<REDUCE>(v, if parallel { 0 } else { need }, rebuild)
+    };
+    // A deferred scale is consumed by the next drift in this graph.
+    // On a force-only interior step nothing reads the observation
+    // before the next finish. A capacity retry finishes that step
+    // separately, with publication enabled.
+    let publish = !defer || need != 0;
+    let paired = mode == 1 && advance != 0;
+    let mut bath = Bath::default();
+    if t == 0 || (t == 1 && paired) {
+        bath = v.bath.get(0);
+        if paired {
+            let kinetic = warp::shuffle_f64_sync(3, k, 0);
+            let mut chain = v.chain.get(0);
+            let (scale, last) = chain.paired_step(kinetic, None);
+            bath.scale = scale;
+            warp::sync_mask(3);
+            if lane == 0 && publish {
+                bath.energy = chain.bath_energy().unwrap_or(0.);
+            }
+            if defer {
+                // No intervening observation, edit or retargeting. The next
+                // half step uses the same post-scale kinetic energy control
+                // would read. Keep this step's scale for the drift.
+                let post = warp::shuffle_f64_sync(3, bath.scale, 0);
+                bath.next_scale = chain.paired_step(kinetic * post * post, Some(last)).0;
+                if lane == 0 && !positive(bath.next_scale) {
+                    v.fail(BAD_SCALE);
+                }
+            }
+            if lane == 0 {
+                v.chain.set(0, chain);
+            }
+        }
+    }
+    if parallel {
+        thread::sync_threads();
+    }
+    if t != 0 {
+        return;
+    }
+    if parallel {
+        u = fields.get(0);
+        if need >= 3 {
+            virial = std::array::from_fn(|r| std::array::from_fn(|c| fields.get(1 + 3 * r + c)));
+        }
+    }
     let step = status.step + advance as u64;
     if REDUCE && !k.is_finite() {
         status.error = BAD_KINETIC;
     }
     if advance != 0 && mode != 0 {
-        if mode == 1 {
-            let mut chain = v.chain.get(0);
-            bath.scale = chain.half_step::<true>(k);
-            bath.energy = chain.bath_energy().unwrap_or(0.);
-            v.chain.set(0, chain);
-        } else {
+        if mode != 1 {
             bath.scale = v.svr.get(0).after(k, step);
         }
         if !bath.scale.is_finite() || bath.scale == 0. {
@@ -421,20 +671,19 @@ pub(super) fn finish<const REDUCE: bool>(v: &View, mode: u32, need: u32, advance
             status.error = v.flags.read(ERROR);
         }
     }
-    let temperature = k / (1.5 * KB * v.n as f64);
-    if need != 0
-        && (!temperature.is_finite()
-            || !u.is_finite()
-            || !finite(virial[0])
-            || !finite(virial[1])
-            || !finite(virial[2])
-            || !bath.energy.is_finite())
-    {
-        status.error = BAD_SAMPLE;
-    }
-    v.obs.set(
-        0,
-        Observation {
+    if publish {
+        let temperature = k / (1.5 * KB * v.n as f64);
+        if need != 0
+            && (!temperature.is_finite()
+                || !u.is_finite()
+                || !finite(virial[0])
+                || !finite(virial[1])
+                || !finite(virial[2])
+                || !bath.energy.is_finite())
+        {
+            status.error = BAD_SAMPLE;
+        }
+        let sample = Observation {
             step,
             time: step as f64 * v.dt,
             kinetic: k,
@@ -443,8 +692,12 @@ pub(super) fn finish<const REDUCE: bool>(v: &View, mode: u32, need: u32, advance
             potential: u,
             virial,
             bath: bath.energy,
-        },
-    );
+        };
+        v.obs.set(0, sample);
+        if need != 0 && status.error == 0 && advance != 0 {
+            v.history.save(sample, need);
+        }
+    }
     let mut counts = v.counters.get(0);
     if rebuild {
         counts.builds += 1;

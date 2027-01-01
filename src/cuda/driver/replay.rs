@@ -1,6 +1,7 @@
-//! Capture one completely lowered integration step. All parameters are
-//! values or persistent table addresses. Graphs contain kernel nodes only,
-//! with no host nodes, captured copies or allocation nodes.
+//! Capture integration and sample operations at a fixed observation level.
+//! Graph parameters are values or persistent table addresses. Samples may
+//! clear device buffers on the same stream. No graph allocates, copies
+//! from or to the host, or invokes a host callback.
 use super::{CudaStream, IntoResult, Result, sys};
 use std::sync::Arc;
 
@@ -29,7 +30,7 @@ impl Drop for Recording<'_> {
 
 impl Replay {
     /// # Safety
-    /// Record only launches into this private stream. The caller must
+    /// Record only device operations on this private stream. The caller must
     /// retain all captured allocations until the last replay completes
     /// and retire the graph before changing any launch argument.
     pub(in crate::cuda) unsafe fn capture(

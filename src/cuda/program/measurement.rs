@@ -70,7 +70,7 @@ impl Measurement {
             trajectory: g.trajectory,
             kind,
             param,
-            record: Arc::new(allocation(s, 1)?),
+            record: Arc::new(allocation(s, if kind == RDF { 2 } else { 1 })?),
             error: allocation(s, 1)?,
             values: Arc::new(allocation(s, bins)?),
             origins: allocation(
@@ -182,15 +182,24 @@ impl Measurement {
         }
         if self.kind == RDF && !init {
             self.counts.zero_async(s)?;
-            // SAFETY: Both counting passes and the final reduction share
-            // the stream, the full bin allocation and the checked count.
+            // SAFETY: Counting, normalization and publication share the
+            // stream, two RDF records and the full bin allocation. After
+            // the rank join only the primary uses the slab scratch.
             unsafe {
-                r.code
-                    .histogram(s, grid(g.n * RDF_THREADS, 128), r.addr(), addr, mask)?;
-                r.code
-                    .replay_shells(s, grid(g.n * RDF_THREADS, 128), r.addr(), addr, mask)?;
+                let width = if g.data.slabs.is_some() {
+                    r.code
+                        .rdf_index(s, grid(force::slabs::masks(g.n), 32), r.addr(), addr)?;
+                    force::slabs::THREADS
+                } else {
+                    128
+                };
+                let rows = grid(g.n * width, width as u32);
+                r.code.histogram(s, rows, r.addr(), addr, mask)?;
+                r.code.replay_shells(s, rows, r.addr(), addr, mask)?;
                 r.code
                     .average(s, grid(self.values.len(), 128), r.addr(), addr)?;
+                r.code
+                    .commit_rdf(s, grid(self.values.len(), 128), r.addr(), addr)?;
             }
         }
         Ok(())
@@ -221,8 +230,7 @@ impl Measurement {
     }
     fn read_last(&self, g: &Resident, last: &mut Reading) -> Result<()> {
         let stream = &g.ranks[0].stream;
-        // A histogram can also fail normalization after the record is
-        // written. Check that later status before replacing any bins.
+        // A failed normalization leaves the previous reading published.
         if self.kind == RDF {
             self.check(g)?;
         }

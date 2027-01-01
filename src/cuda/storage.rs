@@ -24,6 +24,7 @@ use std::marker::PhantomData;
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) struct Array<T>(u64, PhantomData<T>);
 
 // SAFETY: An address is a copyable number, including the null value for
@@ -31,6 +32,11 @@ pub(super) struct Array<T>(u64, PhantomData<T>);
 unsafe impl<T: DeviceCopy> DeviceCopy for Array<T> {}
 
 impl<T: DeviceCopy> Array<T> {
+    #[inline(always)]
+    pub fn is_null(self) -> bool {
+        self.0 == 0
+    }
+
     pub fn at(address: u64) -> Self {
         Self(address, PhantomData)
     }
@@ -95,6 +101,14 @@ impl Array<f64> {
 }
 
 impl Array<u32> {
+    #[inline(always)]
+    pub fn reserve(self, index: usize, n: u32) -> u32 {
+        // SAFETY: All writers to this aligned counter use atomic add.
+        // Its first reader runs in a later launch on the same stream.
+        unsafe { DeviceAtomicU32::from_ptr((self.0 as *mut u32).add(index)) }
+            .fetch_add(n, AtomicOrdering::Relaxed)
+    }
+
     #[inline(always)]
     pub fn raise(self, index: usize, value: u32) {
         // SAFETY: Naturally aligned device word. All concurrent writers use
@@ -174,21 +188,133 @@ pub(super) struct Cell {
     pub cutoff: f64,
 }
 
+/// A decoded neighbor carries an atom index, ordered species pair
+/// and exact integral image components.
 #[repr(C)]
 #[derive(Clone, Copy, DeviceCopy, Default)]
 pub(super) struct Edge {
-    pub j: usize,
+    pub target: u32,
+    pub pair: u32,
     pub shift: Vec3,
 }
 
-/// One slot per directed edge. Only the lower-index owner of a local
-/// pair uses the reverse index. No peer ever writes these slots.
+/// A rank owns both arrays for the lifetime of its list. Most edges
+/// use only the eight-byte record. Keep a full shift at the same slot
+/// for every other edge. Size both arrays at the same time and reuse
+/// them between list expansions.
 #[repr(C)]
-#[derive(Clone, Copy, DeviceCopy)]
-pub(super) struct Exchange {
-    pub force: Vec3,
-    pub reverse: usize,
+#[derive(Clone, Copy, Default, DeviceCopy)]
+pub(super) struct Edges {
+    pub ids: Array<PackedEdge>,
+    pub wide: Array<Vec3>,
 }
+
+impl Edges {
+    #[inline(always)]
+    pub fn offset(self, slot: usize) -> Self {
+        Self {
+            ids: self.ids.offset(slot),
+            wide: self.wide.offset(slot),
+        }
+    }
+    #[inline(always)]
+    pub fn get(self, slot: usize) -> Edge {
+        self.ids.get(slot).expand(|| self.wide.get(slot))
+    }
+    #[inline(always)]
+    pub fn set(self, slot: usize, e: Edge) {
+        let packed = PackedEdge::encode(e);
+        self.ids.set(slot, packed);
+        if packed.is_wide() {
+            self.wide.set(slot, e.shift);
+        }
+    }
+}
+
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Default, DeviceCopy)]
+pub(super) struct PackedEdge {
+    target: u32,
+    payload: u32,
+}
+
+impl PackedEdge {
+    // At most i32::MAX atoms per simulation. The top bit selects the
+    // separate FP64 shift and leaves the entire payload for the pair.
+    const WIDE: u32 = 1 << 31;
+    const PAIRS: u32 = 1 << 20;
+
+    #[inline(always)]
+    fn is_wide(&self) -> bool {
+        self.target & Self::WIDE != 0
+    }
+
+    #[inline(always)]
+    fn encode(edge: Edge) -> Self {
+        let Edge {
+            target,
+            pair,
+            shift,
+        } = edge;
+        // Shifts are integral. The OR of the unsigned magnitudes is
+        // at most one exactly when every component is ±0 or ±1. The
+        // top nibbles (0, 8, 3, 11) distinguish all four bit patterns.
+        let magnitude = (shift[0].to_bits() | shift[1].to_bits() | shift[2].to_bits()) << 1;
+        if magnitude <= 1_f64.to_bits() << 1 && pair < Self::PAIRS {
+            let [x, y, z] = shift.map(|x| (x.to_bits() >> 60) as u32);
+            Self {
+                target,
+                payload: pair | (x << 20) | (y << 24) | (z << 28),
+            }
+        } else {
+            Self {
+                target: target | Self::WIDE,
+                payload: pair,
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn expand(&self, wide: impl FnOnce() -> Vec3) -> Edge {
+        let target = self.target & !Self::WIDE;
+        let x = self.payload;
+        let (pair, shift) = if self.is_wide() {
+            (x, wide())
+        } else {
+            let shift = std::array::from_fn(|k| {
+                // Keep the sign and top three exponent bits. The low
+                // eight exponent bits are all ones only for ±1.
+                let nib = x >> (20 + k * 4);
+                let hi = (nib << 28) | ((nib & 1).wrapping_neg() & 0x0ff0_0000);
+                f64::from_bits((hi as u64) << 32)
+            });
+            (x & (Self::PAIRS - 1), shift)
+        };
+        Edge {
+            target,
+            pair,
+            shift,
+        }
+    }
+}
+
+impl Edge {
+    #[inline(always)]
+    pub(super) fn j(&self) -> usize {
+        self.target as usize
+    }
+}
+
+/// A capacity unit for a local force (three FP64 values) and an
+/// owned pair (two u32 slot indices). The live rank extent determines
+/// the layout. No peer can write into this allocation.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, DeviceCopy)]
+pub(super) struct Exchange([u64; 4]);
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, DeviceCopy)]
+pub(super) struct ForceXY(pub [f64; 2]);
 
 #[repr(C)]
 #[derive(Clone, Copy, DeviceCopy, Default)]
@@ -205,6 +331,15 @@ pub(super) struct Site {
     pub virial: Tensor,
 }
 
+impl Array<Site> {
+    /// Site is repr(C), with one energy followed by the nine virials
+    /// in row order. The size check excludes any padding.
+    pub(super) fn fields(self) -> Array<f64> {
+        const { assert!(size_of::<Site>() == 10 * size_of::<f64>()) };
+        Array::at(self.0)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, DeviceCopy, Default)]
 pub(super) struct Bath {
@@ -213,6 +348,8 @@ pub(super) struct Bath {
     pub tau: f64,
     pub target: f64,
     pub scale: f64,
+    /// NHC pre-scale for the next drift inside a multi-step graph.
+    pub next_scale: f64,
     pub energy: f64,
     pub start: f64,
     pub end: f64,
@@ -255,15 +392,89 @@ pub(super) struct Status {
     pub required: u32,
 }
 
+// A block contains the usual current record plus RECENT - 1 older
+// records. Store the older fields in reverse order of detail so a
+// single transfer can omit unrequested potentials and virials.
+pub(super) const RECENT: usize = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, DeviceCopy, Default)]
+pub(super) struct History {
+    virial: [Tensor; RECENT - 1],
+    potential: [f64; RECENT - 1],
+    values: [[f64; 5]; RECENT - 1],
+    steps: [u64; RECENT - 1],
+}
+
+impl Array<History> {
+    #[inline(always)]
+    pub(super) fn save(mut self, sample: Observation, need: u32) {
+        let index = sample.step as usize % RECENT;
+        if index == 0 || self.is_null() {
+            return;
+        }
+        // SAFETY: Only the primary's finish leader uses the array during
+        // this launch. It owns the interval preceding the status word.
+        let record = &mut unsafe { self.slice_mut(1) }[0];
+        let k = index - 1;
+        record.steps[k] = sample.step;
+        record.values[k] = [
+            sample.time,
+            sample.kinetic,
+            sample.temperature,
+            sample.target,
+            sample.bath,
+        ];
+        if need >= 2 {
+            record.potential[k] = sample.potential;
+        }
+        if need >= 3 {
+            record.virial[k] = sample.virial;
+        }
+    }
+}
+
+impl History {
+    pub fn load(&self, i: usize) -> Observation {
+        let [time, kinetic, temperature, target, bath] = self.values[i];
+        Observation {
+            step: self.steps[i],
+            time,
+            kinetic,
+            temperature,
+            target,
+            bath,
+            potential: self.potential[i],
+            virial: self.virial[i],
+        }
+    }
+}
+
 /// Contiguous so a callback gets its status and only the requested
 /// observation prefix with one completion boundary. Work without a
 /// callback reads just Status.
 #[repr(C)]
 #[derive(Clone, Copy, DeviceCopy, Default)]
 pub(super) struct Completion {
+    pub history: History,
     pub status: Status,
     pub obs: Observation,
 }
+
+// read_result transfers a suffix of the history, the status and the
+// corresponding prefix of the last record. Each suffix must start
+// exactly on the first requested field, with no intervening padding.
+const _: () = {
+    use core::mem::offset_of;
+    let records = RECENT - 1;
+    let end = offset_of!(Completion, status);
+    assert!(end == records * size_of::<Observation>());
+    assert!(end == size_of::<History>());
+    assert!(end + size_of::<Status>() == offset_of!(Completion, obs));
+    assert!(end - offset_of!(History, potential) == records * offset_of!(Observation, virial));
+    assert!(end - offset_of!(History, values) == records * offset_of!(Observation, potential));
+    assert!(end - offset_of!(History, steps) == records * size_of::<u64>());
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, DeviceCopy, Default)]
@@ -282,7 +493,8 @@ pub(super) const REQUIRED: usize = 2;
 // Reverse slots are valid only after a screen since the last rebuild.
 // Zero is always safe, including when a failed configuration clears flags.
 pub(super) const MAPPED: usize = 3;
-pub(super) const FLAGS: usize = 4;
+pub(super) const PAIRS: usize = 4;
+pub(super) const FLAGS: usize = 5;
 
 pub(super) const OVERLAP: u32 = 1;
 pub(super) const BAD_IMAGE: u32 = 2;
@@ -332,7 +544,8 @@ pub(super) struct View {
     pub v: Array<Vec3>,
     pub f: Array<Vec3>,
     pub reference: Array<Vec3>,
-    pub edge: Array<Edge>,
+    pub slabs: Array<u32>,
+    pub edge: Edges,
     pub degree: Array<u32>,
     pub site: Array<Site>,
     pub kinetic: Array<f64>,
@@ -340,6 +553,7 @@ pub(super) struct View {
     pub chain: Array<Chain>,
     pub svr: Array<Svr>,
     pub obs: Array<Observation>,
+    pub history: Array<History>,
     pub counters: Array<Counts>,
     pub status: Array<Status>,
     pub flags: Array<u32>,
@@ -365,6 +579,28 @@ pub(super) fn owner(v: &View, i: usize) -> &View {
 }
 
 impl View {
+    /// Borrow the tensor without copying the shift metadata into each
+    /// thread. Force launches run between cell updates on every rank.
+    #[inline(always)]
+    pub fn force_cell(&self) -> &Cell {
+        // SAFETY: Initialization or isolation published this cell before
+        // the force pass. No rank can edit it until the pass completes.
+        unsafe { &self.cell.slice(1)[0] }
+    }
+
+    /// Graph parameters hold live extents except for an isolated
+    /// selection. Its device-side compaction sets n and end together
+    /// before the first force pass. The host supplies zero as a marker.
+    #[inline(always)]
+    pub fn live(mut self, address: u64) -> Self {
+        if self.n == 0 {
+            let active = view(address);
+            self.n = active.n;
+            self.end = active.end;
+        }
+        self
+    }
+
     #[inline(always)]
     pub fn failed(&self) -> bool {
         self.status.get(0).error != 0 || self.status.get(0).required != 0
@@ -373,6 +609,14 @@ impl View {
     #[inline(always)]
     pub fn fail(&self, code: u32) {
         self.flags.raise(ERROR, code)
+    }
+
+    // Sample failures stop queued work at the current, completed step.
+    // The calling kernel has a single publisher and checked failed().
+    pub fn fail_sample(&self, code: u32) {
+        let mut status = self.status.get(0);
+        status.error = code;
+        self.status.set(0, status);
     }
 }
 
@@ -390,5 +634,41 @@ impl Array<u64> {
     #[inline(always)]
     pub fn increment(self, index: usize) {
         self.reserve(index, 1);
+    }
+}
+
+#[test]
+fn packed_neighbors_round_trip_targets_pairs_and_image_bits() {
+    assert_eq!(size_of::<PackedEdge>(), 8);
+    let components = [0., -0., 1., -1., 2., -3., 4503599627370496.];
+    for x in components {
+        for y in components {
+            for z in components {
+                let shift: [f64; 3] = [x, y, z];
+                for pair in [
+                    0,
+                    118 * 118 - 1,
+                    PackedEdge::PAIRS - 1,
+                    PackedEdge::PAIRS,
+                    u32::MAX,
+                ] {
+                    for target in [0, i32::MAX as u32 - 1] {
+                        let key = PackedEdge::encode(Edge {
+                            target,
+                            pair,
+                            shift,
+                        });
+                        let wide = pair >= PackedEdge::PAIRS || shift.iter().any(|v| v.abs() > 1.);
+                        assert_eq!(key.is_wide(), wide);
+                        let decoded = key.expand(|| {
+                            assert!(wide);
+                            shift
+                        });
+                        assert_eq!((decoded.target, decoded.pair), (target, pair));
+                        assert_eq!(decoded.shift.map(f64::to_bits), shift.map(f64::to_bits));
+                    }
+                }
+            }
+        }
     }
 }

@@ -256,6 +256,9 @@ impl Buffer<Completion> {
     pub fn status(&self) -> super::storage::Array<Status> {
         super::storage::Array::at(self.address + offset_of!(Completion, status) as u64)
     }
+    pub fn history(&self) -> super::storage::Array<super::storage::History> {
+        super::storage::Array::at(self.address + offset_of!(Completion, history) as u64)
+    }
     pub fn observation(&self) -> super::storage::Array<Observation> {
         super::storage::Array::at(self.address + offset_of!(Completion, obs) as u64)
     }
@@ -266,10 +269,12 @@ pub(super) enum Request {
     Target,
     Sample(Need),
     Complete(Need),
+    History(Need),
 }
 
 /// Copy either one scalar, a requested sampling prefix, or status with
-/// an optional sample. Both records have a fixed repr(C) layout.
+/// a sample or a complete block of requested fields. In a block, the
+/// earlier fields immediately precede status and the current sample.
 pub(super) fn read_result(
     stream: &CudaStream,
     buffer: &Buffer<Completion>,
@@ -281,12 +286,18 @@ pub(super) fn read_result(
         Need::Energy => offset_of!(Observation, virial),
         Need::Full => size_of::<Observation>(),
     };
+    let status = offset_of!(Completion, status);
     let obs = offset_of!(Completion, obs);
     let (offset, bytes) = match request {
         Request::Kinetic => (obs + offset_of!(Observation, kinetic), size_of::<f64>()),
         Request::Target => (obs + offset_of!(Observation, target), size_of::<f64>()),
         Request::Sample(need) => (obs, sample_bytes(need)),
-        Request::Complete(need) => (0, obs + sample_bytes(need)),
+        Request::History(need) => {
+            let prefix = sample_bytes(need);
+            let earlier = (super::storage::RECENT - 1) * prefix;
+            (status - earlier, size_of::<Status>() + earlier + prefix)
+        }
+        Request::Complete(need) => (status, size_of::<Status>() + sample_bytes(need)),
     };
     // SAFETY: Each requested range consists of whole repr(C) fields.
     unsafe { read_fields(stream, buffer, 0, offset, bytes) }

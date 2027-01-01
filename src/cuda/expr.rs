@@ -3,10 +3,8 @@
 //! updates all consume device registers. Integer operands retain 128 bits.
 mod trig;
 use super::{analysis::Record, query::*, storage::*};
-use crate::{
-    geometry::dot,
-    protocol::expr::{Binary, Field, math},
-};
+use crate::protocol::expr::{Binary, Field, math};
+use cuda_device::{SharedArray, warp};
 use std::cmp::Ordering;
 
 pub(crate) const LITERAL: u32 = 20;
@@ -140,20 +138,34 @@ impl Scalar {
     }
 }
 
-fn report(t: &Table, code: u32, x: Scalar) -> Scalar {
-    t.detail.set(0, x);
+// Only lane zero evaluates the scalar range. Earlier reductions and
+// later consumers use the table's atomic word at kernel boundaries.
+// Preserve the same maximum within the range, including ROW_STATUS.
+struct Evaluation<'a> {
+    table: &'a Table,
+    error: core::cell::Cell<u32>,
+}
+
+impl Evaluation<'_> {
+    fn fail(&self, code: u32) {
+        self.error.set(self.error.get().max(code));
+    }
+}
+
+fn report(t: &Evaluation<'_>, code: u32, x: Scalar) -> Scalar {
+    t.table.detail.set(0, x);
     t.fail(code);
     Scalar::default()
 }
 
-fn overflow(t: &Table, (x, bad): (i128, bool)) -> Scalar {
+fn overflow(t: &Evaluation<'_>, (x, bad): (i128, bool)) -> Scalar {
     if bad {
         t.fail(OVERFLOW);
     }
     Scalar::integer(x)
 }
 
-fn product(t: &Table, i: i128, j: i128) -> Scalar {
+fn product(t: &Evaluation<'_>, i: i128, j: i128) -> Scalar {
     let (a, b) = (i.unsigned_abs(), j.unsigned_abs());
     let (lo, hi) = (a as u64 as u128, a >> 64);
     let (low, high) = (b as u64 as u128, b >> 64);
@@ -196,7 +208,7 @@ fn quotient(a: u128, b: u128) -> (u128, u128) {
     (q, r)
 }
 
-fn binary(t: &Table, op: usize, x: Scalar, y: Scalar) -> Scalar {
+fn binary(t: &Evaluation<'_>, op: usize, x: Scalar, y: Scalar) -> Scalar {
     use Binary::*;
     let (a, b) = (x.float(), y.float());
     if (op == Div as usize || op == Rem as usize) && b == 0. {
@@ -260,16 +272,16 @@ fn binary(t: &Table, op: usize, x: Scalar, y: Scalar) -> Scalar {
     })
 }
 
-fn field(v: &View, t: &Table, o: Op) -> Scalar {
+fn field(v: &View, t: &Evaluation<'_>, o: Op) -> Scalar {
     use Field::*;
     let obs = v.obs.get(0);
     let scope = o.c != 0;
     let s = if scope {
-        t.sums.get(o.c - 1)
+        t.table.sums.get(o.c - 1)
     } else {
         Summary::default()
     };
-    let selected = |i| !scope || t.mask(o.c - 1).get(i) != 0;
+    let selected = |i| !scope || t.table.mask(o.c - 1).get(i) != 0;
     let f = o.a;
     if !scope && o.d > o.b {
         t.fail(MISSING);
@@ -304,16 +316,6 @@ fn field(v: &View, t: &Table, o: Op) -> Scalar {
         k if k == Skin as usize => v.skin,
         k if k == TargetTemperature as usize => obs.target,
         k if k == Volume as usize => v.cell.get(0).volume,
-        k if k == MaxForce as usize => {
-            let mut max = 0_f64;
-            for i in 0..v.n {
-                if selected(i) {
-                    let u = v.f.get(i);
-                    max = max.max(dot(u, u));
-                }
-            }
-            max.sqrt()
-        }
         k if k == Temperature as usize => {
             if scope {
                 if s.n == 0 {
@@ -336,7 +338,7 @@ fn field(v: &View, t: &Table, o: Op) -> Scalar {
                 t.fail(EMPTY_THERMO);
                 return Scalar::default();
             }
-            let q = if scope { t.isolated.get(0) } else { obs };
+            let q = if scope { t.table.isolated.get(0) } else { obs };
             if f == Potential as usize {
                 q.potential
             } else if f == Total as usize {
@@ -349,7 +351,7 @@ fn field(v: &View, t: &Table, o: Op) -> Scalar {
     })
 }
 
-fn atom(v: &View, t: &Table, o: Op, x: Scalar) -> Scalar {
+fn atom(v: &View, t: &Evaluation<'_>, o: Op, x: Scalar) -> Scalar {
     let by_index = o.b == 0;
     if by_index && !x.unsigned() {
         return report(t, INDEX_TYPE, x);
@@ -360,7 +362,7 @@ fn atom(v: &View, t: &Table, o: Op, x: Scalar) -> Scalar {
     let key = x.bits();
     let mut row = 0;
     for i in 0..v.n {
-        if o.c != 0 && t.mask(o.c - 1).get(i) == 0 {
+        if o.c != 0 && t.table.mask(o.c - 1).get(i) == 0 {
             continue;
         }
         let a = v.atom.get(i);
@@ -381,7 +383,7 @@ fn atom(v: &View, t: &Table, o: Op, x: Scalar) -> Scalar {
     report(t, if by_index { BAD_INDEX } else { NO_ID }, x)
 }
 
-fn result(t: &Table, o: Op) -> Scalar {
+fn result(t: &Evaluation<'_>, o: Op) -> Scalar {
     let r = Array::<Record>::at(o.a as u64).get(0);
     let code = o.literal.lo;
     if code == 2 {
@@ -399,7 +401,7 @@ fn result(t: &Table, o: Op) -> Scalar {
             }
         }
         1 => {
-            let x = t.values.get(o.d);
+            let x = t.table.values.get(o.d);
             if !x.unsigned() {
                 return report(t, BIN_TYPE, x);
             }
@@ -414,14 +416,14 @@ fn result(t: &Table, o: Op) -> Scalar {
         _ => Scalar::integer(r.atoms as i128),
     }
 }
-fn evaluate(v: &View, t: &Table, o: Op) -> Scalar {
+fn evaluate(v: &View, t: &Evaluation<'_>, o: Op) -> Scalar {
     match o.code {
         LITERAL => return o.literal,
         FIELD => return field(v, t, o),
         LOAD => return Array::<Scalar>::at(o.a as u64).get(0),
         READ => return result(t, o),
         GROUP => {
-            let s = t.sums.get(o.a);
+            let s = t.table.sums.get(o.a);
             return match o.b {
                 0 => Scalar::integer(s.n as i128),
                 1..=3 => Scalar::number(s.center[o.b - 1]),
@@ -437,11 +439,11 @@ fn evaluate(v: &View, t: &Table, o: Op) -> Scalar {
         }
         _ => {}
     }
-    let x = t.values.get(o.a);
+    let x = t.table.values.get(o.a);
     match o.code {
         FORWARD => x,
         INSERT_ROW => {
-            let at = |i: usize| t.values.get(o.a + i).float();
+            let at = |i: usize| t.table.values.get(o.a + i).float();
             v.input.set(
                 0,
                 Input {
@@ -479,7 +481,7 @@ fn evaluate(v: &View, t: &Table, o: Op) -> Scalar {
             }
         }
         MIN | MAX => {
-            let y = t.values.get(o.b);
+            let y = t.table.values.get(o.b);
             let ord = x.cmp(y);
             if (o.code == MIN && ord.is_gt()) || (o.code == MAX && ord.is_lt()) {
                 y
@@ -494,10 +496,38 @@ fn evaluate(v: &View, t: &Table, o: Op) -> Scalar {
             } else if op == math::SIN || op == math::COS {
                 Scalar::number(trig::wave(x.float(), op == math::COS))
             } else {
-                Scalar::number(math::evaluate(op, x.float(), t.values.get(o.b).float()))
+                Scalar::number(math::evaluate(
+                    op,
+                    x.float(),
+                    t.table.values.get(o.b).float(),
+                ))
             }
         }
-        _ => binary(t, o.c, x, t.values.get(o.b)),
+        _ => binary(t, o.c, x, t.table.values.get(o.b)),
+    }
+}
+
+/// A force maximum is a separate instruction between scalar ranges.
+/// Its guard may depend on the result of the preceding range.
+#[inline(always)]
+pub(super) fn peak(v: &View, t: &Table, slot: usize) {
+    if v.failed() {
+        return;
+    }
+    let op = t.ops.get(slot);
+    let lead = super::force::index() == 0;
+    if t.skip(op) {
+        if lead {
+            t.values.set(slot, Scalar::default());
+        }
+        return;
+    }
+    let value = super::reduction::max_force(v, |i| op.c == 0 || t.mask(op.c - 1).get(i) != 0);
+    if lead {
+        if !value.is_finite() {
+            t.fail(NONFINITE);
+        }
+        t.values.set(slot, Scalar::number(value));
     }
 }
 
@@ -505,19 +535,47 @@ pub(super) fn scalar(v: &View, t: &Table, start: usize, end: usize) {
     if v.failed() {
         return;
     }
-    for k in start..end {
-        let op = t.ops.get(k);
-        let x = if op.code == ROW_STATUS {
-            Scalar::integer(t.error.read(0) as i128)
-        } else if t.skip(op) {
-            Scalar::default()
-        } else {
-            evaluate(v, t, op)
-        };
-        if x.real != 0 && !x.float().is_finite() {
-            t.fail(NONFINITE);
+    let lane = warp::lane_id() as usize;
+    static mut PROGRAM: SharedArray<Op, 32> = SharedArray::UNINIT;
+    // SAFETY: Exactly one warp. Lane i fills slot i of the instruction
+    // buffer. Both barriers are warp-uniform, including a partial tail.
+    let ops = Array::<Op>::at(unsafe { SharedArray::as_raw_mut_ptr(&raw mut PROGRAM) } as u64);
+    let run = Evaluation {
+        table: t,
+        error: core::cell::Cell::new(if lane == 0 { t.error.read(0) } else { 0 }),
+    };
+    let mut base = start;
+    while base < end {
+        let n = (end - base).min(32);
+        if lane < n {
+            ops.set(lane, t.ops.get(base + lane));
         }
-        t.values.set(k, x);
+        warp::sync_mask(u32::MAX);
+        // Only the instructions are independent. Lane zero reads guards,
+        // operands and errors in order, even across buffer boundaries.
+        if lane == 0 {
+            for i in 0..n {
+                let op = ops.get(i);
+                let x = if op.code == ROW_STATUS {
+                    Scalar::integer(run.error.get() as i128)
+                } else if run.error.get() != 0 || !t.enabled(op.guard) {
+                    Scalar::default()
+                } else {
+                    evaluate(v, &run, op)
+                };
+                if x.real != 0 && !x.float().is_finite() {
+                    run.fail(NONFINITE);
+                }
+                t.values.set(base + i, x);
+            }
+        }
+        base += n;
+        if base < end {
+            warp::sync_mask(u32::MAX);
+        }
+    }
+    if lane == 0 && run.error.get() != 0 {
+        t.fail(run.error.get());
     }
 }
 
@@ -530,8 +588,17 @@ pub(super) fn publish(
     scope: usize,
     record: Array<Record>,
     values: Array<f64>,
+    sample: u32,
 ) {
-    if v.failed() || t.error.read(0) != 0 {
+    if v.failed() {
+        return;
+    }
+    if t.error.read(0) != 0 {
+        // A synchronous caller checks the query directly. Only a
+        // queued sample carries a registration code for the step.
+        if sample != 0 {
+            v.fail_sample(sample);
+        }
         return;
     }
     let x = t.values.get(slot);

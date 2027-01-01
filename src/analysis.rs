@@ -261,15 +261,25 @@ impl Measurement {
                     return invalid("RDF needs at least two atoms");
                 }
                 md.rdf(histogram, mask)?;
-                let counts = histogram.counts();
+                let counts = histogram.counts_mut();
                 let width = cutoff / counts.len() as f64;
                 let pairs = atoms as f64 * (atoms - 1) as f64 * 0.5;
                 let factor =
                     s.cell.volume() / (pairs * 4. * std::f64::consts::PI / 3. * width.powi(3));
-                for (i, (&n, x)) in counts.iter().zip(&mut last.values).enumerate() {
+                // Stage the new means in the consumed histogram. Its
+                // counts are cleared before each sample. A failure in
+                // any bin must leave every published bin unchanged.
+                for (i, (n, &x)) in counts.iter_mut().zip(&last.values).enumerate() {
                     let k = i as f64;
-                    let g = n as f64 * factor / (3. * k * (k + 1.) + 1.);
-                    *x += (g - *x) / (last.samples + 1) as f64;
+                    let g = *n as f64 * factor / (3. * k * (k + 1.) + 1.);
+                    let next = x + (g - x) / (last.samples + 1) as f64;
+                    if !next.is_finite() {
+                        return invalid("non-finite analysis result");
+                    }
+                    *n = next.to_bits();
+                }
+                for (x, &bits) in last.values.iter_mut().zip(counts.iter()) {
+                    *x = f64::from_bits(bits);
                 }
             }
             Accumulator::Displacements(origin) => {

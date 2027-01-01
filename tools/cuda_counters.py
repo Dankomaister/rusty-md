@@ -33,9 +33,14 @@ HOOK = """fn counter_gate(label: &str) -> Result<()> {
     // SAFETY: Exactly one repetition. The current context and benchmark
     // thread live through all three calls. No Rust pointers escape.
     unsafe {
-        if std::env::var("RMD_COUNTER_GATE").as_deref() == Ok("activity") {
+        let activity = std::env::var("RMD_COUNTER_GATE").as_deref() == Ok("activity");
+        if nodes > 0 || activity {
             measure_cuda_stamp(phase);
-        } else if phase == 2 {
+        }
+        if activity {
+            return Ok(());
+        }
+        if phase == 2 {
             measure_cuda_end();
         } else if phase == usize::from(nodes == 0) {
             // CUPTI kernel replay needs to start before graph capture.
@@ -55,6 +60,18 @@ def require(ok, message):
 def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def check_images(out, release, client):
+    """Audit the benchmark and counter client against the same release."""
+    audit = [sys.executable, "tools/check_cuda_binary.py", "--extract", out / "device.ptx"]
+    cubin = release / "rusty_md.cubin"
+    images = {}
+    if cubin.is_file():
+        audit += ["--cubin", cubin]
+        images["cubin_sha256"] = digest(cubin)
+    subprocess.run([*audit, client, release / "rmd-bench"], check=True)
+    return images
 
 
 def build(out, release, kit):
@@ -82,8 +99,6 @@ def build(out, release, kit):
                     "-C", f"link-arg={obj}", "-C", "link-arg=-lstdc++", "-C", "link-arg=-lcuda",
                     "-C", "link-arg=-lcupti", "-C", f"link-arg=-Wl,-rpath,{lib}",
                     out / "client.rs", "-o", exe], check=True)
-    subprocess.run([sys.executable, "tools/check_cuda_binary.py", "--extract", out / "device.ptx",
-                    exe, release / "rmd-bench"], check=True)
     return exe
 
 
@@ -127,7 +142,7 @@ def pc_results(prefix, stderr, ptx):
                 not_issued=sum(subset.values()), kernels=by_kernel)
 
 
-def node_plan(path, stderr, device):
+def node_plan(path, stderr, device, timed=None):
     from cuda_trace import load
     marks = [line.split(",")[1:] for line in stderr.splitlines() if line.startswith("phase,")]
     require([int(i) for i, _ in marks] == [0, 1, 2], "missing activity boundaries")
@@ -139,18 +154,41 @@ def node_plan(path, stderr, device):
     require(start < middle < end, "invalid activity boundaries")
     launches = {q["corr"] for q in events if q["kind"] == "api" and q["name"].startswith(("cuGraphLaunch", "cuLaunchKernel"))}
     rows = []
+    replay_streams = set()
     for event in events:
         if event["kind"] != "kernel" or not start < event["corr"] < end:
             continue
-        require(event["corr"] in launches and event["end_ns"] > event["start_ns"], "missing launch or duration")
+        require(event["corr"] in launches, "missing launch")
         require(event["device"] == device and event["blocks"] > 0 and event["threads"] > 0,
                 "unexpected kernel launch")
+        if timed is None:
+            require(event["end_ns"] > event["start_ns"], "missing duration")
+        elif event["name"] == "WaitNs":
+            # CUPTI may insert one synchronization kernel per range on
+            # a private stream while collecting node counters.
+            require(event["blocks"] == event["threads"] == 1 and not event["node"],
+                    "unexpected replay kernel")
+            replay_streams.add(event["stream"])
+            continue
+        else:
+            # Kernel replay can omit timestamps. Identity, phase and
+            # dimensions still come from this counter pass's own trace.
+            require(event["end_ns"] > event["start_ns"] or
+                    event["start_ns"] == event["end_ns"] == 0, "invalid replay timestamps")
         rows.append(dict(index=len(rows), phase="warmup" if event["corr"] < middle else "steps",
                          kernel=event["name"], stream=event["stream"], blocks=event["blocks"],
                          threads=event["threads"], registers=event["regs"], active_us=event["us"]))
-    require(len({q["stream"] for q in rows}) == 1 and rows[-1]["phase"] == "steps" and
+    require(len({q["stream"] for q in rows}) == 1 and rows[0]["stream"] not in replay_streams
+            and rows[-1]["phase"] == "steps" and
             [q["phase"] for q in rows] == sorted((q["phase"] for q in rows), reverse=True),
             "expected one active stream including measured launches")
+    if timed is not None:
+        require(len(rows) == len(timed), "replay launch count changed")
+        for event, baseline in zip(rows, timed, strict=True):
+            for key in ("phase", "kernel", "blocks", "threads", "registers"):
+                require(event[key] == baseline[key], f"replay {key} changed at {event['index']}")
+            event["activity_us"] = baseline["active_us"]
+            del event["active_us"]
     return rows
 
 
@@ -230,9 +268,12 @@ def main():
     out = opt.output.resolve()
     out.mkdir(parents=True)
     exe = build(out, release, kit)
-    inputs = {k: env[k] for k in ("RMD_INPUTS", "RMD_DT_FS", "CUDA_VISIBLE_DEVICES") if k in env}
+    images = check_images(out, release, exe)
+    inputs = {k: env[k] for k in ("RMD_INPUTS", "RMD_DT_FS", "RMD_CUDA_PRECISION",
+                                  "CUDA_VISIBLE_DEVICES", "CUDA_DISABLE_PTX_JIT",
+                                  "CUDA_FORCE_PTX_JIT", "CUDA_CACHE_DISABLE") if k in env}
     results = dict(arguments=args, environment=inputs, benchmark_sha256=digest(program),
-                   ptx_sha256=digest(out / "device.ptx"), passes=[])
+                   ptx_sha256=digest(out / "device.ptx"), passes=[], **images)
     modes = [(f"range-{i}", m) for i, m in enumerate(opt.metrics)]
     if opt.pc:
         modes.append(("pc", "pc"))
@@ -250,6 +291,7 @@ def main():
             command = ["tools/cuda-trace.sh", out / "activity.csv", *command]
         if plan is not None:
             variables["RMD_NODE_COUNT"] = str(len(plan))
+            command = ["tools/cuda-trace.sh", prefix.with_suffix(".activity.csv"), *command]
         run = subprocess.run(command, env=variables, capture_output=True, text=True)
         prefix.with_suffix(".out").write_text(run.stdout)
         prefix.with_suffix(".log").write_text(run.stderr)
@@ -264,8 +306,10 @@ def main():
             continue
         seen = [line for line in run.stderr.splitlines() if line.startswith("device,")]
         require(seen == [f"device,{device}"], f"{name} context mismatch")
+        observed = (node_plan(prefix.with_suffix(".activity.csv"), run.stderr, device, plan)
+                    if plan is not None else None)
         rec = (pc_results(prefix, run.stderr, out / "device.ptx") if mode == "pc"
-               else range_results(prefix, run.stderr, device, mode, plan))
+               else range_results(prefix, run.stderr, device, mode, observed))
         print(name, json.dumps(rec))
         results["passes"].append(dict(name=name, **rec))
     (out / "results.json").write_text(json.dumps(results, indent=2) + "\n")

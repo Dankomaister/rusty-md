@@ -1,5 +1,9 @@
 # Numerical validation
 
+## Design 0.10
+
+The [0.4.0 release notes](RELEASE-0.4.0.md) record the current CPU, CUDA and integration checks. See [CUDA verification](CUDA.md#release-verification) for the reproducible device gate and [component tolerances](RELEASE-0.4.0.md#precision-and-limits) for matched-state comparisons. The earlier measurements below keep their original code versions.
+
 ## Public checkout
 
 The default suite uses [synthetic inputs and independent numerical references](../tests/fixtures/README.md). The [script benchmark report](SCRIPT_BENCHMARKS.md) describes the ensemble, temperature and analysis workloads. Sections below document historical runs with their original commits and inputs. References to `assets/`, `tests/fixtures/lammps/`, the original fitted-model references and short Git hashes in historical reports refer to the private development checkout. Those files and that history are excluded from publication. Reproducing the original numbers requires those inputs. The public cases use their own reference values and the same physics checks.
@@ -1263,7 +1267,7 @@ Memcheck needs symbols for the dynamic loader. The host lacked matching symbols.
 
 ## Offline and CPU checks
 
-For the current design, see [design 0.9](#design-09) for the test matrix
+For the current design, see [design 0.10](#design-010) for the test matrix
 and [the build guide](CUDA.md) for the optional dependency pin.
 To list only the default CPU dependency graph after fetching, use
 

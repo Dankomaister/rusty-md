@@ -3,17 +3,20 @@
 For fixed-population runs --warmup excludes the first integration steps.
 --resident checks the uninterrupted portion of an unsampled trajectory.
 --balanced requires matching device allocations and releases at process exit.
-For --rebuilds pass a file of absolute one-based step numbers, one per line,
-from a separate diagnostic replay of the same starting state and schedule.
+For --same-run pass --rebuilds with the file written by RMD_REBUILD_STEPS
+in the traced execution. This includes the extra diagnostic synchronizations.
+Only deterministic, identical replays can use a separate rebuild log.
 If the single-GPU benchmark grows its neighbor allocation, also supply
 the diagnostic CUPTI CSV with --stepwise and the requested --interval.
 """
 import argparse
 from collections import Counter, defaultdict
 import csv
+import hashlib
 from pathlib import Path
 from statistics import median
 
+from cuda_resize import FINISHES, JOINED, KICKS, diagnostic_steps, drift_indices, reconcile
 
 POLL = ("cuEventQuery", "cuStreamQuery", "cuMemGetInfo")
 
@@ -63,6 +66,7 @@ def memory(rows, balanced=False):
         print(f"device {device} peak tracked CUDA allocations {count} bytes ({count / 2**20:.3f} MiB)")
         if balanced and live[device]:
             raise ValueError(f"device {device} has {len(live[device])} unmatched allocations")
+    return peaks
 
 
 def read_rebuilds(path, steps):
@@ -89,19 +93,37 @@ def check_resident(rows, begin, end):
             raise ValueError(f"intermediate host operation {r}")
 
 
+def check_binding(activity, rebuilds):
+    stamp = Path(f"{activity}.work")
+    expected = [line.split()[0] for line in stamp.read_text().splitlines()]
+    actual = []
+    for path in (activity, rebuilds):
+        with path.open("rb") as file:
+            actual.append(hashlib.file_digest(file, "sha256").hexdigest())
+    if actual != expected:
+        raise ValueError("activity and rebuild log do not match the recorded execution")
+
+
 def summarize(rows, warmup, expected, resident, rebuilds, balanced=False,
-              stepwise=None, interval=None):
+              stepwise=None, interval=None, same_run=None):
     kernels = [x for x in rows if x["kind"] == "kernel"]
     if not kernels:
         raise ValueError("no kernel records")
     print("full trace")
     totals(rows)
-    memory(rows, balanced)
-    drifts = [i for i, x in enumerate(kernels) if x["name"] == "drift"]
+    peaks = memory(rows, balanced)
+    drifts = drift_indices(kernels)
     growth = {}
     builds = None
-    if stepwise is not None:
-        from cuda_resize import reconcile
+    if same_run is not None:
+        if expected is None or rebuilds is None or stepwise is not None or interval is not None:
+            raise ValueError("--same-run needs --steps and --rebuilds without --stepwise or --interval")
+        check_binding(same_run, rebuilds)
+        builds = read_rebuilds(rebuilds, warmup + expected)
+        drifts, growth = diagnostic_steps(rows, warmup + expected, builds)
+        print("diagnostic steps", len(drifts), "same-run rebuilds", len(builds),
+              "resumed", sorted(growth))
+    elif stepwise is not None:
         if expected is None or interval is None or rebuilds is None:
             raise ValueError("--stepwise needs --steps, --interval and --rebuilds")
         diagnostic = load(stepwise)
@@ -118,7 +140,7 @@ def summarize(rows, warmup, expected, resident, rebuilds, balanced=False,
     elif interval is not None:
         raise ValueError("--interval is only used with --stepwise")
     elif drifts and kernels[drifts[0]]["node"] and any(
-            x["name"] == "kick" and not x["node"] for x in kernels):
+            x["name"] in KICKS and not x["node"] for x in kernels):
         raise ValueError("resumed step found, supply the matching --stepwise trace")
     if expected is not None and len(drifts) != warmup + expected:
         raise ValueError(f"{len(drifts)} drifts, expected {warmup + expected}")
@@ -127,6 +149,8 @@ def summarize(rows, warmup, expected, resident, rebuilds, balanced=False,
     else:
         if not 0 <= warmup < len(drifts):
             raise ValueError("invalid warmup or no integration")
+        if kernels[drifts[warmup]]["name"] in JOINED:
+            raise ValueError("warmup ends inside a combined finish and drift")
         # No setup/teardown activity belongs to the steady interval. Include
         # NHC's first control node and the final velocity scale. For programs
         # with edits the per-kernel report includes all intervening work.
@@ -136,9 +160,16 @@ def summarize(rows, warmup, expected, resident, rebuilds, balanced=False,
                 start -= 1
             end = drifts[step + 1] if step + 1 < len(drifts) else len(kernels)
             resume = growth.get(step + 1)
-            search = resume.kick if resume else drifts[step]
+            # Charge a combined node once, to the step it completes.
+            # Recovery replaces that completion with a direct kick and
+            # finish, including the cost of any masked graph nodes.
+            if kernels[start]["name"] in JOINED:
+                start += 1
+            if end < len(kernels) and kernels[end]["name"] in JOINED:
+                end += 1
+            search = resume.kick if resume else drifts[step] + 1
             stop = next((i for i in range(search, end)
-                         if kernels[i]["name"] in {"finish", "finish_nve"}), None)
+                         if kernels[i]["name"] in FINISHES), None)
             if stop is None:
                 raise ValueError(f"no completion for step {step + 1}")
             if stop + 1 < end and kernels[stop + 1]["name"] == "scale":
@@ -178,6 +209,7 @@ def summarize(rows, warmup, expected, resident, rebuilds, balanced=False,
         print(name, device, len(values), f"{median(us):.3f}", f"{sum(us):.3f}",
               *(max(x[k] for x in values) for k in ("regs", "local", "blocks", "threads")),
               sum(x["node"] != 0 for x in values))
+    return active, peaks
 
 
 if __name__ == "__main__":
@@ -188,8 +220,9 @@ if __name__ == "__main__":
     parser.add_argument("--resident", action="store_true")
     parser.add_argument("--balanced", action="store_true")
     parser.add_argument("--rebuilds", type=Path)
+    parser.add_argument("--same-run", action="store_true", help="use the traced diagnostic's own log")
     parser.add_argument("--stepwise", type=Path, help="trace of the RMD_REBUILD_STEPS replay")
     parser.add_argument("--interval", help="benchmark OUTPUT argument, e.g. 0, 100 or full:4")
     args = parser.parse_args()
     summarize(load(args.trace), args.warmup, args.steps, args.resident, args.rebuilds,
-              args.balanced, args.stepwise, args.interval)
+              args.balanced, args.stepwise, args.interval, args.trace if args.same_run else None)

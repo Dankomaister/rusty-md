@@ -40,9 +40,7 @@ launch::device_program! {
     pub fn sampling_status(address: u64, query:u64, measurement:u64, code:u32) {
         let v=storage::view(address);
         if !v.failed() && ((query!=0 && query::table(query).error.read(0)!=0) || (measurement!=0 && storage::Array::<u32>::at(measurement).read(0)!=0)) {
-            let mut status=v.status.get(0);
-            status.error=code;
-            v.status.set(0,status);
+            v.fail_sample(code);
         }
     }
 
@@ -58,6 +56,10 @@ launch::device_program! {
         )
     }
     #[kernel]
+    pub fn rdf_index(address: u64, m: u64) {
+        analysis::rdf_index(storage::view(address), analysis::meter(m))
+    }
+    #[kernel]
     pub fn histogram(address: u64, m: u64, mask: u64) {
         analysis::histogram::<false>(storage::view(address), analysis::meter(m), mask)
     }
@@ -68,6 +70,10 @@ launch::device_program! {
     #[kernel]
     pub fn average(address: u64, m: u64) {
         analysis::average(storage::view(address), analysis::meter(m))
+    }
+    #[kernel]
+    pub fn commit_rdf(address: u64, m: u64) {
+        analysis::commit_rdf(storage::view(address), analysis::meter(m))
     }
     #[kernel]
     pub fn draw_region(
@@ -153,14 +159,34 @@ launch::device_program! {
     }
 
     #[kernel]
-    pub fn publish(address: u64, t: u64, slot: usize, scope: usize, record: u64, values: u64) {
+    pub fn publish(
+        address: u64,
+        t: u64,
+        slot: usize,
+        scope: usize,
+        record: u64,
+        values: u64,
+        sample: u32,
+        start: usize,
+        end: usize,
+    ) {
+        let v = storage::view(address);
+        let table = query::table(t);
+        if start < end {
+            expr::scalar(v, table, start, end);
+            cuda_device::warp::sync_mask(u32::MAX);
+            if cuda_device::warp::lane_id() != 0 {
+                return;
+            }
+        }
         expr::publish(
-            storage::view(address),
-            query::table(t),
+            v,
+            table,
             slot,
             scope,
             storage::Array::at(record),
             storage::Array::at(values),
+            sample,
         )
     }
     #[kernel]
@@ -241,15 +267,18 @@ launch::device_program! {
     }
 
     #[kernel]
-    pub fn peak(address: u64, result: u64) {
+    pub fn peak(address: u64, result: u64, table: u64, slot: usize) {
         let v = storage::view(address);
-        let mut max = 0_f64;
-        for i in 0..v.n {
-            let f = v.f.get(i);
-            max = max.max(crate::geometry::dot(f, f));
+        if table == 0 {
+            let peak = reduction::max_force(v, |_| true);
+            if force::index() == 0 {
+                storage::Array::<f64>::at(result).set(0, peak);
+            }
+        } else {
+            expr::peak(v, query::table(table), slot);
         }
-        storage::Array::<f64>::at(result).set(0, max.sqrt());
     }
+
     #[kernel]
     pub fn pack_rows(address: u64, output: u64) {
         let v = storage::view(address);
@@ -287,7 +316,148 @@ launch::device_program! {
 
     #[kernel]
     pub fn nep_assemble(address: u64, need: u32) {
-        nep::assemble(storage::view(address), need)
+        nep::assemble::<false, false>(storage::view(address), need, false)
+    }
+
+    #[kernel]
+    pub fn nep_assemble_groups(address: u64, need: u32) {
+        nep::assemble::<false, true>(storage::view(address), need, false)
+    }
+
+    #[kernel]
+    pub fn nep_kick(
+        view: crate::cuda::storage::View,
+        address: u64,
+        plan: crate::cuda::nep::Plan,
+        kinetic: u32,
+    ) {
+        nep::kick(&view, &plan, address, kinetic != 0)
+    }
+
+    #[kernel]
+    pub fn nep_project_mixed(
+        view: crate::cuda::storage::View,
+        address: u64,
+        plan: crate::cuda::nep::Plan,
+    ) {
+        nep::mixed::project::<false>(&view.live(address), &plan)
+    }
+
+    #[kernel]
+    pub fn nep_project_factored(
+        view: crate::cuda::storage::View,
+        address: u64,
+        plan: crate::cuda::nep::Plan,
+    ) {
+        nep::mixed::project::<true>(&view.live(address), &plan)
+    }
+
+    #[kernel]
+    pub fn nep_batch_64(
+        view: crate::cuda::storage::View,
+        address: u64,
+        plan: crate::cuda::nep::Plan,
+        need: u32,
+    ) {
+        nep::batch::network::<64, false>(&view.live(address), &plan, need)
+    }
+
+    #[kernel]
+    pub fn nep_batch_128(
+        view: crate::cuda::storage::View,
+        address: u64,
+        plan: crate::cuda::nep::Plan,
+        need: u32,
+    ) {
+        nep::batch::network::<128, false>(&view.live(address), &plan, need)
+    }
+
+    #[kernel]
+    pub fn nep_batch_factored_64(
+        view: crate::cuda::storage::View,
+        address: u64,
+        plan: crate::cuda::nep::Plan,
+        need: u32,
+    ) {
+        nep::batch::network::<64, true>(&view.live(address), &plan, need)
+    }
+
+    #[kernel]
+    pub fn nep_batch_factored_128(
+        view: crate::cuda::storage::View,
+        address: u64,
+        plan: crate::cuda::nep::Plan,
+        need: u32,
+    ) {
+        nep::batch::network::<128, true>(&view.live(address), &plan, need)
+    }
+
+    #[kernel]
+    pub fn nep_network_64(
+        view: crate::cuda::storage::View,
+        address: u64,
+        plan: crate::cuda::nep::Plan,
+        need: u32,
+    ) {
+        nep::mixed::network::<64,false>(&view.live(address), &plan, need)
+    }
+
+    #[kernel]
+    pub fn nep_network_128(
+        view: crate::cuda::storage::View,
+        address: u64,
+        plan: crate::cuda::nep::Plan,
+        need: u32,
+    ) {
+        nep::mixed::network::<128,false>(&view.live(address), &plan, need)
+    }
+
+    #[kernel]
+    pub fn nep_network_local_64(
+        view: crate::cuda::storage::View,
+        address: u64,
+        plan: crate::cuda::nep::Plan,
+        need: u32,
+    ) {
+        nep::mixed::network::<64,true>(&view.live(address), &plan, need)
+    }
+
+    #[kernel]
+    pub fn nep_network_local_128(
+        view: crate::cuda::storage::View,
+        address: u64,
+        plan: crate::cuda::nep::Plan,
+        need: u32,
+    ) {
+        nep::mixed::network::<128,true>(&view.live(address), &plan, need)
+    }
+
+    #[kernel]
+    pub fn nep_backward_mixed(
+        view: crate::cuda::storage::View,
+        address: u64,
+        plan: crate::cuda::nep::Plan,
+    ) {
+        nep::mixed::backward::<false>(&view.live(address), &plan)
+    }
+
+    #[kernel]
+    pub fn nep_backward_factored(
+        view: crate::cuda::storage::View,
+        address: u64,
+        plan: crate::cuda::nep::Plan,
+    ) {
+        nep::mixed::backward::<true>(&view.live(address), &plan)
+    }
+
+    #[kernel]
+    pub fn nep_refine(
+        view: crate::cuda::storage::View,
+        address: u64,
+        angles: crate::cuda::storage::Array<u32>,
+        need: u32,
+    ) {
+        nep::refine::run(&view.live(address), angles, need)
     }
 
     #[kernel]
@@ -336,8 +506,28 @@ launch::device_program! {
     }
 
     #[kernel]
-    pub fn nep_geometry(address: u64) {
-        nep::geometry(storage::view(address))
+    pub fn nep_radial_map(address: u64, back: u32) {
+        nep::radial_map(storage::view(address), back != 0)
+    }
+
+    #[kernel]
+    pub fn nep_geometry(
+        view: crate::cuda::storage::View,
+        address: u64,
+        plan: crate::cuda::nep::Plan,
+        need: u32,
+    ) {
+        nep::geometry::<false>(&view.live(address), &plan, need >= 3)
+    }
+
+    #[kernel]
+    pub fn nep_geometry_factored(
+        view: crate::cuda::storage::View,
+        address: u64,
+        plan: crate::cuda::nep::Plan,
+        need: u32,
+    ) {
+        nep::geometry::<true>(&view.live(address), &plan, need >= 3)
     }
 
     #[kernel]
@@ -433,13 +623,43 @@ launch::device_program! {
     }
 
     #[kernel]
-    pub fn drift(address: u64, mode: u32) {
-        dynamics::drift(storage::view(address), mode)
+    pub fn drift(address: u64, mode: u32, deferred: u32) {
+        dynamics::drift(storage::view(address), mode, deferred != 0)
+    }
+
+    #[kernel]
+    pub fn drift_nhc(address: u64) {
+        let v = storage::view(address);
+        if cuda_device::thread::threadIdx_x() < 2 {
+            dynamics::control(v, 0, 0, 0);
+        }
+        cuda_device::thread::sync_threads();
+        dynamics::drift(v, 1, false);
     }
 
     #[kernel]
     pub fn candidate_rows(address: u64) {
-        force::candidate_rows(storage::view(address))
+        force::candidate_rows::<false>(storage::view(address))
+    }
+
+    #[kernel]
+    pub fn slab_index(address: u64) {
+        force::slabs::build(storage::view(address))
+    }
+
+    #[kernel]
+    pub fn slab_rows(address: u64) {
+        force::candidate_rows::<true>(storage::view(address))
+    }
+
+    #[kernel]
+    pub fn slab_lj(address: u64) {
+        force::slab_pair::<true>(storage::view(address))
+    }
+
+    #[kernel]
+    pub fn slab_morse(address: u64) {
+        force::slab_pair::<false>(storage::view(address))
     }
 
     #[kernel]
@@ -453,23 +673,69 @@ launch::device_program! {
     }
 
     #[kernel]
-    pub fn screen_lj(address:u64) {
-        force::pair::<true,true>(storage::view(address),0,false)
+    pub fn screen_lj(
+        view: crate::cuda::storage::View,
+        address: u64,
+    ) {
+        force::pair::<true, true>(&view.live(address), 0, false, None)
     }
 
     #[kernel]
-    pub fn screen_morse(address:u64) {
-        force::pair::<false,true>(storage::view(address),0,false)
+    pub fn screen_morse(
+        view: crate::cuda::storage::View,
+        address: u64,
+    ) {
+        force::pair::<false, true>(&view.live(address), 0, false, None)
     }
 
     #[kernel]
-    pub fn lennard_jones(address: u64, need: u32,screened:u32) {
-        force::pair::<true,false>(storage::view(address), need,screened!=0)
+    pub fn lennard_jones(
+        view: crate::cuda::storage::View,
+        address: u64,
+        need: u32,
+        screened: u32,
+    ) {
+        force::pair::<true, false>(&view.live(address), need, screened != 0, None)
     }
 
     #[kernel]
-    pub fn morse(address: u64, need: u32,screened:u32) {
-        force::pair::<false,false>(storage::view(address), need,screened!=0)
+    pub fn lennard_jones_sample_kick(view: crate::cuda::storage::View, address: u64, need: u32) {
+        force::sample_kick::<true>(&view.live(address), need)
+    }
+
+    #[kernel]
+    pub fn lennard_jones_kick(
+        view: crate::cuda::storage::View,
+        address: u64,
+        screened: u32,
+        kinetic: u32,
+    ) {
+        force::pair::<true, false>(&view.live(address), 0, screened != 0, Some(kinetic != 0))
+    }
+
+    #[kernel]
+    pub fn morse(
+        view: crate::cuda::storage::View,
+        address: u64,
+        need: u32,
+        screened: u32,
+    ) {
+        force::pair::<false, false>(&view.live(address), need, screened != 0, None)
+    }
+
+    #[kernel]
+    pub fn morse_sample_kick(view: crate::cuda::storage::View, address: u64, need: u32) {
+        force::sample_kick::<false>(&view.live(address), need)
+    }
+
+    #[kernel]
+    pub fn morse_kick(
+        view: crate::cuda::storage::View,
+        address: u64,
+        screened: u32,
+        kinetic: u32,
+    ) {
+        force::pair::<false, false>(&view.live(address), 0, screened != 0, Some(kinetic != 0))
     }
 
     #[kernel]
@@ -484,12 +750,43 @@ launch::device_program! {
 
     #[kernel]
     pub fn finish_nve(address:u64) {
-        dynamics::finish::<false>(storage::view(address),0,0,1)
+        dynamics::finish::<false>(storage::view(address), 0, 0, 1, false, false)
     }
 
     #[kernel]
-    pub fn finish(address: u64, mode: u32, need: u32, advance: u32) {
-        dynamics::finish::<true>(storage::view(address), mode, need, advance)
+    pub fn finish_nhc(address: u64) {
+        dynamics::finish::<true>(storage::view(address), 1, 0, 1, true, false)
+    }
+
+    #[kernel]
+    pub fn finish_drift_nve(address: u64) {
+        dynamics::finish_drift::<0, false>(storage::view(address))
+    }
+
+    #[kernel]
+    pub fn finish_drift_nhc(address: u64) {
+        dynamics::finish_drift::<1, true>(storage::view(address))
+    }
+
+    #[kernel]
+    pub fn finish_drift_svr(address: u64) {
+        dynamics::finish_drift::<2, true>(storage::view(address))
+    }
+
+    #[kernel]
+    pub fn finish_scale_nhc(address: u64, need: u32) {
+        let v = storage::view(address);
+        if cuda_device::thread::threadIdx_x() < 32 {
+            dynamics::finish::<true>(v, 1, need, 1, false, false);
+        }
+        cuda_device::thread::sync_threads();
+        dynamics::scale(v);
+    }
+
+    #[kernel]
+    pub fn finish(address: u64, mode: u32, need: u32, advance: u32, defer: u32) {
+        let parallel = cuda_device::thread::blockDim_x() > 32;
+        dynamics::finish::<true>(storage::view(address), mode, need, advance, defer != 0, parallel)
     }
 
     #[kernel]

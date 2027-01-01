@@ -1,195 +1,219 @@
 # rusty-md design philosophy
 
-**Document version 0.9**
+**Document version 0.10**
 
-rusty-md is a high-performance molecular dynamics (MD) code written in Rust for systems of **a few hundred to a few thousand atoms**. The goal is to minimize time to solution for a single trajectory, targeting **microseconds of simulated time per wall-clock day (µs/day)**.
+rusty-md is a high-performance molecular dynamics (MD) code written in Rust for systems of **a few hundred to a few thousand atoms**. The goal is to minimize time to solution for a single trajectory. The primary measure of performance is **microseconds of simulated time per wall-clock day (µs/day)**.
 
-**Think of rusty-md as a compiler for MD simulations.** Given a backend, potential, and simulation settings, select a statically specialized program for the entire MD hot loop. Aim for the performance of a hand-written loop for the same physics and hardware.
+**rusty-md is designed as a compiler for MD simulations.** A user describes the experiment in physical terms. Given the backend, potential, and simulation settings, rusty-md selects a statically specialized program for the entire MD hot loop. The aim is to match the performance of a hand-written loop for the same physics and hardware.
+
+## Specialization of the whole hot loop
+
+The backend, potential family, integrator, thermostat, and required observables determine much of the work before the first step. Rust’s generics, const generics, and macros allow specialized variants. Selecting a variant once, including its precision and determinism policies, keeps repeated dispatch out of the hot loop. Measured gains in trajectory throughput justify a larger binary.
+
+Masses, timesteps, cutoffs, and potential parameters remain runtime data. The design accommodates arbitrary valid parameter values and model dimensions within the documented limits of each potential family. Decisions that depend on the evolving state, such as when to rebuild a neighbor list, belong in the loop.
+
+The dynamics and the observation schedule together determine which quantities are needed. An NVE trajectory that records energy every 100 steps can skip energy reductions between samples. A thermostat may still need kinetic energy every step. For a fixed set of atoms, velocity Verlet needs one initial force evaluation and one per step. Observations and subsequent run segments can reuse those forces while they remain current.
+
+## Physics and execution
+
+Physical models define equations, dependencies, and state transitions. Each backend chooses data layouts, traversal, and scheduling. The physical dependencies determine where synchronization and intermediate storage are necessary. Compatible operations can share a pass over the atoms across module boundaries.
+
+Simulation state stays on the selected backend. Reusable CPU worker scratch space and GPU work buffers keep ordinary timesteps free of allocation. Neighbor-list rebuilds can grow storage when necessary.
+
+**A run boundary has no physical significance of its own.** Splitting an unchanged trajectory preserves the equations of motion, integration and thermostat state, random streams, observation schedule, and displacement history since the last neighbor-list build.
 
 ## Input language
 
-**Treat the input script as the source code of a simulation protocol.** Combine GPUMD’s concise, keyword-based commands with the scripting capabilities of LAMMPS and the structured control flow of modern programming languages.
+**The input script is the source code of a simulation protocol.** The language combines GPUMD’s concise commands with the scripting capabilities of LAMMPS and the structured control flow of modern programming languages. Descriptive keywords, named parameters, and explicit units make short inputs easy to read and longer experiments easy to follow.
 
-Prioritize human readability, conciseness, and consistency. Use descriptive keywords, named parameters, and explicit physical units. Keep simple simulations simple while allowing complex simulation protocols to be expressed directly in the input script.
-
-Use whitespace to separate arguments, newlines to terminate statements, `#` for comments, and braces to delimit blocks. Filenames, paths, element symbols, and other simple arguments require no quotation marks. Allow double quotes for arguments containing whitespace.
+Whitespace separates arguments, newlines end statements, `#` introduces a comment, and braces delimit blocks. Filenames, paths, element symbols, and other simple arguments can appear unquoted. Double quotes allow whitespace within an argument.
 
 ### Core keywords
 
-Keep the top-level vocabulary small and stable. Extend functionality through subcommands and parameters wherever possible.
+A small, stable vocabulary makes the structure of a script recognizable across different experiments. Subcommands and parameters carry the details of individual methods.
 
-| Keyword | Purpose |
-|---|---|
-| `let` | Declare variables and evaluate expressions. |
-| `system` | Define the atomic system. |
-| `region` | Define a named spatial region. |
-| `group` | Define a named group of atoms using a selection. |
-| `potential` | Specify the interatomic potential. |
-| `timestep` | Specify the integration timestep. |
-| `ensemble` | Define the statistical ensemble and thermostat. |
-| `compute` | Perform scientific calculations and analyses. |
-| `output` | Write simulation data and results. |
-| `modify` | Modify the simulation state. |
-| `run` | Advance the simulation. |
+| Keyword | Meaning |
+| --- | --- |
+| `let` | A variable and the expression that defines it |
+| `system` | The atomic system |
+| `region` | A named volume in space |
+| `group` | A named set of atoms defined by a selection |
+| `potential` | The interatomic potential |
+| `timestep` | The integration timestep |
+| `ensemble` | The statistical ensemble and thermostat |
+| `compute` | A scientific calculation or analysis |
+| `output` | Data and results to write |
+| `modify` | A change to the simulation state |
+| `run` | An interval of MD evolution |
 
 ### Variables and control flow
 
-Support arithmetic expressions, mathematical functions, comparisons, logical expressions, and standard control-flow constructs including `if`, `else`, `for`, `while`, `break`, and `continue`.
+Statements take effect in script order. An ordinary variable captures its value when the declaration executes. A `let dynamic` variable evaluates its expression on demand against the state at that point in the protocol. The output schedule has no bearing on the value of a live expression.
 
-Ordinary variables are evaluated when their declaration is executed. Dynamic variables, declared using `let dynamic`, are evaluated on demand from the current simulation state.
-
-Preserve the order of operations. Expressions must reflect the simulation state at the point of evaluation, independently of the output schedule.
+Arithmetic, mathematical functions, comparisons, and logic combine with `if`, `else`, `for`, `while`, `break`, and `continue` to express protocols that respond to the simulation.
 
 ### Atom groups, selections, and spatial regions
 
-A **region** defines a volume in 3D space. A **selection** tests a condition on an atom. A **group** names the set of atom IDs matching a selection. Geometry and membership can change independently.
+A **region** describes a volume in three dimensions. A **selection** tests a condition on an atom. A **group** names a set of atom IDs. Geometry and membership can change independently. A sphere of fixed radius can follow a moving center, and the atoms inside it can change even when the sphere stays still.
 
-Define regions using `block`, `cone`, `cylinder`, `ellipsoid`, `plane` (an oriented half-space), `prism`, and `sphere`. Combine named regions using `union`, `intersect`, `difference`, and `complement`. Include the boundary of each primitive. Overlaps in a union contribute only once. Use unwrapped Cartesian coordinates by default and allow bounded regions to repeat periodically in orthorhombic and triclinic cells.
+The primitives are `block`, `cone`, `cylinder`, `ellipsoid`, `plane` (an oriented half-space), `prism`, and `sphere`. Each includes its boundary. Named regions combine through `union`, `intersect`, `difference`, and `complement`. Overlaps in a union count once. Coordinates are unwrapped and Cartesian by default. Bounded regions can repeat periodically in orthorhombic and triclinic cells.
 
-Each geometric parameter can be fixed or dynamic. Capture ordinary values at declaration and evaluate live expressions, including `let dynamic` variables, on demand. A sphere can follow a moving center while retaining a fixed radius. Composed regions follow changes in their operands.
-
-Select atoms by element, ID, atom properties, group membership, distance to other atoms, or location inside a region. Combine conditions with `and`, `or`, and `not`. Support groups and inline selections in `compute`, `output`, and `modify` where applicable.
+Each geometric parameter can capture a value at declaration or depend on a live expression. Composed regions follow changes in their operands. Selections combine tests on element, ID, atom properties, group membership, distance to other atoms, and location inside a region using `and`, `or`, and `not`.
 
 - `group` captures the matching IDs at declaration. Only deletion removes a member. Later insertions never join the group.
-- `group dynamic` selects from the current atoms whenever used. It sees earlier insertions and deletions at the same step.
+- `group dynamic` selects from the current atoms whenever used, including the effects of earlier edits at the same step.
 
-Make the center of mass and mass-weighted radius of gyration available directly in expressions, independently of scheduled measurements. Use a consistent unwrapped image of a compact cluster across periodic boundaries. Reject circular dependencies and report a clear error if either quantity is requested for an empty group.
+Group properties, including the center of mass and mass-weighted radius of gyration, are available directly in expressions, independently of scheduled measurements. For compact clusters crossing periodic boundaries, these quantities use a consistent unwrapped representation. Circular dependencies and requests for either quantity on an empty group produce clear errors.
 
-Allow `modify insert` to sample positions uniformly within a bounded region of positive volume, even if it contains no atoms. As an example, for nanotube growth, a sphere can follow the Fe catalyst’s center of mass while a user expression converts its instantaneous radius of gyration into an insertion radius. Resolve the geometry once per insertion event and keep it fixed across placement attempts.
+Dynamic regions, selections, and groups incur computational cost only when their values are required.
+
+In a nanotube growth simulation, the insertion sphere follows the Fe cluster’s center of mass. An expression relates its radius to the cluster’s instantaneous radius of gyration. Each insertion event fixes this geometry for all placement attempts. More generally, `modify insert` can sample positions uniformly in any bounded region of positive volume, even when it contains no atoms.
 
 ### Computation, output, and modification
 
-Separate scientific analysis (`compute`), data output (`output`), and state modification (`modify`).
+A protocol distinguishes what it measures (`compute`), what it records (`output`), and what it changes (`modify`). Each can refer to a group or an inline selection where applicable.
 
-Use `compute` for operations such as radial distribution functions, mean squared displacements, self-diffusion coefficients, viscosity, etc. Allow computations to be named using `as` and their results to be referenced by other commands and expressions.
+Calculations include radial distribution functions, mean squared displacements, self-diffusion coefficients, and viscosity. A result named with `as` is available to other commands and expressions.
 
-Support the `every` modifier for scheduling recurring computations, outputs, and modifications using either physical time or MD steps. Keep computation and output frequencies independent. Without `every`, output and modification commands execute immediately.
-
-Preserve scheduled operations and accumulated measurements across consecutive run segments.
+The `every` modifier schedules recurring operations in physical time or MD steps. Measurements and output have independent frequencies. Without `every`, output and modification commands take effect immediately. Schedules and accumulated measurements continue across run segments.
 
 ### Compilation and execution
 
-Translate input scripts and Rust API calls into a common simulation specification. Analyze and validate the complete protocol before execution wherever possible. Provide clear diagnostics identifying the source location of errors.
+Input scripts and Rust API calls describe the same simulation specification. The compiler resolves static expressions and dependencies ahead of execution, checks the complete protocol wherever possible, and ties diagnostics to their source locations. Checks that depend on the evolving state take place when the relevant operation executes.
 
-Resolve static expressions and dependencies ahead of execution. Evaluate dynamic expressions only when required. Allow the compiler to specialize execution programs, combine compatible operations, reuse intermediate results, and eliminate unnecessary calculations.
-
-Share geometry, selection, and group calculations while their inputs are unchanged. A region used only for occasional insertion should add no work to intervening MD steps.
-
-Keep script parsing and interpretation outside the MD hot loop.
-
-## Specialize the whole hot loop
-
-Use Rust’s generics, const generics, macros, etc. as needed to compile variants for different backends, potential families, integrators, thermostats, and observable requirements. Resolve these choices once at setup to avoid repeated dispatch inside the loop. Favor measured gains in trajectory throughput over a smaller binary.
-
-Keep masses, timesteps, cutoffs, and NEP weights as data. Support arbitrary valid model dimensions within documented limits. Decisions that depend on the evolving state, such as when to rebuild a neighbor list, belong inside the loop.
-
-Compute quantities only when required. An NVE run sampling energy every 100 steps can skip intermediate energy reductions. A thermostat may need kinetic energy every step. For a fixed set of atoms, velocity Verlet needs one initial force evaluation and one per step. Reuse these evaluations for observations and across unchanged run segments.
-
-## Separate physics from execution
-
-Physical models define equations, dependencies, and state transitions. Each backend chooses layouts, traversal, and scheduling. Allow compatible operations to share a pass over the atoms without forcing intermediate arrays or synchronization at module boundaries.
-
-Keep simulation state resident on the backend. Reuse CPU worker scratch space and GPU work buffers so ordinary timesteps require no allocation. Neighbor-list rebuilds may grow storage as needed.
-
-Splitting an unchanged run into segments must preserve the dynamics, thermostat state, random streams, observation schedule, and neighbor-list displacement history.
+Parsing and interpretation stay outside the hot loop. The compiler can combine compatible operations, omit unused work, and share geometry, selection, and group calculations while their inputs remain unchanged.
 
 ## Variable particle count
 
-Treat the active atom count as runtime data. Keep it fixed within each MD segment and allow insertion and deletion between segments. Retain the specialized program, prepared potential, backend resources, and persistent CPU worker team across changes. Allow the protocol to introduce species supported by the potential even if they are absent initially.
+The active atom count is runtime data, fixed within each MD execution segment. A single `run` can contain multiple segments separated by particle insertions or deletions. Changes in atom count alone do not require a new specialized program.
 
-Keep storage capacity separate from the active atom count. Grow storage as needed between segments without adding work to ordinary timesteps.
+Insertions and deletions preserve the prepared potential, backend resources, and persistent CPU worker team. Any species supported by the potential can enter the system, including species absent initially.
 
-Allow higher-level programs to combine specialized MD and for example Monte Carlo phases that share backend-resident state. As an example, rejected trials must leave the physical state and cached forces unchanged. After insertion or deletion, ensure that neighbor data, forces, kinetic energy, degrees of freedom, and thermostat state are consistent with the new system and the simulation protocol before MD resumes.
+Storage capacity can grow independently of the active count between segments, keeping that cost out of ordinary timesteps.
+
+The same design accommodates protocols that alternate MD and Monte Carlo phases on shared backend-resident state. A rejected trial leaves the physical state and cached forces unchanged. After an accepted edit, neighbor data, forces, kinetic energy, degrees of freedom, and thermostat state all reflect the new system and the protocol before MD resumes.
 
 ### Atom IDs
 
-Give each atom a unique integer ID. If the initial extended XYZ frame declares an `id` property (`id:I:1`), preserve its values exactly. Reject missing, malformed, or duplicate IDs when the property is declared. If it is absent, assign IDs from 1 to N in the order the atoms appear in the file.
+An atom’s unique integer ID survives reordering, population changes, and run boundaries. The initial extended XYZ frame can supply IDs through the `id` property (`id:I:1`). These values are preserved exactly. Missing, malformed, or duplicate entries in a declared ID field are errors. Without the field, IDs run from 1 to N in file order.
 
-Keep IDs stable across run segments, internal reordering, and changes in atom count. Give each inserted atom a fresh ID and never reuse a deleted atom’s ID within the trajectory. Write `id:I:1` in every extended XYZ output frame.
+Each inserted atom receives a fresh ID. Deleted IDs remain retired for the rest of the trajectory. Every extended XYZ output frame includes `id:I:1`.
 
 ## Execution backends
 
-All backends must preserve the physics, command order, requested observables, and accuracy requirements of a given protocol. Reject unsupported combinations of potential, integrator, and ensemble at setup.
+**A protocol has the same scientific meaning on every backend.** The physics, order of commands, and requested observables are independent of hardware. Incompatible combinations of potential, integrator, and ensemble are errors at setup.
 
-- **Portable CPU** runs across architectures without requiring a specific SIMD instruction set.
-- **AVX-512** targets the AVX-512 subsets of the AMD Zen 5 (`znver5`) ISA profile. Isolate specialized instructions from portable code and verify CPU and operating system support at setup.
-- **NVIDIA CUDA** keeps numerical state in NVIDIA GPU memory and runs all numerical work on NVIDIA GPUs.
+### Native execution and feature parity
 
-The same GPU execution requirements apply to future backends such as **AMD ROCm**.
+A simulation feature is complete only when it runs natively on every supported backend, with correctness tests and performance measurements for each. The same standard applies to existing features when a new backend joins rusty-md.
 
-### Feature parity and native execution
+This covers potentials, integrators, ensembles, thermostats, neighbor lists, analyses, groups, selections, regions, particle edits, and all other simulation features. Even a single frequent measurement can dominate a trajectory if it moves data off the device. For example, a radial distribution function (RDF) uses SIMD where beneficial on AVX-512 and runs entirely on the GPUs with CUDA/ROCm.
 
-**Every simulation feature must be implemented for every supported backend.** This includes potentials, integrators, ensembles, thermostats, neighbor lists, scientific computations and analyses, atom groups, selections, spatial regions, particle modifications, and any other simulation-related functionality.
+Backends can share mathematics, algorithms, and Rust code through specialization. Scientific work always stays on the selected backend, with no silent fallback to a generic CPU implementation. Parsing, protocol compilation, file I/O, and formatting results are common host responsibilities.
 
-Implement these operations natively on the selected backend. For example, radial distribution function (RDF) computation must exploit SIMD where beneficial on AVX-512 and run entirely on the GPU with CUDA.
+### Portable CPU
 
-Share algorithms, mathematical expressions, and implementation code across backends wherever appropriate through generics, macros, and other specialization mechanisms. Never silently fall back to another backend or route performance-sensitive operations through a generic CPU implementation.
+**Portable CPU is the deterministic, double-precision (FP64) reference.** Its value comes from being easy to inspect, verify, and run across architectures without a required SIMD instruction set. Efficient algorithms, memory access, and parallel execution keep it useful for production trajectories as well as validation.
 
-Backend-independent functionality, such as input parsing, protocol compilation, file I/O, and formatting and writing results, may use a shared host-side implementation.
+### AVX-512
 
-Consider a simulation feature complete only when it has been implemented, validated, and performance-tested on every supported backend. Apply the same requirement to existing features when introducing a new backend.
+This backend targets the AVX-512 subsets of the AMD Zen 5 (`znver5`) ISA profile. Hardware-specific instructions stay isolated from portable code. Availability depends on both CPU and operating system support, verified at setup.
+
+The best choice of what to vectorize varies by phase. Several atomic environments may fit well together in one phase, while descriptor channels within a single environment may fill the SIMD lanes more effectively in another. Precision choices also affect how much work fits in registers and cache.
+
+### NVIDIA CUDA
+
+A small system may have too few atoms to keep a GPU busy. Parallelism within each environment then becomes especially valuable. For machine learning interatomic potentials (MLIPs), this may include parallelism across neighbors, descriptor channels, hidden neurons, and other model-specific dimensions.
+
+Keeping intermediate values in registers or shared memory can reduce memory traffic. Fusing operations can also increase register pressure. During differentiation, recomputing a per-neighbor quantity may cost less than storing and rereading it. The balance depends on the model, precision, and hardware, and ultimately shows up in the cost of a complete timestep.
+
+### AMD ROCm (future)
+
+A future ROCm backend would share CUDA’s scientific requirements and GPU residency model. The best division of work across wavefronts and workgroups, and the benefits of mixed precision, kernel fusion, and shared memory reuse, depend on the target AMD hardware.
 
 ### Parallel execution
 
-**Use one execution path per backend, independent of CPU worker count or GPU count.** Vary the distribution of work by phase. Exploit parallelism across atoms and within each atomic environment. For small systems, NEP can expose additional parallelism across neighbors, descriptor channels, and hidden neurons.
+A single execution path per backend serves any supported CPU worker count or GPU count. The distribution of work can vary by phase, both across atoms and within each environment.
 
-Each CPU simulation creates one fixed worker team at setup and reuses it across all timesteps and run segments. Every threaded phase shares this team. Never spawn threads in the hot loop or create separate pools per phase. Vary active participation and run a phase serially when that is faster.
+A CPU simulation creates one fixed worker team at setup and shares it across all threaded phases, timesteps, and run segments. This keeps thread creation out of the hot loop. The number of active workers can vary by phase, down to one when serial execution is faster.
 
-When several GPUs advance one trajectory, exchange data directly between GPUs without staging it in host memory. Preserve atom IDs and count every physical contribution exactly once as work moves between devices.
+When several GPUs advance one trajectory, they exchange data directly through peer connections. Work can move between devices while atom IDs remain stable and each physical contribution counts exactly once.
 
-### GPU execution starts at setup
+### GPU residency
 
-**The GPUs perform all numerical work from initialization through final analysis.** The host handles input parsing, protocol compilation, high-level control, and I/O.
+**GPU execution begins at initialization and extends through final analysis.** The host orchestrates the protocol. The GPUs own the working state and perform all numerical simulation work.
 
-- At setup, generate velocities when requested, build the initial neighbor list, and evaluate the initial forces on the GPU.
-- Run the entire MD hot loop on the GPU, including integration, force evaluation, thermostat updates, random draws, and reductions. Decide when to rebuild the neighbor list and perform the rebuild on the GPU.
-- Compute observables, evaluate expressions that depend on simulation state, and perform particle modifications on the GPU. For example, the GPU can compute the Fe cluster’s center of mass and radius of gyration and sample a position in the resulting insertion sphere without a host round trip.
+The GPUs generate initial velocities when requested, build the first neighbor list, and evaluate the initial forces. During MD they handle integration, forces, thermostat updates, random draws, and reductions. They decide when to rebuild the list and perform the rebuild.
 
-Retain device resources and compatible state across run segments, ensemble changes, and particle edits. Limit host transfers to inputs, essential control information, and requested results. Minimize kernel launch overhead and avoid host synchronization on ordinary timesteps. Allow asynchronous execution while preserving the order in which script commands observe and modify state.
+The same principle extends to observables, expressions that read simulation state, and particle edits. In the nanotube example, the GPUs can compute the catalyst’s center of mass and radius of gyration and sample a position in the resulting sphere without a host round trip.
 
-Check device capabilities, available memory, and required peer connectivity at setup and whenever requirements change, including when atom or neighbor storage grows. If a requirement cannot be met, stop with a clear diagnostic. Never fall back to CPU computation or host storage for working data.
+Device resources and compatible state persist across run segments, ensemble changes, and particle edits. Host transfers are limited to inputs, essential control information, and requested results. Small systems are particularly sensitive to launch overhead and host synchronization. The design favors few launches and asynchronous execution while preserving the order in which commands observe and change state.
+
+Device capabilities, available memory, and required peer connectivity are checked at setup and whenever requirements change, including growth of atom or neighbor storage. An unmet requirement stops the run with a clear diagnostic. Working data and computation stay on the GPUs.
+
+## Numerical precision
+
+**Precision and determinism are independent choices.** Portable CPU uses FP64 throughout. For AVX-512, CUDA, and future ROCm backends, mixed precision offers a way to increase throughput where the physics permits it. Storage, arithmetic, and accumulation can each benefit from a different precision in the same calculation.
+
+Positions, velocities, integration, and thermostat state favor FP64 because their errors can carry into every subsequent step. For MLIPs, one possibility is single precision (FP32) for computationally expensive operations such as descriptor construction, neural network evaluation, and differentiation, with FP64 accumulation of forces and global observables. Accuracy and stability determine where higher precision remains essential.
+
+## Determinism and reproducibility
+
+**Portable CPU guarantees bitwise reproducibility at a fixed worker count.** Given the same inputs, seeds, executable, hardware, and floating-point environment, repeated runs reproduce the simulation state and numerical observations bit for bit. Worker scheduling and equivalent splits into run segments leave that result unchanged.
+
+Changing the worker count can change the grouping of floating-point sums. Neither CPU backend guarantees bitwise agreement across worker counts.
+
+AVX-512, CUDA, and future ROCm backends allow nondeterministic execution when it improves throughput. Atomic force updates and parallel reductions may add contributions in different orders. Every contribution still counts exactly once.
+
+For a given physical state, every backend respects the same cutoff and boundary rules, periodic image identities, atom IDs, and order of scheduled actions. Over time, roundoff can lead to different trajectories and therefore different decisions based on the evolving state.
+
+Random draws belong to a seed and a simulation event. Distinct stochastic operations, occurrences, and sampling attempts have distinct random draw identities, preserved across equivalent run segments. Stable atom IDs identify per-atom draws, and the absolute MD step identifies a global stochastic velocity rescaling (SVR) event. A given event receives the same draws regardless of worker count, GPU count, work distribution, or output frequency.
 
 ## Physical conventions
 
 ### Dynamics and observables
 
-Use Å, fs, amu, eV, and K. Use the same degrees of freedom for temperature and thermostatting. For unconstrained dynamics, this gives 3N degrees of freedom for N active atoms. Sample kinetic quantities after the full integration step, including any thermostat scaling.
-
-Tie random draws to the seed and simulation event. Use stable atom IDs for per-atom draws and the absolute MD step for global stochastic velocity rescaling (SVR). Changing the worker count, GPU count, work distribution, or output frequency must leave the draws for a given event unchanged.
+The units are Å, fs, amu, eV, and K. Temperature and thermostatting share the same degrees of freedom, giving 3N for N active atoms in unconstrained dynamics. Kinetic observations describe the state after the full integration step, including thermostat scaling.
 
 ### Interatomic potentials
 
-Map atoms to the model’s species indices by chemical symbol, even when only a subset of species is present. Honor the model’s cutoffs and optional terms. For NEP4, these include global or species-specific radial and angular cutoffs, `l_max` switches, and any specified ZBL repulsion. Document limits and reject unsupported models at setup. Treat neighbor counts in model files as storage hints and accommodate larger environments.
+Chemical symbols determine the mapping to model species indices, even when only a subset of species is present. The model defines its cutoffs and optional terms. For NEP4 these include global or species-specific radial and angular cutoffs, `l_max` switches, and any specified ZBL repulsion. Support limits are explicit, and unsupported models fail at setup. For NEP4, neighbor counts in model files are storage hints. The physical cutoffs determine the complete atomic environment.
 
-Apply physical cutoffs using current distances. For truncated, unshifted pair potentials, use the original energy and force strictly inside the cutoff. Both vanish at and beyond it.
+Physical cutoffs apply to current distances. A truncated, unshifted pair potential retains the original energy and force strictly inside the cutoff. Both vanish at and beyond it.
 
 ### Periodic neighbors
 
-Include every periodic image required by the interaction, excluding only the atom’s own zero image. Preserve image identities across boundary crossings. Full lists, half lists, and equivalent representations must count each physical contribution exactly once and provide complete local environments for many-body potentials.
+Every periodic image required by the interaction belongs to the local environment, excluding only the atom’s own zero image. Image identities survive boundary crossings. Full lists, half lists, and other representations are equivalent when each physical contribution counts exactly once and every many-body environment is complete.
 
-When using a buffered Verlet list in a fixed orthorhombic or triclinic cell, include all images at or within the applicable cutoff plus a configurable skin. Rebuild before force evaluation if any atom’s unwrapped displacement since the last build exceeds half the skin.
+In a fixed orthorhombic or triclinic cell, a buffered Verlet list covers all images at or within the applicable cutoff plus a configurable skin. If any atom’s unwrapped displacement since the last build exceeds half the skin, the list is rebuilt before the next force evaluation.
 
-## Validate correctness
+## Scientific validation
 
-Check energies, forces, and virials against independent double-precision references using documented absolute and relative tolerances, including for approximate math and reduced precision. Test neighbor coverage against exhaustive image enumeration.
+Backends that share code can also share an error. Independent double-precision references provide a check on Portable CPU itself. Validation of each optimized backend compares its results with both at identical coordinates. Each precision policy has documented, justified absolute and relative tolerances for energies, force components, and virials. These apply across systems and hardware, including paths that use approximate math.
 
-Away from cutoff discontinuities, check forces by finite differences of energy. Check the total configurational virial (eV) by deforming cell and positions together. For `r′ = (I + ε)r`, verify `W[a,b] = −∂U/∂ε[b,a]` at zero deformation.
+Energy derivatives provide a second check away from cutoff discontinuities. Finite differences of energy with respect to atomic positions test forces. Deforming the cell and positions together tests the total configurational virial in eV. For `r′ = (I + ε)r`, the convention is `W[a,b] = −∂U/∂ε[b,a]` at zero deformation.
 
-Compare short-time integration, NVE conservation, and NVT statistics across backends, CPU worker counts, and GPU counts. Apply the same documented tolerances across configurations. Account for energy jumps when pairs cross unshifted cutoffs. Long trajectories may diverge even when both implementations are correct.
+Long trajectories can diverge even when both implementations are correct. Short-time integration, NVE energy drift, NVT statistics, and relevant physical observables reveal different kinds of error across backends, worker counts, and GPU counts. NVE drift estimates account for energy jumps at unshifted cutoffs. Repeated nondeterministic runs expose systematic bias and excessive variability.
 
-Test geometry and membership independently, including boundary points, overlapping regions, periodic crossings, particle edits, and split runs. Verify that changing the distribution of work preserves atom identities and the random draws assigned to each event.
+Portable CPU reproducibility is tested bit for bit at each fixed worker count. Comparisons across worker counts on either CPU backend use numerical tolerances at identical physical states. Atom identities and random draws for a given event remain exact when the distribution of work changes.
 
-Prefer safe Rust. Isolate `unsafe` operations behind narrow interfaces with documented safety invariants.
+Exhaustive image enumeration provides an independent test of neighbor coverage. Separate tests of geometry and membership cover boundary points, overlapping regions, periodic crossings, particle edits, and split runs.
 
-## Benchmarking and performance optimization
+Safe Rust is the default. Narrow interfaces with documented safety invariants keep `unsafe` operations open to review.
 
-**Optimizations must generalize across supported potential parameterizations and system sizes.** Use hardware capabilities and workload properties such as neighbor populations and descriptor dimensions. Never hard-code execution paths, worker counts, or tuning tables for particular benchmark systems, atom counts, NEP models, or parameter combinations.
+## Performance and benchmarking
 
-Measure complete timesteps, including rebuilds, synchronization, and reductions. Report wall time per step, µs/day (1 fs timestep), and variability across repeated runs under matched settings and hardware budgets. Use kernel timings to locate bottlenecks.
+**The measure of an optimization is how much sooner a scientifically valid trajectory finishes.** Kernel timings locate bottlenecks. Complete timesteps reveal whether the gain survives neighbor rebuilds, synchronization, and reductions.
 
-For GPU runs, also time complete scripted trajectories from setup through final output, including completion of asynchronous work. Report setup time separately. Track peak memory per GPU, host–device transfers, inter-GPU communication, and synchronization. Measure how a single trajectory scales as the GPU count changes.
+A useful comparison reports wall time per step, µs/day at the actual timestep and normalized to 1 fs, and variability across repeated runs with matched settings and hardware budgets. Precision, determinism, and validation results give those numbers their scientific context.
 
-Check gains and regressions on systems and models held out from tuning. Vary size, composition, geometry, and NEP parameterization. When performance is equivalent, prefer the simpler design.
+On every backend, end-to-end benchmarks measure complete scripted simulations from initialization through final output, including scheduled computations, particle modifications, and completion of asynchronous work. Setup time is reported separately.
+
+For GPUs, peak memory per device, host–device transfers, inter-GPU communication, and synchronization help explain how a single trajectory scales across GPU counts.
+
+**Performance gains need to generalize across supported system sizes and potential parameterizations.** Hardware capabilities, neighbor populations, and descriptor dimensions can guide algorithm selection and work distribution. Hard-coded paths, worker counts, or tuning tables for specific benchmarks, atom counts, MLIPs, or parameter combinations fall outside this design.
+
+Systems and models held out from tuning reveal gains and regressions across sizes, compositions, geometries, and MLIP parameterizations. Once accuracy and reproducibility are established, the goal is the highest trajectory throughput across representative workloads. When performance is equivalent, the simpler design wins.
 
 ## References
 
@@ -209,5 +233,7 @@ Check gains and regressions on systems and models held out from tuning. Vary siz
 | Many-body forces and virials | Z. Fan et al., [Phys. Rev. B **92**, 094301 (2015)](https://doi.org/10.1103/PhysRevB.92.094301). |
 | Nosé–Hoover chains | G. J. Martyna, M. L. Klein and M. Tuckerman, [J. Chem. Phys. **97**, 2635–2643 (1992)](https://doi.org/10.1063/1.463940). |
 | Stochastic velocity rescaling | G. Bussi, D. Donadio and M. Parrinello, [J. Chem. Phys. **126**, 014101 (2007)](https://doi.org/10.1063/1.2408420). |
+| Mixed precision in MD | P. Eastman et al., [PLoS Comput. Biol. **13**, e1005659 (2017)](https://doi.org/10.1371/journal.pcbi.1005659). |
+| Reproducible summation | Ahrens, Demmel, and Nguyen, [ACM Trans. Math. Softw. **46**, Article 22 (2020)](https://doi.org/10.1145/3389360). |
 | Physical validation | P. T. Merz and M. R. Shirts, [PLoS ONE **13**, e0202764 (2018)](https://doi.org/10.1371/journal.pone.0202764). |
 | Performance measurement | T. Hoefler and R. Belli, [*Scientific Benchmarking of Parallel Computing Systems*](https://doi.org/10.1145/2807591.2807644), SC15 (2015). |

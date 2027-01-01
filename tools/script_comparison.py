@@ -46,10 +46,10 @@ class Script:
     protocol: Protocol | None = None
 
 
-def scripts(label, root, models, steps):
+def scripts(label, root, models, steps, *, slab_root=None):
     name, _, mode = label.partition(".")
     if mode:
-        case = Protocol(models, root, name, "io" if mode == "io" else "plain", steps)
+        case = Protocol(models, slab_root or root, name, "io" if mode == "io" else "plain", steps)
         intervals = (0, 5 if name == "exchange" else 100) if mode == "rdf" else (-1,)
         for period in intervals:
             if mode == "io":
@@ -84,7 +84,7 @@ def command(script, binary, backend, workers):
     return [str(binary), *cli_args(backend, workers), script.source.name]
 
 
-def measure(script, binary, backend, workers, checks, rep, label):
+def measure(script, binary, backend, workers, checks, rep, label, suffix=""):
     root, case = script.source.parent, script.protocol
     rdf = ""
     if case and script.interval == -1:
@@ -93,7 +93,7 @@ def measure(script, binary, backend, workers, checks, rep, label):
         state = hashlib.sha256(b"".join((root / p).read_bytes() for p in FILES)).hexdigest()
     elif case:
         ns, _, size, state, rdf = rdf_protocol.measure(
-            binary, backend, workers, root, case, script.interval, checks)
+            binary, backend, workers, root, case, script.interval, checks, suffix)
         wall = ns * 1e-9
         output = ["movie.xyz", "thermo.txt"] + (["rdf.txt"] if rdf else [])
     else:

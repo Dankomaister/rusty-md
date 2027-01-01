@@ -25,7 +25,7 @@ trap 'rm -rf -- "$work"' EXIT
 if [[ -z "${RMD_EXACT_INPUT:-}" ]]; then
     export RMD_EXACT_INPUT="$work/exact.bin"
     python3 -B tools/check_exact.py --cases 6000 --translations 3000 --grids 3000 --bonds 6000 \
-        --write "$RMD_EXACT_INPUT"
+        --screens 6000 --tilted-screens 6000 --write "$RMD_EXACT_INPUT"
 fi
 # Unless supplied with additional fitted controls, generate public
 # 3/10/18-element inputs and exact per-pair image sets from scratch.

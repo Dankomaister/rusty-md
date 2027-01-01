@@ -1,14 +1,18 @@
 //! Single-origin correlation histories, stress integration and RDF shell
 //! membership. The state record and averaged outputs remain on the device.
 use super::reduction::{LANES, count_warp, sum_from};
-use super::{force::index, geometry::*, storage::*};
+use super::{
+    force::{index, slabs},
+    geometry::*,
+    storage::*,
+};
 use crate::{
     KB, MASS_VELOCITY_TO_EV, Vec3, exact,
     geometry::{add, dot, mul, sub},
     positive,
 };
 use cuda_core::DeviceCopy;
-use cuda_device::warp;
+use cuda_device::{thread, warp};
 
 pub(super) const RDF: u32 = 1;
 pub(super) const MSD: u32 = 2;
@@ -311,7 +315,29 @@ pub(super) fn measure(v: &View, m: &Meter, mask: u64, selected: u64, edits: u64,
         r.lag = now - r.start;
     }
     m.error.set(0, r.error);
-    m.record.set(0, r);
+    // Slot zero stays visible to expressions. An RDF sample needs a
+    // candidate until normalization has succeeded in every block.
+    m.record.set(usize::from(m.kind == RDF && init == 0), r);
+}
+
+/// The bin count denotes an outside image. Only a shell ambiguity
+/// needs a second pass with the exact predicate.
+#[inline(always)]
+fn shell(m: &Meter, d2: f64, size: f64) -> Option<usize> {
+    let e = 64. * f64::EPSILON * size;
+    if d2 > (m.param + e).powi(2) {
+        return Some(m.bins);
+    }
+    let scale = m.bins as f64 / m.param;
+    let scaled = d2.sqrt() * scale;
+    let guard = e * scale;
+    if scaled > m.bins as f64 + guard {
+        Some(m.bins)
+    } else if !scaled.is_finite() || (scaled - scaled.round()).abs() <= guard {
+        None
+    } else {
+        Some(scaled as u32 as usize)
+    }
 }
 
 #[inline(always)]
@@ -324,10 +350,9 @@ fn add_image<const REPLAY: bool>(
     deferred: bool,
 ) -> bool {
     let n = maxabs(image);
-    let mut k = m.bins;
     let deferred = deferred || (n != 0. && (n > 8. || c.defect > 1e-10));
-    let uncertain = if deferred {
-        true
+    let bin = if deferred {
+        None
     } else {
         let d = if n == 0. {
             sub(b, a)
@@ -344,34 +369,83 @@ fn add_image<const REPLAY: bool>(
             );
             maxabs(a).max(maxabs(b)).max(n * maxabs(span)).max(m.param)
         };
-        let e = 64. * f64::EPSILON * size;
-        if d2 > (m.param + e).powi(2) {
-            return false;
-        }
-        let scale = m.bins as f64 / m.param;
-        let scaled = d2.sqrt() * scale;
-        let guard = e * scale;
-        if scaled > m.bins as f64 + guard {
-            return false;
-        }
-        if !REPLAY {
-            k = scaled as u32 as usize;
-        }
-        !scaled.is_finite() || (scaled - scaled.round()).abs() <= guard
+        shell(m, d2, size)
     };
-    if uncertain {
-        if !REPLAY {
-            return true;
-        }
-        k = exact::shell(a, b, image, &c.h, m.param, m.bins);
-    }
+    let k = match bin {
+        Some(_) if REPLAY => return false,
+        Some(k) => k,
+        None if REPLAY => exact::shell(a, b, image, &c.h, m.param, m.bins),
+        None => return true,
+    };
     if k < m.bins {
         m.counts.increment(k);
     }
     false
 }
 
-pub(super) const RDF_THREADS: usize = 128;
+/// Two candidate shifts per axis suffice when the radius is strictly
+/// below one period. Reuse six squared components for the eight corners.
+/// A flagged lane replays the general search with the same shell guard.
+#[inline(always)]
+fn corners(m: &Meter, a: Vec3, b: Vec3, h: Vec3, center: Vec3) -> bool {
+    let d = sub(b, a);
+    let lo = center.map(f64::floor);
+    let low: Vec3 = std::array::from_fn(|k| (d[k] + lo[k] * h[k]).powi(2));
+    let high: Vec3 = std::array::from_fn(|k| (d[k] + (lo[k] + 1.) * h[k]).powi(2));
+    let extent = maxabs(h);
+    let size = maxabs(a).max(maxabs(b)).max(m.param);
+    let outer = (m.param + 64. * f64::EPSILON * size.max(8. * extent)).powi(2);
+    let mut retry = false;
+    for bits in 0..8 {
+        let upper = |k: usize| bits & (1 << k) != 0;
+        let sq: Vec3 = std::array::from_fn(|k| if upper(k) { high[k] } else { low[k] });
+        let d2 = sq[0] + sq[1] + sq[2];
+        if d2 <= outer {
+            let image: Vec3 = std::array::from_fn(|k| if upper(k) { lo[k] + 1. } else { lo[k] });
+            let n = maxabs(image);
+            let bound = if n == 0. {
+                m.param
+            } else {
+                size.max(n * extent)
+            };
+            match shell(m, d2, bound) {
+                Some(k) if k < m.bins => m.counts.increment(k),
+                None => retry = true,
+                _ => {}
+            }
+        }
+    }
+    retry
+}
+
+#[inline(always)]
+fn single_shell(c: &Cell, limit: f64, half: f64) -> bool {
+    c.single != 0 && limit < half * (1. - 64. * c.defect)
+}
+
+pub(super) fn rdf_index(v: &View, m: &Meter) {
+    if v.failed() {
+        return;
+    }
+    let sample = m.record.get(1);
+    if sample.error != 0 || sample.listed != 0 {
+        return;
+    }
+    let c = v.cell.get(0);
+    let half = 0.5 * c.h[0][0].abs().min(c.h[1][1].abs()).min(c.h[2][2].abs());
+    if single_shell(&c, m.param * (1. + 4. * f64::EPSILON), half) {
+        slabs::fill(v, &c, m.param);
+    }
+}
+
+#[inline(always)]
+fn closest(c: &Cell, d: Vec3, half: f64) -> Vec3 {
+    if maxabs(d) < half {
+        [0.; 3]
+    } else {
+        std::array::from_fn(|k| (-d[k] * c.inv[k][k]).round())
+    }
+}
 
 /// One owner per unordered pair, all its images. The first pass resolves
 /// ordinary shells without the register or stack footprint of exact
@@ -381,8 +455,10 @@ pub(super) fn histogram<const REPLAY: bool>(v: &View, m: &Meter, mask: u64) {
     if v.failed() {
         return;
     }
-    let row = index() / RDF_THREADS;
-    if row >= v.n || m.record.get(0).error != 0 || !member(mask, row) {
+    let row = thread::blockIdx_x() as usize;
+    let offset = thread::threadIdx_x() as usize;
+    let threads = thread::blockDim_x() as usize;
+    if row >= v.n || m.record.get(1).error != 0 || !member(mask, row) {
         return;
     }
     let lane = warp::lane_id() as usize;
@@ -392,26 +468,42 @@ pub(super) fn histogram<const REPLAY: bool>(v: &View, m: &Meter, mask: u64) {
     let c = v.cell.get(0);
     let a = v.p.get(row);
     let mut replay = false;
-    if m.record.get(0).listed != 0 {
+    if m.record.get(1).listed != 0 {
         let rank = owner(v, row);
-        let mut k = index() % RDF_THREADS;
+        let mut k = offset;
         while k < v.degree.get(row) as usize {
             let e = rank.edge.get((row - rank.begin) * rank.stride + k);
-            if e.j > row && member(mask, e.j) {
-                replay |= add_image::<REPLAY>(m, &c, a, v.p.get(e.j), e.shift, false);
+            if e.j() > row && member(mask, e.j()) {
+                replay |= add_image::<REPLAY>(m, &c, a, v.p.get(e.j()), e.shift, false);
             }
-            k += RDF_THREADS;
+            k += threads;
         }
     } else {
-        let mut j = row + 1 + index() % RDF_THREADS;
         let h = [c.h[0][0], c.h[1][1], c.h[2][2]];
         let half = 0.5 * h[0].abs().min(h[1].abs()).min(h[2].abs());
         let limit = m.param * (1. + 4. * f64::EPSILON);
         // As in the diagonal builder, resolve only translations for
         // which rounding cannot affect any admitted image.
-        let one = c.single != 0 && limit < half * (1. - 64. * c.defect);
+        let one = single_shell(&c, limit, half);
+        if !REPLAY && one && !v.slabs.is_null() && threads == 32 {
+            let mut candidates = slabs::Candidates::<true>::new(v, row);
+            while let Some((j, admitted)) = candidates.next(lane) {
+                if admitted && j > row && j < v.n && member(mask, j) {
+                    let b = v.p.get(j);
+                    let image = closest(&c, sub(b, a), half);
+                    replay |= add_image::<false>(m, &c, a, b, image, false);
+                }
+            }
+            // Sparse words can move partners between lanes. Revisit
+            // the entire row in natural order, counting only ambiguities.
+            let any = warp::any_sync(u32::MAX, replay);
+            if lane == 0 {
+                v.packed.masks().set(row, if any { u32::MAX } else { 0 });
+            }
+            return;
+        }
         let outer = h.map(|x| (x.abs() - limit) * (1. - 4. * f64::EPSILON));
-
+        let mut j = row + 1 + offset;
         while j < v.n {
             if member(mask, j) {
                 let b = v.p.get(j);
@@ -419,18 +511,24 @@ pub(super) fn histogram<const REPLAY: bool>(v: &View, m: &Meter, mask: u64) {
                 if one {
                     let far = |k: usize| d[k].abs() > limit && d[k].abs() < outer[k];
                     if far(0) || far(1) || far(2) {
-                        j += RDF_THREADS;
+                        j += threads;
                         continue;
                     }
-                    let mut image = [0.; 3];
-                    if maxabs(d) >= half {
-                        for i in 0..3 {
-                            image[i] = (-d[i] * c.inv[i][i]).round();
-                        }
-                    }
+                    let image = closest(&c, d, half);
                     if maxabs(image) <= 8. {
                         replay |= add_image::<REPLAY>(m, &c, a, b, image, false);
-                        j += RDF_THREADS;
+                        j += threads;
+                        continue;
+                    }
+                }
+                // At most seven periods and a residual below 1e-10
+                // bound the fractional error by 1e-9 per component.
+                // Leave a 1e-6 margin to the next excluded integer.
+                if !REPLAY && c.diagonal != 0 && c.defect < 1e-10 && m.param < half * (2. - 2e-6) {
+                    let center = std::array::from_fn(|k| -d[k] * c.inv[k][k]);
+                    if maxabs(center) <= 7. {
+                        replay |= corners(m, a, b, h, center);
+                        j += threads;
                         continue;
                     }
                 }
@@ -438,7 +536,7 @@ pub(super) fn histogram<const REPLAY: bool>(v: &View, m: &Meter, mask: u64) {
                 let deferred = distant(&c, center);
                 if !REPLAY && deferred {
                     replay = true;
-                    j += RDF_THREADS;
+                    j += threads;
                     continue;
                 }
                 let range = if REPLAY && deferred {
@@ -455,7 +553,7 @@ pub(super) fn histogram<const REPLAY: bool>(v: &View, m: &Meter, mask: u64) {
                     }
                 }
             }
-            j += RDF_THREADS;
+            j += threads;
         }
     }
     if !REPLAY {
@@ -471,7 +569,7 @@ pub(super) fn average(v: &View, m: &Meter) {
         return;
     }
     let k = index();
-    let r = m.record.get(0);
+    let r = m.record.get(1);
     if k >= m.bins || r.error != 0 {
         return;
     }
@@ -486,5 +584,19 @@ pub(super) fn average(v: &View, m: &Meter) {
         m.error.raise(0, 6);
         return;
     }
-    m.values.set(k, next);
+    // Reuse the consumed counts for candidate means.
+    m.counts.set(k, next.to_bits());
+}
+
+pub(super) fn commit_rdf(v: &View, m: &Meter) {
+    if v.failed() || m.error.read(0) != 0 {
+        return;
+    }
+    let k = index();
+    if k == 0 {
+        m.record.set(0, m.record.get(1));
+    }
+    if k < m.bins {
+        m.values.set(k, f64::from_bits(m.counts.get(k)));
+    }
 }

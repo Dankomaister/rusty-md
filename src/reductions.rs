@@ -89,7 +89,17 @@ impl Cpu {
                 max = max.max(dot(f, f));
             }
         }
-        max.sqrt()
+        if max.is_normal() {
+            return max.sqrt();
+        }
+        // A squared maximum of zero can hide nonzero components.
+        // Revisit only exceptional reductions, with the original mask.
+        forces
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| mask.is_none_or(|m| m[i] != 0))
+            .map(|(_, &f)| crate::geometry::force_norm(f))
+            .fold(0., f64::max)
     }
 }
 

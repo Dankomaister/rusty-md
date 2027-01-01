@@ -113,11 +113,14 @@ impl Table {
     pub fn fail(&self, err: u32) {
         self.error.raise(0, err);
     }
+    pub fn enabled(&self, guard: u32) -> bool {
+        guard == 0 || self.values.get(guard as usize - 1).lo != 0
+    }
     pub fn active(&self, guard: u32) -> bool {
-        self.error.read(0) == 0 && (guard == 0 || self.values.get(guard as usize - 1).lo != 0)
+        self.error.read(0) == 0 && self.enabled(guard)
     }
     pub fn skip(&self, op: Op) -> bool {
-        self.error.read(0) != 0 || (op.guard != 0 && self.values.get(op.guard as usize - 1).lo == 0)
+        !self.active(op.guard)
     }
     pub fn operand(&self, op: Op) -> Scalar {
         if op.d == 0 {
@@ -155,10 +158,7 @@ fn property(v: &View, i: usize, kind: usize) -> f64 {
             let u = v.v.get(i);
             dot(u, u).sqrt()
         }
-        11 => {
-            let f = v.f.get(i);
-            dot(f, f).sqrt()
-        }
+        11 => crate::geometry::force_norm(v.f.get(i)),
         _ => {
             let u = v.v.get(i);
             0.5 * MASS_VELOCITY_TO_EV * v.atom.get(i).mass * dot(u, u)

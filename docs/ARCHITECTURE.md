@@ -34,7 +34,7 @@ The force buffer, unwrapped coordinates, displacement reference, control state a
 
 The [language compiler](../src/protocol/compile.rs) and Rust constructors produce a [`SimulationSpec`](../src/simulation/spec.rs) containing the initial system, interaction model, timestep, skin and ensemble. The backend and team size enter when starting it. The compiler resolves names to slots, folds constants, converts units, reads the inputs and checks both arms of conditionals. A [forward pass](../src/protocol/preflight.rs) checks known atom IDs and the first deadlines at which results become available. It drops facts that depend on runtime control flow.
 
-For recurring deletions of a fixed or captured ID, a [timeline pass](../src/protocol/preflight/timeline.rs) tracks the remaining steps to the second firing relative to registration. It also keeps the earliest known deletion per concrete ID or captured value. Each assignment from a live lookup gets a fresh identity. Copies share that identity. The [capture table](../src/protocol/expr/capture.rs) gives the same number to a pure operation on the same ordered operand versions. It distinguishes integer operands from binary64 bit patterns. A chain of assignments like `let x = x + x` needs only one new operation per visit. At a join, two slots still agree if they agree on each incoming edge. This is checked separately for IDs and arithmetic operands. For example, `1` and `1.0` delete the same atom but behave differently when added to 2⁵³. A deletion survives the join only if both edges guarantee it for the value in question. A later registration can conflict on its first firing, with nominal deadlines defining the order within each step. The pass uses the runtime period and rounding rules. Fallthrough and continue paths join at the next iteration. Break paths join the loop exit. Only progress guaranteed on every incoming path counts. Direct integer-index runs can be summed as an arithmetic series. Other loops have a fixed budget of extra body visits per syntax node. The pass can conservatively summarize the middle of a long range and retain its last two indices for descending periods and final captures. Decisions that need live state retain runtime checks.
+For recurring deletions of a fixed or captured ID, a [timeline pass](../src/protocol/preflight/timeline.rs) tracks the remaining steps to the second firing relative to registration. It also keeps the earliest known deletion per concrete ID or captured value. Each assignment from a live lookup gets a fresh identity. Copies share that identity. A known arithmetic subtree has the same typed identity whether computed inline or assigned to a variable first. The [capture table](../src/protocol/expr/capture.rs) gives the same number to a pure operation on the same ordered operand versions. It distinguishes integer operands from binary64 bit patterns. A chain of assignments like `let x = x + x` needs only one new operation per visit. At a join, two slots still agree if they agree on each incoming edge. This is checked separately for IDs and arithmetic operands. For example, `1` and `1.0` delete the same atom but behave differently when added to 2⁵³. A deletion survives the join only if both edges guarantee it for the value in question. A later registration can conflict on its first firing, with nominal deadlines defining the order within each step. The pass uses the runtime period and rounding rules. Fallthrough and continue paths join at the next iteration. Break paths join the loop exit. Only progress guaranteed on every incoming path counts. Direct integer-index runs can be summed as an arithmetic series. For run-only bodies, each comparison of a loop index with a known integer partitions the progression at that integer. The pass sums only the selected intervals. When a guard singles out one index, it evaluates run durations there with the usual typed arithmetic and physical time conversion. Other loops have a fixed budget of extra body visits per syntax node. The pass can conservatively summarize the middle of a long range and retain its last two indices for descending periods and final captures. Decisions that need live state retain runtime checks.
 
 A [backward pass](../src/protocol/plan.rs) finds the highest observable level a statement's successors may need before the next change of state. It takes the union at branches, iterates loop requirements to a fixed point and allows zero-length runs to pass demand through. An edit separates the reads used to specify the proposal from reads of the resulting state. The [scheduler](../src/protocol/schedule.rs) applies this rule backwards to each group of events due on the same step. It then executes them forwards in the order specified in the [language guide](PROTOCOL.md#event-order).
 
@@ -244,7 +244,7 @@ A drive samples the starting state once per step and holds the prescription fixe
 
 ## Backend boundaries and limits
 
-Floating-point state and force arithmetic use binary64. Boundary predicates also use exact integers. Portable code needs no architecture-specific features. On x86-64 the AVX-512 capability checks F, DQ and VL, AVX2, FMA, POPCNT and OS vector-state support using Rust runtime detection. Only functions with local target features execute the specialized instructions. The gather helper relies on the list builder, worker remapping and NEP permutation preserving valid indices into a nonempty array. Other vector accesses use checked slice bounds, exact lane masks and padded bin arrays. The AVX-512 integration passes process eight xyz triples at a time, with the scalar Verlet kernel covering partial groups. Squared displacement is summed per atom in xyz order in both backends. The vector exponential uses split ln 2 reduction. Cutoff and exponential coefficients are computed at compile time by interpolation at Chebyshev roots. See [validation](VALIDATION.md) for measured errors.
+Both CPU backends use binary64 for floating-point state and force arithmetic. Boundary predicates also use exact integers. Portable code needs no architecture-specific features. On x86-64 the AVX-512 capability checks F, DQ and VL, AVX2, FMA, POPCNT and OS vector-state support using Rust runtime detection. Only functions with local target features execute the specialized instructions. The gather helper relies on the list builder, worker remapping and NEP permutation preserving valid indices into a nonempty array. Other vector accesses use checked slice bounds, exact lane masks and padded bin arrays. The AVX-512 integration passes process eight xyz triples at a time, with the scalar Verlet kernel covering partial groups. Squared displacement is summed per atom in xyz order in both backends. The vector exponential uses split ln 2 reduction. Cutoff and exponential coefficients are computed at compile time by interpolation at Chebyshev roots. See [validation](VALIDATION.md) for measured errors.
 
 CPU setup accepts 1–1024 workers subject to available OS resources. The absolute determinant must exceed 10⁻¹² times the product of lattice-vector lengths. The conservative image bound is 2²⁷ packed candidates, and the maximum buffered fractional radius is 10⁵ along any axis. Coordinates beyond 4.5 × 10¹⁵ cell lengths are rejected. Floating-point resolution degrades much earlier for enormous translations, tiny cell heights and extreme parameter scales. Size memory for the actual environment, especially highly replicated cells. Constraints, changing cells, tail corrections and checkpoint files are outside the current model.
 
@@ -262,6 +262,13 @@ contain device addresses and scalar dimensions. The driver checks
 available memory on each allocation. New storage invalidates affected
 graphs before their addresses can be used again.
 
+The NEP geometry pass and mixed projection, network and reverse
+passes receive the array addresses and model dimensions as fixed-layout
+kernel arguments. This removes dependent loads from the device tables.
+The host builds the arguments from the same allocations when recording
+the graph. An isolated group uses a zero population marker so each
+kernel reads the live extent published by compaction on the GPU.
+
 The input transfer supplies source rows and model parameters.
 [Initialization](../src/cuda/dynamics.rs) expands the lattice and
 atom rows, assigns replica IDs, preserves supplied velocities or draws
@@ -273,6 +280,11 @@ and configure the thermostat. A check uses the same numerical setup.
 
 1. The primary stream resolves a ramp or prepared expression from the
    completed state. It applies the first NHC half-step when needed.
+   For a constant target the [chain update](../src/cuda/chain.rs)
+   assigns links 1 and 2 to lane zero and links 3 and 4 to lane one.
+   They exchange the adjacent rates at each stage. A driven target
+   uses one lane for retargeting and the first half-step. Both paths
+   use two lanes for the second half-step and keep FP64 chain state.
    The drift checks displacements and sets a device rebuild flag.
 2. Each rank builds or reuses its directed rows. A warp scans neighbors
    of a central atom, keeping ordered image shifts. On longer searches
@@ -286,24 +298,83 @@ and configure the thermostat. A check uses the same numerical setup.
    translation or uncertain cutoff sends the entire row back through
    the general image search. All ranks read the same positions and
    rebuild decision.
+   In diagonal single-image cells the primary can build
+   [periodic slab masks](../src/cuda/force/slabs.rs) and cache three
+   slab indices per particle. With a buffered list this starts at 1,024
+   particles. At zero skin the thresholds are 384 particles for pair
+   laws and 768 for NEP. Each particle sets its bit only for slabs
+   touched by its closed, padded search interval.
+   Large translations admit the entire axis. A warp intersects the
+   masks for up to 1,024 candidates. It scans dense words directly and
+   packs sparse words into a shared tile using a prefix sum. Both visits
+   preserve increasing atom order, including a partial final word.
+   The exact pass skips rows that the screen resolved before it loads
+   the cell. NEP retains the ordered species pair used to fetch each
+   cutoff. Eight bytes hold the atom index, ordered pair and all
+   three image components when each is −1, ±0 or +1. One index bit
+   selects a separate FP64 shift at the same slot for larger images.
+   Each rank reserves both arrays on list growth. The common path
+   reads only the compact array.
+   Isolating a selection remaps atom indices and preserves the pairs.
 3. [Pair forces](../src/cuda/force.rs) have one owner per center and
    canonical energy and virial contributions. The [NEP fit](../src/cuda/fit.rs)
    selects projection widths, harmonic and adjoint variants and
    workspace dimensions from the file. The [NEP passes](../src/cuda/nep.rs)
    resolve geometry, project directed bonds, accumulate harmonics and
    invariants, evaluate neurons and differentiate each site energy. At
-   rebuild, a rank reserves warp-aligned spans from its scratch arrays.
-   When most nonempty rows fit a warp, a permutation groups four
-   neighbors from each of eight spans. Angular values stay compact
-   and each contraction keeps its summation order. A reverse lookup
-   on rebuild gives the partner derivative for each directed image.
+   rebuild, rows of up to four neighbors reserve four slots each from
+   the end of the workspace. Longer rows reserve warp-aligned spans
+   from the front. An empty row takes no space. Each front warp and
+   each short row needs one 32-bit index to find its center. Number
+   the short rows from the back so the two reservations can proceed
+   independently. Device counters let the edge kernels skip the gap.
+   At 1,024 or more local sites the initial projection allocation
+   budgets 48 slots per row, rounded up to a whole warp in total.
+   Projection capacity and neighbor stride grow independently. After
+   all ranks have joined, a larger demand retires the old scratch
+   before allocating its replacement. The model parameters stay live.
+   Separate planes store distance, direction
+   and displacement data. A permutation puts angular neighbors first.
+   FP64 radial projections follow the original row order. Mixed kernels
+   that store radial projections use the same permutation for both
+   expansions, keeping adjacent writes together. For mixed rows processed
+   by a full warp, geometry omits images outside every interaction from
+   both passes. It records the retained count alongside the angular count
+   and clears the omitted gradients. The gather still uses all original
+   slots. A reverse lookup on rebuild gives the partner derivative for
+   each directed image. NEP and pair forces share the same search.
+   When the cell admits at most one buffered image per pair, the
+   probes need only the target index. Otherwise they compare the
+   index and all image components in lexicographic order. Both paths
+   check the index and opposite shift before accepting a match.
+   On one rank, the NEP projection grid maps reverse addresses for
+   every buffered edge before dropping inactive neighbors. Across
+   ranks, the primary builds that map after the peer join.
 4. The primary waits for all ranks, combines status and assembles the
-   NEP force by gathering the two directed derivatives. It applies the
-   final velocity kick, reduces requested observables and finishes the
-   thermostat. Global SVR draws use the absolute step. Unsampled NVE
+   NEP force by gathering the two directed derivatives. On force and
+   kinetic steps this kernel also applies the second velocity kick.
+   Energy and virial steps use a separate kick after the site reduction.
+   On grids of at least 1,024 atoms, four lanes can also gather the
+   force and observables for each row with up to four neighbors.
+   Each lane accumulates eight partial energies and folds the first
+   three levels of the warp sum locally. Two shuffles finish the same
+   FP64 sum as on a full warp. The primary sizes an isolated launch
+   by capacity and assigns rows using the live selection count.
+   Each directed NEP edge contributes −d ⊗ g to the site virial with
+   one FP64 fused multiply-add per component. The primary reduces
+   requested observables and finishes the thermostat. In the general
+   finish kernel, one warp sums kinetic energy and updates the chain.
+   Each lane accumulates four independent FP64 kinetic sums and adds
+   them in order before the warp reduction. A deferred kinetic read
+   uses the same tree so sampling cannot change the next thermostat step.
+   Energy output adds one warp to sum site energies. Full output adds
+   five warps, one per pair of fields across U and the nine virial
+   entries. Each sum keeps its lane order and reduction tree. The block
+   joins before the leader checks and publishes the requested fields.
+   Global SVR draws use the absolute step. Unsampled NVE
    can defer the kinetic reduction until a caller or controller needs it.
 
-For the angular moments, each thread follows one harmonic component
+In the FP64 path, each angular thread follows one harmonic component
 through a row of neighbors and accumulates up to two angular channels.
 An odd final channel uses only the first accumulator. The radial part
 of the same launch uses one warp per radial channel. The derivative
@@ -314,11 +385,118 @@ Dividing the linear index by the input width recovers the local row.
 The remainder names the descriptor. This changes neither the neuron
 order in a contraction nor the summation order along a neighbor row.
 
+On eligible single-species files the FP64 path instead reduces one
+plane per radial basis function. The coefficient matrix is constant
+over the row. A warp multiplies the reduced vector by this matrix
+before the network and applies its transpose to the radial adjoints.
+The [selection and accuracy checks](CUDA_V010.md#numerical-acceptance-criteria)
+account for the different order of the coefficient and neighbor sums.
+
+The optional [mixed path](../src/cuda/nep/mixed.rs) packs projection
+coefficients by basis order in groups of four channels. The device
+fills unused orders and the last partial group with zeros at setup.
+In the single-site layout a block evaluates one environment. Eight lanes
+sum a radial channel and a lane handles each angular moment. For one
+species, when the basis fits in the radial adjoint storage, geometry reduces the unweighted basis to eight FP64
+partials per center and basis function. The block finishes these sums
+and applies the radial matrix and its transpose once per environment
+in the forward and reverse passes respectively. This layout stores
+only angular projections on edges and recomputes radial slopes from
+the radius in the reverse pass.
+The block forms invariants, evaluates the network and differentiates
+the site energy using shared memory.
+
+For short grids with unfactored radial channels, the same block can
+also compute all directed edge gradients. After the transposed layer
+and a barrier, the angular adjoints take the place of the activation
+derivatives and partial sums. The block strides over the entire row.
+This saves two global arrays and one kernel launch. The wide network
+can assign both halves of a neuron to one thread, preserving the dot
+products and their final addition. At setup, [Fit](../src/cuda/fit.rs)
+estimates resident blocks from the register use measured on SM 8.9.
+It chooses the combined path when it avoids an extra wave of blocks,
+using the largest partition and the smallest SM count across ranks.
+Edits and buffer growth preserve the choice and the prepared weights.
+
+For one to four species and enough sites per rank, a
+[batch](../src/cuda/nep/batch.rs) evaluates eight centers with a common
+weight matrix. Factored batches use consecutive centers. Otherwise,
+neighbor-list construction assigns each center to a species queue,
+including centers with no edges. The network pads the
+last block of each species with zeros. Each warp forms one environment,
+then the block shares the two matrix products using pairs of scaled
+FP16 operands with FP32 accumulation. Each lane uses two neurons for
+two sites. It saves the required energy terms and packs the activation
+derivatives directly into the next matrix. A row index in each column's
+padding identifies the site across this change of ownership.
+Descriptors outside the packing
+range trigger FP64 correction. Each column has its own output and
+adjoints, so queue order has no effect on the reductions. Both layouts
+use the same projection, activation and descriptor derivatives.
+
+For up to three angular neighbors, a batched warp can use the
+[Gram matrix](../src/cuda/nep/gram.rs) of the unit bond vectors.
+The addition theorem expresses the squared norm at degree ℓ as
+(2ℓ + 1)/(4π) times the sum over ordered pairs of radial weights
+multiplied by the Legendre polynomial of their dot product.
+The three off-diagonal entries also determine the 222, 1111 and
+112 couplings. Each channel stores three weights and three cosines,
+then replaces them with their derivatives. The reverse pass projects
+the cosine derivatives onto each bond's tangent plane.
+
+This shortcut uses mixed arithmetic for degrees two through four on
+the path with per-edge radial projections. The warp chooses it from
+the active angular count each step, so a neighbor crossing its cutoff
+can change paths between list builds. Longer rows, other couplings
+and FP64 corrections use the harmonic expansion.
+
+The reverse edge grid contracts descriptor derivatives with the projected slopes.
+For a mixed fit with a factored radial matrix and angular degree four,
+one channel loop updates all 24 harmonic components. This reuses each
+value and slope while keeping both summation orders. The general
+version works in blocks to limit register pressure.
+FP64 geometry supplies membership, the radius and direction. The final
+force reduction, ZBL contributions, integration and thermostat use FP64.
+[Setup](../src/cuda/fit/precision.rs) selects the tile or the FP64 path
+for the whole model before the ranks start.
+
+The [mixed precision checks](CUDA_V010.md#setup-policy-for-the-mixed-trials)
+tag short contacts, symmetric environments and large contributions to
+the virial. Before any rank gathers gradients, a
+[correction pass](../src/cuda/nep/refine.rs) reads the tags of four
+centers per block. It recomputes the descriptors, network and directed
+derivatives of each tagged center in FP64. At energy observations a large
+site energy can also trigger a forward pass alone. The original model
+allocation retains the scaled weights and folded coefficients for both
+cases. A shared tile covers 56 neighbors. Longer rows regenerate
+projections in the reverse sweep.
+
 With one GPU, the execution plan caches [CUDA graphs](../src/cuda/driver/replay.rs)
-for the required reduction levels. Longer homogeneous pair segments
-can replay eight steps per graph. With multiple GPUs, stream events
-order the same work across contexts. Each secondary accesses the
-primary's state directly, and the primary reads each secondary's status,
+for the required reduction levels. Long pair and NEP segments can
+replay eight steps per graph. At interior boundaries with a constant
+bath, the final reduction saves the post-scale and, for NHC, computes
+the next half-step. The adjacent even intervals have the same length
+and odd rates, so each lane reuses its last exponential or damping
+integral once. The two rate updates stay separate. Drift applies the
+two velocity scales in order with separate FP64 rounding.
+When a force-only step defers the scale to that drift,
+it omits the unused observation and chain energy. It still checks
+kinetic energy and scales and advances all counters. The last step
+publishes the observation and scaled velocities. An interrupted drift
+resumes at the force evaluation and also finishes on a visible boundary.
+Ramps and feedback keep the control stage on every step.
+
+On one GPU with up to 224 particles, a block can hold both the reduction
+warp and one lane per atom. At internal force-only boundaries the leading
+warp finishes the step while the other warps read the next drift's
+inputs. A block barrier publishes the scales and status before any
+position changes. An interrupted or failed step suppresses the drift.
+For NHC a block can also combine initial control with drift on a constant
+prescription, or the final reduction with velocity scaling.
+
+With multiple GPUs, stream events order the same work across contexts.
+Each secondary accesses the primary's state directly, and the primary
+reads each secondary's status,
 image and derivative arrays through peer mappings. Setup and changes of
 storage check both directions of these links. No host buffers carry
 inter-device contributions. The [hardware gate](CUDA.md#release-verification)
@@ -333,6 +511,18 @@ resumes the interrupted force calculation with its original reduction
 level. The drift, callback and scheduled samples each occur once.
 A numerical error latches a failure instead. Completion also checks
 driver errors on each participating stream.
+
+On one GPU, `run_samples` can deliver every-step observations in
+aligned groups of 16. Two eight-step graphs write to fixed storage
+beside the completion status. Earlier records keep the fields with
+the least demand first, so a contiguous copy can omit both virials
+and potential energies. The host checks absolute step numbers and
+delivers callbacks in order. With an interruption it delivers the
+successful prefix before reporting an error or recovering the
+interrupted step. Short tails and unaligned prefixes use individual
+reads. A callback panic leaves this trajectory failed because the
+device can already have advanced beyond that record. Frame callbacks
+and script commands continue to observe the live boundary.
 
 ### Pair storage and accumulation
 
@@ -354,6 +544,16 @@ ranges to the exact device calculation.
 
 On a buffered rank large enough for the force screen, a local pair can
 share a force calculation. Each row keeps the full ordered neighborhood.
+One lane processes each candidate edge. For a diagonal single-image
+cell or a tilted cell the force screen can use a fixed error bound.
+It requires coordinates and absolute lattice sums along each axis
+bounded by 1,024 Å, shifts of at most one period per lattice vector
+and a cutoff in [1/8, 128] Å. For tilted cells it uses a table of 27
+translations with their rounding residuals. The pair law reuses the
+squared length of the corrected displacement. Separations below
+10⁻⁴ Å and cutoff comparisons within 10⁻⁸ Å² go to the full calculation.
+The general screen remains available beyond the fixed bounds.
+
 For an edge from a lower atom index to a higher one in the same range,
 the lower index owns both contributions. A binary search matches the
 reverse atom and opposite lattice image. The owner writes one force to
@@ -363,13 +563,38 @@ directed contribution. No force atomics or remote writes are needed.
 
 The next kernel on the same stream sums each row in the original lane
 and neighbor order. A nonfinite marker for an uncertain edge sends
-both affected rows to the full calculation. Steps that request energy
-or virial use the full law directly and count each pair once. Small
+both affected rows to the full calculation. Energy and virial steps
+use the same distance screen inside the directed pair kernel. They
+resolve uncertain edges individually and count each pair once. A
+binary64 fused multiply-add accumulates each virial component. Small
 ranks, isolated selections and zero-skin lists keep the directed
-calculation without a reverse table.
+calculation without a reverse table. On one GPU, the final row owner
+applies the second kick directly on each integrating step. Energy
+and virial steps use separate kernels so their partial sums stay
+out of the ordinary force and kinetic kernels. Initial force
+evaluations and isolated selections leave velocities alone.
+With multiple ranks the primary waits for every contribution before
+applying the kick.
 
-Each shared slot holds three binary64 components and a reverse index,
-32 additional bytes per directed edge of capacity. The current and
+On a single GPU with zero skin, an indexed force-only or kinetic step
+screens each completed row in the warp that built it. A barrier within
+that warp precedes the force reads. Rows awaiting precise membership,
+rows above capacity and uncertain or nonfinite forces fall through to
+the regular passes. The second kick waits for all rows, so a failed
+reservation cannot change velocities twice. The timing report charges
+the joint work to `pair_build`.
+
+The first screen after a rebuild constructs a compact list of owners.
+A single atomic reservation per owner records the two directed slots
+in one 64-bit word. Later screens visit these entries directly.
+Their order can vary without changing the order of the force sum.
+Self images and contributions to other ranks use a sentinel for the
+reverse slot. Above 2³²−1 reserved slots a rank keeps the directed
+calculation.
+
+The shared workspace still costs 32 bytes per reserved edge. It
+holds an array of FP64 XY vectors, the FP64 Z components and the
+owner list. Each rank also has a 32-bit count. The current and
 trial states own their tables independently. When storage is reused,
 the logical extent may change without replacing the allocation. When
 an edge buffer is replaced, the rank retires its reverse table and
@@ -382,14 +607,54 @@ See the [storage regression](CUDA.md#checking-storage-across-edits) for a check 
 
 The [device expression compiler](../src/protocol/expr/device.rs) and
 [query builder](../src/cuda/program/query.rs) bind registers, guards,
-group masks and region parameters. A [sampling queue](../src/cuda/program/samples.rs)
+group masks and region parameters. A warp loads up to 32 instructions
+at a time into shared memory. One lane evaluates a scalar range in
+order. It reads the incoming error once, carries it across warp loads
+and publishes failures before any subsequent kernel consumes the row.
+Guards and row status see the current local error immediately.
+
+The compiler splits a scalar range at each `max_force` instruction.
+Two warps reduce the selected rows after checking its guard. The Rust
+API uses the same reduction over all atoms. If the largest squared
+norm overflows or lies below the normal range, both warps repeat the
+scan with scaled norms. A skipped instruction never reads the mask.
+
+A [sampling queue](../src/cuda/program/samples.rs)
 submits due computations in statement order and publishes the results in
-device memory. The host resolves control decisions and destinations.
+device memory. A scalar-only computation uses the publication warp for
+evaluation, too. The publishing lane records a failed registration in
+the step status before any later sample or drift can start.
+The host resolves control decisions and destinations.
+
+On one GPU, eight consecutive steps and their samples can replay
+together. A new capture requires at least 64 consecutive steps with
+the same registration and observation level. The trajectory retains
+one such executable and the registration's storage. A change to the
+controller, particle layout or list allocation retires it with the
+integration graphs. Irregular deadlines, isolated measurements and
+partial groups keep their individual sample graphs. All paths preserve
+the order of operations at a shared deadline. The device checks for an
+error or an interrupted rebuild before publishing each sample.
+
 An isolated selection filters the parent's complete rows into its own
 compact index space on the primary GPU. It uses the original cell and
 normal force evaluator. [Analysis kernels](../src/cuda/analysis.rs)
-retain the origin cohort, shear history and RDF accumulator. Shell
-ties take a separate exact pass.
+retain the origin cohort, shear history and RDF accumulator. Each RDF
+sample stages its new means in the consumed histogram. A separate launch
+commits all bins and the sample metadata if every bin succeeded. When
+a diagonal cell admits multiple images but the requested radius stays
+safely below one period on each axis, two shifts per axis suffice.
+The first pass reuses six squared components for those eight images.
+Large translations and poorly conditioned cells keep the general
+image bounds. Ambiguous shells still take a separate exact pass.
+
+When the force list cannot cover a single-image RDF, the primary can
+reuse its periodic slab storage after all ranks have finished reading.
+It fills the masks at the RDF radius. The next force rebuild always
+regenerates its own masks. A warp scans the selected row, packing
+sparse candidates into consecutive lanes. One ambiguous pair sends
+the whole row to the second pass in input order. That pass counts
+only images deferred by the original shell test.
 
 [Edits](../src/cuda/program/edit.rs) use a second resident state.
 A device plan computes survivor counts and the new active search range.

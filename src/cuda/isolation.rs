@@ -76,18 +76,21 @@ pub(super) fn filter(source: &View, trial: &View) {
     let mut count = 0;
     while start < degree {
         let k = start + lane;
+        let mut pair = 0;
         let mut target = usize::MAX;
         let mut shift = [0.; 3];
         if k < degree {
             let edge = row.get(k);
-            target = source.order.get(edge.j);
+            target = source.order.get(edge.j());
+            // Compaction changes the target index but preserves both species.
+            pair = edge.pair;
             shift = edge.shift;
         }
         let keep = target != usize::MAX;
         let bits = warp::ballot_sync(u32::MAX, keep);
         if keep {
             let pos = count + (bits & warp::lanemask_lt()).count_ones() as usize;
-            force::append(trial, i, target, shift, pos);
+            force::append(trial, i, target, pair, shift, pos);
         }
         count += bits.count_ones() as usize;
         start += 32;

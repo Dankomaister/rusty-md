@@ -677,3 +677,145 @@ fn live_placement_parameters_and_seed_counters_survive_growth() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn force_magnitudes_survive_extreme_squares_in_masks_expressions_and_reductions() -> Result<()> {
+    for backend in backends() {
+        for (r, epsilon, limit, count, peak) in [
+            (1e-12, 1., "1e158", 0., 4.8e157),
+            (1., 1e-200, "1e-200", 2., 2.4e-199),
+            (1., 1e-161, "2.3e-160", 2., 2.4e-160),
+        ] {
+            // With nine atoms one partner is in a full SIMD packet and
+            // the other in the scalar tail. The padding has zero force.
+            for (n, axis) in [(2, [1., 0., 0.]), (9, [0.6, 0., 0.8])] {
+                let mut p = vec![[0.; 3]];
+                p.extend((1..n - 1).map(|k| [0., 4. * k as f64, 0.]));
+                p.push(axis.map(|x| r * x));
+                let spec = SimulationSpec::new(
+                    System::new(Cell::orthorhombic([40.; 3])?, vec!["Ar"; n], p)?,
+                    Potential::LennardJones {
+                        epsilon,
+                        sigma: 1.,
+                        cutoff: 2.,
+                    },
+                );
+                let source = format!(
+                    "
+                    group big force > {limit} eV/A
+                    group dynamic moving force != 0 eV/A
+                    compute value max_force as maximum
+                    output print big.count moving.count max_force maximum
+                    output print max_force select id 1
+                    output print max_force select id {n}
+                    output print max_force select force == 0 eV/A"
+                );
+                let script = Protocol::from_spec(spec, &source, "extreme.rmd")?;
+                let mut output = vec![];
+                let run = script.execute(backend, common::workers_for(backend, 2), &mut output)?;
+                let xs: Vec<f64> = std::str::from_utf8(&output)
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|x| x.parse().unwrap())
+                    .collect();
+                assert_eq!(xs.len(), 7);
+                assert_eq!((xs[0], xs[1], xs[6]), (count, 2., 0.));
+                let actual = run.simulation.max_force()?;
+                assert!((actual / peak - 1.).abs() < 5e-14, "{backend:?} {actual:e}");
+                assert_eq!(&xs[2..6], &[actual; 4]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unrepresentable_maximum_is_an_error_but_can_still_be_compared() -> Result<()> {
+    for backend in backends() {
+        let spec = SimulationSpec::new(
+            System::new(
+                Cell::orthorhombic([16.; 3])?,
+                ["Ar"; 3],
+                vec![[0.; 3], [0.9, 0., 0.], [0., 0.9, 0.]],
+            )?,
+            Potential::LennardJones {
+                epsilon: 1e306,
+                sigma: 1.,
+                cutoff: 1.1,
+            },
+        );
+        let script = Protocol::from_spec(
+            spec,
+            "
+            group first force > 1.75e308 eV/A
+            output print first.count max_force select id 2",
+            "range.rmd",
+        )?;
+        let mut out = vec![];
+        let run = script.execute(backend, 1, &mut out)?;
+        assert!(out.starts_with(b"1 "));
+        assert!(
+            run.simulation
+                .forces()
+                .iter()
+                .flatten()
+                .all(|x| x.is_finite())
+        );
+        assert!(run.simulation.max_force().is_err());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_force_maximum_respects_guards_scopes_and_late_lanes() -> Result<()> {
+    let Some(backend) = common::required_cuda() else {
+        return Ok(());
+    };
+    // Two perpendicular bonds at the very end. Include whole idle
+    // warps and a partial final pass through the force array.
+    let mut positions = (1..=519)
+        .map(|k| [0., 0., 4. * k as f64])
+        .collect::<Vec<_>>();
+    positions.extend([[0.; 3], [0.9, 0., 0.], [0., 0.9, 0.]]);
+    for epsilon in [1., 1e-200, 1e306] {
+        let spec = SimulationSpec::new(
+            System::new(
+                Cell::orthorhombic([2100.; 3])?,
+                vec!["Ar"; positions.len()],
+                positions.clone(),
+            )?,
+            Potential::LennardJones {
+                epsilon,
+                sigma: 1.,
+                cutoff: 1.1,
+            },
+        );
+        let script = "
+            output print (id(0) == 1 or max_force > 0) (id(0) != 1 and max_force > 0)
+            output print max_force select id 1
+            compute value max_force select id 522 as one
+            output print max_force one select id 521
+            output print max_force";
+        let mut out = vec![];
+        let run = Protocol::from_spec(spec, script, "peak.rmd")?.execute(backend, 1, &mut out);
+        let x: Vec<f64> = std::str::from_utf8(&out)
+            .unwrap()
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(&x[..3], &[1., 0., 0.]);
+        assert!(x[3] > 0.);
+        assert_eq!(x[3], x[4]);
+        if epsilon == 1e306 {
+            assert_eq!(x.len(), 5);
+            let error = run.err().unwrap().to_string();
+            assert!(error.contains("non-finite expression result"), "{error}");
+        } else {
+            assert_eq!(x.len(), 6);
+            assert_eq!(x[5], run?.simulation.max_force()?);
+            assert!((x[5] / x[3] - std::f64::consts::SQRT_2).abs() < 1e-14);
+        }
+    }
+    Ok(())
+}

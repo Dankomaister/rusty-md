@@ -1,6 +1,6 @@
 //! An isolated thermodynamic sample is an induced subgraph of the current
 //! buffered list. On the primary, reserve enough space for every row once.
-//! Selection cannot increase any row's degree or warp-aligned pitch. This
+//! Selection cannot increase any row's degree or padded pitch. This
 //! also bounds storage when the selected rows live on several devices.
 use super::*;
 use crate::spatial::Group;
@@ -27,6 +27,7 @@ impl Workspace {
             [[0.; 3]; 3],
             cap,
             &[rank.addr()],
+            false, // An isolated sample filters the current list.
         )?;
         let view = data.view(g.n, g.model, g.options, &rank.flags, &rank);
         rank.table.copy_from_host(&rank.stream, &[view])?;
@@ -45,11 +46,14 @@ impl Workspace {
         unsafe {
             c.isolate_rows(s, grid(1, 32), source, addr, mask, query, guard)?;
             c.isolate_edges(s, grid(g.n * 32, 128), source, addr)?;
-            r.forces(g.model.family, need as u32)?;
+            // The launch grid covers the workspace. Its live extent
+            // comes from isolate_rows, including guarded-out selections.
+            let view = self.data.view(0, g.model, g.options, &r.flags, r);
+            r.forces(view, need as u32, None, false)?;
             if r.fit.is_some() {
-                c.nep_assemble(s, grid(g.n * 32, 128), addr, need as u32)?;
+                r.assemble(g.n, need as u32)?;
             }
-            c.finish(s, grid(1, 32), addr, 0, need as u32, 0)?;
+            c.finish(s, grid(1, 32), addr, 0, need as u32, 0, 0)?;
         }
         Ok(())
     }

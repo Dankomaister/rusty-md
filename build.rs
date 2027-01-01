@@ -358,6 +358,15 @@ fn main() {
     let mut device = code.clone();
     device.push_str("#[inline(always)]\n");
     rotation(&mut device, false);
+    // Specialize the same generated harmonic polynomials for the
+    // mixed CUDA path, leaving both CPU sources untouched.
+    if std::env::var_os("CARGO_FEATURE_CUDA").is_some() {
+        std::fs::write(
+            std::path::Path::new(&dir).join("device_angular32.rs"),
+            device.replace("f64", "f32"),
+        )
+        .unwrap();
+    }
     std::fs::write(std::path::Path::new(&dir).join("device_angular.rs"), device).unwrap();
     rotation(&mut code, false);
     std::fs::write(std::path::Path::new(&dir).join("angular.rs"), code).unwrap();

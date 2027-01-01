@@ -14,10 +14,18 @@ const SAMPLE: u32 = 1 << 31;
 /// sizes. Never launch a graph recorded for a different edit generation.
 pub(crate) struct Sampler {
     graph: Option<Replay>,
-    need: Need,
     isolated: bool,
     storage_revision: u64,
     edits: u64,
+    ops: Arc<SampleOps>,
+}
+
+/// Captures of this registration retain exactly the same masks, history
+/// and publication slots. Its code also identifies the first failing
+/// registration if a later node in the graph cannot run.
+struct SampleOps {
+    code: u32,
+    need: Need,
     query: Option<Prepared>,
     meter: Option<Arc<Mutex<Measurement>>>,
     output: Option<Publication>,
@@ -77,77 +85,96 @@ impl Sampler {
     ) -> Result<Self> {
         let mut sampler = Self {
             graph: None,
-            need,
             isolated,
             storage_revision: g.storage_revision,
             edits: g.edits,
-            query,
-            meter,
-            output,
+            ops: Arc::new(SampleOps {
+                code: SAMPLE + index as u32,
+                need,
+                query,
+                meter,
+                output,
+            }),
         };
-        sampler.capture(g, index)?;
+        sampler.capture(g)?;
         Ok(sampler)
     }
 
-    fn capture(&mut self, g: &Resident, index: usize) -> Result<()> {
+    fn capture(&mut self, g: &Resident) -> Result<()> {
         self.graph = None;
         if self.isolated {
             g.ensure_isolation()?;
         }
-        let r = &g.ranks[0];
-        let s = &r.stream;
-        let code = SAMPLE + index as u32;
         // SAFETY: Recording accesses only persistent table addresses,
         // constants and the primary stream. We retain all query, history
         // and publication buffers. The schedule retains the trajectory and
         // checks its edit generation before submitting each window. Neighbor
         // growth keeps the primary view stable. Re-record graphs using
         // isolated workspaces before the first replay on a larger list.
-        let graph = unsafe {
-            Replay::capture(s, || {
-                if let Some(program) = &self.query {
-                    program.enqueue(g)?;
-                    if let Some(p) = &self.output {
-                        program.commit(g, p)?;
-                    }
-                    r.code
-                        .sampling_status(s, grid(1, 1), r.addr(), program.address(), 0, code)?;
-                }
-                if let Some(record) = &self.meter {
-                    let mut m = record.lock().unwrap();
-                    m.enqueue(
-                        g,
-                        self.query.as_ref().map_or(0, Prepared::mask_address),
-                        false,
-                        self.need,
-                    )?;
-                    r.code
-                        .sampling_status(s, grid(1, 1), r.addr(), 0, m.status(), code)?;
-                }
-                Ok(())
-            })?
-        };
+        let graph = unsafe { Replay::capture(&g.ranks[0].stream, || self.ops.enqueue(g))? };
         self.storage_revision = g.storage_revision;
         self.graph = Some(graph);
         Ok(())
     }
 
-    fn launch(&mut self, g: &Resident, index: usize) -> Result<()> {
+    fn launch(&mut self, g: &Resident) -> Result<()> {
         debug_assert_eq!(self.edits, g.edits);
         if self.isolated && self.storage_revision != g.storage_revision {
-            self.capture(g, index)?;
+            self.capture(g)?;
         }
         self.graph.as_ref().unwrap().launch()
     }
     fn check(&self, g: &Resident) -> Result<()> {
-        if let Some(p) = &self.query {
+        if let Some(p) = &self.ops.query {
             p.check(g)?;
         }
-        if let Some(m) = &self.meter {
+        if let Some(m) = &self.ops.meter {
             m.lock().unwrap().check(g)?;
         }
         invalid("CUDA sample failed")
     }
+}
+
+impl SampleOps {
+    fn enqueue(&self, g: &Resident) -> Result<()> {
+        let r = &g.ranks[0];
+        let s = &r.stream;
+        let code = self.code;
+        // SAFETY: Sampler and Repeated hold these buffers throughout
+        // replay. Earlier nodes on this stream produce every input.
+        unsafe {
+            if let Some(program) = &self.query {
+                if let Some(p) = &self.output {
+                    program.commit(g, p, code)?;
+                } else {
+                    program.enqueue(g)?;
+                    r.code
+                        .sampling_status(s, grid(1, 1), r.addr(), program.address(), 0, code)?;
+                }
+            }
+            if let Some(record) = &self.meter {
+                let mut m = record.lock().unwrap();
+                m.enqueue(
+                    g,
+                    self.query.as_ref().map_or(0, Prepared::mask_address),
+                    false,
+                    self.need,
+                )?;
+                r.code
+                    .sampling_status(s, grid(1, 1), r.addr(), 0, m.status(), code)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Keep at most one combined graph. Fields drop in declaration order,
+/// so its executable always retires before its last reference to the
+/// operations. Other schedules retain their individual sample graphs.
+pub(super) struct Repeated {
+    graph: Replay,
+    ops: Arc<SampleOps>,
+    level: Need,
 }
 
 struct Tick {
@@ -185,13 +212,13 @@ impl Queue {
             // lowered expressions and scratch while the symbols and row
             // capacity still fit. Only launch extents, view addresses and
             // the history's edit counter must change on every commit.
-            if p.query.as_ref().is_some_and(|q| !q.covers(g)) {
+            if p.ops.query.as_ref().is_some_and(|q| !q.covers(g)) {
                 return Ok(false);
             }
-            if let Some(record) = &p.meter {
+            if let Some(record) = &p.ops.meter {
                 record.lock().unwrap().ready(g)?;
             }
-            p.capture(g, i)?;
+            p.capture(g)?;
             p.edits = g.edits;
         }
         Ok(true)
@@ -210,6 +237,69 @@ impl Queue {
         }
         Ok(())
     }
+    /// Submit whole groups of consecutive steps with one registration
+    /// and one observation level. Stop before any gap or intervening
+    /// action. Another registration at the last step still runs below.
+    fn repeat(&self, g: &mut Resident, step: u64, i: usize) -> Result<usize> {
+        const WIDTH: usize = BATCH as usize;
+        let pending = &self.ticks[i..];
+        if g.ranks.len() != 1 || pending.len() < WIDTH || pending[0].step != step + 1 {
+            return Ok(0);
+        }
+        let first = &pending[0];
+        let sample = self.programs[first.index].as_ref().unwrap();
+        if sample.isolated {
+            return Ok(0);
+        }
+        debug_assert_eq!(sample.edits, g.edits);
+        let level = first.need.max(g.target_need);
+        let count = pending
+            .iter()
+            .enumerate()
+            .take_while(|(k, t)| {
+                t.step - step == *k as u64 + 1
+                    && t.index == first.index
+                    && t.need.max(g.target_need) == level
+            })
+            .count();
+        let groups = count / WIDTH;
+        if groups == 0 {
+            return Ok(0);
+        }
+        if g.graphs
+            .sampled
+            .as_ref()
+            .is_none_or(|r| r.level != level || !Arc::ptr_eq(&r.ops, &sample.ops))
+        {
+            // As for ordinary integration, amortize a new capture over
+            // at least one batch of replays. Short runs can still reuse it.
+            if groups < WIDTH {
+                return Ok(0);
+            }
+            // SAFETY: A single stream owns the trajectory and every input
+            // of this registration. No isolated workspace is referenced.
+            // Retain full step boundaries for feedback and publication.
+            let graph = unsafe {
+                Replay::capture(&g.ranks[0].stream, || {
+                    for _ in 0..WIDTH {
+                        g.enqueue(level, false, false)?;
+                        sample.ops.enqueue(g)?;
+                    }
+                    Ok(())
+                })?
+            };
+            g.graphs.sampled = Some(Repeated {
+                graph,
+                ops: sample.ops.clone(),
+                level,
+            });
+        }
+        let replay = &g.graphs.sampled.as_ref().unwrap().graph;
+        for _ in 0..groups {
+            replay.launch()?;
+        }
+        Ok(groups * WIDTH)
+    }
     // A successful step publishes all its samples exactly once. Following
     // a capacity fault, rerun these launches with the repaired force and
     // any resized isolation storage before accepting the interrupted step.
@@ -220,10 +310,7 @@ impl Queue {
         mut cursor: usize,
     ) -> Result<usize> {
         while let Some(t) = self.ticks.get(cursor).filter(|t| t.step == step) {
-            self.programs[t.index]
-                .as_mut()
-                .unwrap()
-                .launch(g, t.index)?;
+            self.programs[t.index].as_mut().unwrap().launch(g)?;
             cursor += 1;
         }
         Ok(cursor)
@@ -257,12 +344,17 @@ impl Resident {
             let mut step = self.step;
             let mut i = q.ticks.partition_point(|t| t.step <= step);
             while step < target {
+                let repeated = q.repeat(self, step, i)?;
+                if repeated != 0 {
+                    step += repeated as u64;
+                    i = q.launch_at(self, step, i + repeated)?;
+                    continue;
+                }
                 let next = q.ticks.get(i);
                 let stop = next.map_or(target, |t| t.step);
                 let last = next.map_or(need, |t| t.need);
                 while step < stop {
                     let batch = self.ranks.len() == 1
-                        && self.ranks[0].fit.is_none()
                         && target - self.step >= BATCH * BATCH
                         && stop - step > BATCH;
                     let level = if step + 1 == stop { last } else { Need::Forces };
@@ -271,7 +363,7 @@ impl Resident {
                 }
                 i = q.launch_at(self, step, i)?;
             }
-            self.step = self.complete_window(sampling, None, Some(q), None)?;
+            self.step = self.complete_window(sampling, None, Some(q), None, None)?;
         }
         self.results += q.ticks.len() as u64;
         q.ticks.clear();

@@ -1077,6 +1077,47 @@ fn deletion_deadlines_follow_loop_paths_and_captures() {
 }
 
 #[test]
+fn guarded_run_lengths_follow_the_index_progression() {
+    // The conflict is in the middle, arbitrarily far from either endpoint.
+    // The guard can also miss, skip an index or refer to changing state.
+    let check = |body: &str| {
+        let source = format!("modify delete id -3 every 1 step\n{body}");
+        Protocol::from_spec(spec(), &source, "guard.rmd")
+    };
+    for body in [
+        "for i in 0..1000000000000 {if i == 999000 {run 2 steps}}",
+        "let k = 3333\nfor i in 9999..0 by -3 {if k == i {run 2 steps}}",
+        "for i in 0..1000 {if i >= 442 {if 443 >= i {run 1 step}}}",
+        "for i in 0..1000 {if i == 555 {run abs(i - 557) steps}}",
+        "for i in 1000..0 by -2 {if 556 == i {run ((558 - i) * dt) fs}}",
+        "for i in 0..1000 {if i == 555 {run (1 + (i == 555 or x(-71))) steps}}",
+        "for i in 0..1000 {if i != 222 {run 0 steps} else {run i steps}}",
+        "for i in 0..1000 {if i < 2 {run 1 step} else {run 0 steps}}",
+    ] {
+        let err = check(body)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {body}"));
+        assert!(
+            err.to_string().contains("guard.rmd:1:1: cannot delete"),
+            "{err}"
+        );
+    }
+    for body in [
+        "for i in 0..1000 by 2 {if i == 451 {run 2 steps}}",
+        "for i in 999..0 by -3 {if i == 500 {run 2 steps}}",
+        "for i in 0..1000 {if i >= 442 {if 443 > i {run 1 step}}}",
+        "for i in 0..1000 {if i == 555 {run (556 - i) steps}}",
+        "for i in 0..1000 {if i == 555 {run ((556 - i) * dt) fs}}",
+        "for i in 0..1000 {if i == 555 {run (step + i - 555) steps}}",
+        "for i in 0..1000 {if i != 500 {continue}\nrun 1 step}",
+        "for i in 0..1000 {if i == 500 {break}\nif i == 501 {run 2 steps}}",
+        "for i in 0..1000 {if i == step {run 0 steps}}",
+    ] {
+        check(body).unwrap_or_else(|e| panic!("{body}: {e}"));
+    }
+}
+
+#[test]
 fn deletion_identity_follows_values_not_variable_names() {
     let mut setup = spec();
     setup.system = setup.system.replicate([3, 1, 1]).unwrap();
@@ -1187,6 +1228,14 @@ fn composed_captures_follow_immutable_operands() {
         )
     };
     for (body, line) in [
+        (
+            "let p = abs(dt + 1)\nmodify delete id (v + p) every 2 steps\nmodify delete id (v + abs(dt + 1)) every 3 steps",
+            4,
+        ),
+        (
+            "let p = dt > 0 or id(1234)\nmodify delete id (v + p) every 2 steps\nmodify delete id (v + (dt > 0 or id(1234))) every 3 steps",
+            4,
+        ),
         (
             "let copy = v + 1\nmodify delete id copy every 2 steps\nmodify delete id (v + 1) every 3 steps",
             4,
@@ -1516,5 +1565,103 @@ fn first_failed_silent_sample_keeps_its_registration_and_stops_before_output() {
             assert!(out.is_empty());
             assert!(error.contains("2:1:") && error.contains(reason), "{error}");
         }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_repeated_samples_follow_controller_changes_and_edits() {
+    let Some(backend) = common::required_cuda() else {
+        return;
+    };
+    let backend = common::single_device(backend);
+    // The second registration shares the last step of a batch. Keep
+    // the same first registration through irregular boundaries, feedback,
+    // an edit and a change of integrator. An earlier output on every
+    // step forces independent observation of the same trajectory.
+    let run = |prefix: &str| {
+        let source = format!(
+            "{prefix}
+            compute value temperature as live every 1 step
+            compute value live.samples as seen every 80 steps
+            ensemble svr temperature (30 + (live.samples and live > 28)) K tau 80 fs seed 123
+            run 179 steps
+            run 103 steps
+            modify insert Ar at 10 5 5 A
+            run 167 steps
+            ensemble nhc temperature (31 + (live > 27)) K tau 100 fs
+            run 189 steps
+            modify delete id -3
+            run 175 steps
+            ensemble nve
+            run 177 steps"
+        );
+        Protocol::from_spec(spec(), &source, "repeat.rmd")
+            .unwrap()
+            .execute(backend, 1, std::io::sink())
+            .unwrap()
+    };
+    let queued = run("");
+    let separate = run("output print step every 1 step");
+    assert_eq!(queued.readings["live"].samples, 990);
+    assert_eq!(queued.readings["seen"].samples, 12);
+    assert_eq!(queued.readings["seen"].values, [960.]);
+    assert_eq!(queued.readings, separate.readings);
+    assert_eq!(queued.simulation.system(), separate.simulation.system());
+    assert_eq!(queued.simulation.forces(), separate.simulation.forces());
+    assert_eq!(queued.simulation.statistics().force_evaluations, 993);
+
+    let mut out = Vec::new();
+    let error = Protocol::from_spec(
+        spec(),
+        "compute value (step < 69 or x(-784)) as bad every 1 step
+        output print step bad every 128 steps
+        run 257 steps",
+        "repeat-error.rmd",
+    )
+    .unwrap()
+    .execute(backend, 1, &mut out)
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(
+        error.contains("1:1:") && error.contains("no atom with ID -784"),
+        "{error}"
+    );
+    assert!(out.is_empty());
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_scalar_ranges_keep_the_first_error_and_last_complete_row() {
+    let Some(backend) = common::required_cuda() else {
+        return;
+    };
+    // Both lookups are lazy on the first step. On the second they
+    // straddle multiple warp loads. The later one must leave the
+    // failing operand and the status at the end of the row intact.
+    let middle = ["step"; 37].join(" + ");
+    let value = format!("(step < 2 or x(-784)) + ({middle}) + (step < 2 or x(-901))");
+    for (source, expected) in [
+        (
+            format!("output print id(1) ({value}) step every 1 step"),
+            "9007199254740993 39 1\n",
+        ),
+        (
+            format!(
+                "compute value ({value}) as reading every 1 step\noutput print step every 20 steps"
+            ),
+            "",
+        ),
+    ] {
+        let mut out = Vec::new();
+        let error = Protocol::from_spec(spec(), &format!("{source}\nrun 50 steps"), "first.rmd")
+            .unwrap()
+            .execute(backend, 1, &mut out)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("no atom with ID -784"), "{error}");
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
     }
 }

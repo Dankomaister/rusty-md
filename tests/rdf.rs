@@ -239,6 +239,138 @@ fn all_images_of_distinct_atoms_but_no_self_images_in_small_cells() {
 }
 
 #[test]
+fn diagonal_image_corners_keep_ties_and_replay_only_ambiguous_bins() {
+    let Some(backend) = common::required_cuda() else {
+        return;
+    };
+    for sign in [1., -1.] {
+        let cell = Cell::new([[8. * sign, 0., 0.], [0., 8., 0.], [0., 0., 8.]]).unwrap();
+        let sample = |x, y, bins| {
+            let state = System::new(cell, ["Ar"; 2], vec![x, y]).unwrap();
+            let md = simulation(state, pairs(1.), backend, 1);
+            let mut rdf = Measurement::new(
+                Analysis::Rdf {
+                    bins,
+                    cutoff: bins as f64,
+                },
+                &md,
+            )
+            .unwrap();
+            rdf.sample(&md).unwrap().values.clone()
+        };
+        // All eight closest images sit strictly inside the same shell.
+        let all = sample([0.; 3], [4.; 3], 7);
+        assert_eq!(all[..6], [0.; 6]);
+        let factor = 512. / (4. * std::f64::consts::PI / 3.);
+        close(all[6], 8. * factor / 127., 1e-13, 1e-13);
+        // At d=2 the near image enters bin two while the opposite
+        // image leaves the histogram. Translation can round away one
+        // ULP of d. Cross the bound on the short enumeration as well.
+        for shift in [-8., -7., 0., 6., 7.] {
+            for d in [2_f64.next_down(), 2., 2_f64.next_up()] {
+                let values = sample([-d, 0., 0.], [8. * shift, 0., 0.], 6);
+                for (i, &v) in values.iter().enumerate() {
+                    let hit = i == d as usize || (i == 5 && d > 2.);
+                    let norm = (3 * i * (i + 1) + 1) as f64;
+                    close(v, if hit { factor / norm } else { 0. }, 1e-13, 1e-13);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn indexed_rdf_preserves_shells_after_reordering_and_edits() -> rusty_md::Result<()> {
+    use rusty_md::spatial::{Group, Selection};
+    let Some(backend) = common::required_cuda() else {
+        return Ok(());
+    };
+    // Each dimer lies in its own column. Separate partners in the
+    // input so a warp packs sparse words, including the final word.
+    const PAIRS: usize = 24 * 24;
+    let distances = [
+        2_f64.next_down(),
+        2.,
+        2_f64.next_up(),
+        8_f64.next_down(),
+        8.,
+        8_f64.next_up(),
+        3.75,
+        4.,
+    ];
+    let periods = [0., 1., -1., 7., -7., 8., -8., 4095., -4096., 4097., -4097.];
+    let selected = |j: usize| j == 0 || !j.is_multiple_of(5);
+    for sign in [1., -1.] {
+        let cell = Cell::new([[sign * 64., 0., 0.], [0., 768., 0.], [0., 0., 768.]])?;
+        let species = (0..2 * PAIRS).map(|i| if selected(i % PAIRS) { "C" } else { "Ar" });
+        let positions = (0..2 * PAIRS)
+            .map(|i| {
+                let j = i % PAIRS;
+                let x = if i < PAIRS {
+                    -distances[j % distances.len()]
+                } else {
+                    64. * periods[j % periods.len()]
+                };
+                [x, 32. * (j % 24) as f64, 32. * (j / 24) as f64]
+            })
+            .collect();
+        let mut state = System::new(cell, species, positions)?;
+        let first = state.ids[0];
+        let mut atom = Atom::new("C", state.positions[0])?;
+        atom.velocity = [0., 1., 0.];
+        state.velocities.fill(atom.velocity);
+        let mut md = simulation(state, pairs(1.), backend, 1);
+        let group = Group::dynamic(Selection::Element("C".into()));
+        let mut sample = Measurement::for_group(
+            Analysis::Rdf {
+                bins: 8,
+                cutoff: 8.,
+            },
+            &md,
+            group,
+        )?;
+        let mut listed = Measurement::new(
+            Analysis::Rdf {
+                bins: 2,
+                cutoff: 1.,
+            },
+            &md,
+        )?;
+        let mut totals = [0.; 8];
+        for event in 0..4 {
+            match event {
+                1 => md.delete(first)?,
+                2 => {
+                    md.insert(atom.clone())?;
+                }
+                3 => md.advance(6)?,
+                _ => {}
+            }
+            let mut counts = [0; 8];
+            for j in 0..PAIRS {
+                let d = distances[j % distances.len()];
+                if selected(j) && !(event == 1 && j == 0) && d < 8. {
+                    counts[d as usize] += 1;
+                }
+            }
+            let n = 2 * (0..PAIRS).filter(|&j| selected(j)).count() - usize::from(event == 1);
+            let norm =
+                2. * cell.volume() / ((n * (n - 1)) as f64 * (4. * std::f64::consts::PI / 3.));
+            let r = sample.sample(&md)?;
+            assert_eq!(r.atoms, n);
+            assert_eq!(r.samples, event + 1);
+            for i in 0..8 {
+                totals[i] += counts[i] as f64 * norm / (3 * i * (i + 1) + 1) as f64;
+                close(r.values[i], totals[i] / r.samples as f64, 1e-13, 1e-13);
+            }
+            assert_eq!(listed.sample(&md)?.values, [0.; 2]);
+            assert_eq!(md.try_statistics()?.buffered_entries, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn half_open_shells_at_and_one_ulp_around_exact_edges() {
     // At 5.25 A the old floor(sqrt(r2) * (68 / 7)) produced 50.
     for backend in backends() {
@@ -409,4 +541,84 @@ fn selected_histograms_preserve_thermostats_placement_and_neighbor_history() -> 
         }
     }
     Ok(())
+}
+
+#[test]
+fn failed_rdf_normalization_preserves_the_published_sample_and_history() {
+    for backend in backends() {
+        // For three atoms the shell factor fits in f64. For two it
+        // overflows, even though no pair lies inside this tiny radius.
+        let s = System::new(
+            Cell::orthorhombic([100.; 3]).unwrap(),
+            ["Ar"; 3],
+            vec![[0.; 3], [5.; 3], [10.; 3]],
+        )
+        .unwrap();
+        let mut md = simulation(
+            s,
+            Potential::LennardJones {
+                epsilon: 0.,
+                sigma: 1.,
+                cutoff: 2.,
+            },
+            backend,
+            2,
+        );
+        let kind = Analysis::Rdf {
+            bins: 1,
+            cutoff: 1e-101,
+        };
+        let mut m = Measurement::new(kind, &md).unwrap();
+        let mut clean = Measurement::new(kind, &md).unwrap();
+        let first = clean.sample(&md).unwrap().clone();
+        assert_eq!(*m.sample(&md).unwrap(), first);
+        md.advance(1).unwrap();
+        md.delete(3).unwrap();
+        let mut fresh = Measurement::new(kind, &md).unwrap();
+        for probe in [&mut m, &mut fresh] {
+            let error = probe.sample(&md).unwrap_err();
+            assert!(error.to_string().contains("non-finite analysis"), "{error}");
+        }
+        assert_eq!(m.reading(), Some(&first));
+        assert!(fresh.reading().is_none());
+        md.advance(1).unwrap();
+        md.insert(Atom::new("Ar", [10.; 3]).unwrap()).unwrap();
+        assert_eq!(m.sample(&md).unwrap(), clean.sample(&md).unwrap());
+        assert_eq!(m.reading().unwrap().samples, 2);
+        assert_eq!(fresh.sample(&md).unwrap().samples, 1);
+    }
+}
+
+#[test]
+fn rdf_failure_in_one_bin_does_not_change_the_other_bins() {
+    // At N=4, three near neighbours in shell zero give a finite
+    // contribution. Removing the shell-one atom makes that bin overflow.
+    let width = 1e-101;
+    for backend in backends() {
+        let near = [0.25 * width, 0., 0.];
+        let s = System::new(
+            Cell::orthorhombic([100.; 3]).unwrap(),
+            ["Ar"; 4],
+            vec![[0.; 3], near, [0., 0.25 * width, 0.], [1.5 * width, 0., 0.]],
+        )
+        .unwrap();
+        let mut md = simulation(s, pairs(2.), backend, 2);
+        let kind = Analysis::Rdf {
+            bins: 259,
+            cutoff: 259. * width,
+        };
+        let mut m = Measurement::new(kind, &md).unwrap();
+        let mut clean = Measurement::new(kind, &md).unwrap();
+        let first = clean.sample(&md).unwrap().clone();
+        assert!(first.values[0] > 1e308);
+        assert_eq!(*m.sample(&md).unwrap(), first);
+        md.delete(4).unwrap();
+        assert!(m.sample(&md).is_err());
+        assert_eq!(m.reading(), Some(&first));
+        md.insert(Atom::new("Ar", [5.; 3]).unwrap()).unwrap();
+        let recovered = m.sample(&md).unwrap();
+        assert!(first.values[1] > 0.);
+        assert_eq!(recovered.values[1], 0.5 * first.values[1]);
+        assert_eq!(recovered, clean.sample(&md).unwrap());
+    }
 }

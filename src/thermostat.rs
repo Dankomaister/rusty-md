@@ -1,5 +1,11 @@
 use crate::{KB, Result, invalid, positive, random::Stream};
 
+// Keep the device integrator beside the CUDA kernels while giving it
+// access to the private chain representation and splitting coefficients.
+#[cfg(feature = "cuda")]
+#[path = "cuda/chain.rs"]
+mod device;
+
 /// Temperature control. Both NVT variants use all 3N degrees of freedom.
 /// Temperature is in K and the coupling time `tau` is in fs.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -302,6 +308,11 @@ pub(crate) struct Chain {
     cycles: usize,
 }
 impl Chain {
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn diagnostic(&self) -> ([f64; 4], [f64; 4], usize, f64) {
+        (self.eta, self.z, self.cycles, self.half_dt)
+    }
+
     pub fn new(temperature: f64, tau: f64, dt: f64, df: usize, kinetic: f64) -> Self {
         let kt = temperature * KB;
         let cycles = cycles(dt / tau, df, kinetic, kt);

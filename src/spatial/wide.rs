@@ -202,13 +202,22 @@ pub(super) fn properties(
                 }
             }
             Mass => mass(),
-            Speed | ForceNorm => {
-                let v = values(if matches!(prop, Speed) {
-                    &s.velocities
-                } else {
-                    state.forces()
-                });
+            Speed => {
+                let v = values(&s.velocities);
                 _mm512_sqrt_pd(dot(v, v))
+            }
+            ForceNorm => {
+                let rows = &state.forces().as_chunks::<8>().0[i];
+                let v = xyz8(rows);
+                let square = dot(v, v);
+                let small =
+                    _mm512_cmp_pd_mask::<_CMP_LT_OQ>(square, _mm512_set1_pd(f64::MIN_POSITIVE));
+                let large = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(square, _mm512_set1_pd(f64::MAX));
+                if small | large == 0 {
+                    _mm512_sqrt_pd(square)
+                } else {
+                    vector(rows.map(crate::geometry::force_norm))
+                }
             }
             Kinetic => {
                 let v = values(&s.velocities);

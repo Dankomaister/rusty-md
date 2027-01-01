@@ -4,6 +4,8 @@
 //! RMD_SAVE_FAILED captures a snapshot for each finite tolerance failure
 //! and checks the remaining frames before returning a nonzero exit status.
 //! RMD_COUNT_FAILED reports counts for a long replay without saving states.
+//! --capture replays the benchmark schedule for tools/cuda_replay.py.
+mod capture_frames;
 mod validation_backend;
 use rusty_md::{
     Backend, Cell, Ensemble, KB, MASS_VELOCITY_TO_EV, Nep4, Potential, Sampling, Settings,
@@ -502,6 +504,11 @@ fn main() -> Result<()> {
     let fields = args
         .map(|x| x.into_string().map_err(|_| "invalid argument encoding"))
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    if let [flag, backend, rest @ ..] = fields.as_slice()
+        && flag == "--capture"
+    {
+        return capture_frames::run(Path::new(&program), backend, Replay::study(rest)?);
+    }
     let cases: Vec<Replay> = match fields.as_slice() {
         [] => vec![Replay::diagnostic(300.), Replay::diagnostic(1300.)],
         [flag, rest @ ..] if flag == "--shapes" && !rest.is_empty() => rest.iter().map(|name| Replay::shape(name)).collect(),

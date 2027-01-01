@@ -21,6 +21,16 @@ pub(super) fn maxabs(x: Vec3) -> f64 {
     x[0].abs().max(x[1].abs()).max(x[2].abs())
 }
 
+// Magnitudes have the same ordering as their unsigned encodings.
+// Keep the maximum and cutoff comparisons off the FP64 units.
+#[inline(always)]
+fn magnitude_bits(x: Vec3) -> u64 {
+    x[0].abs()
+        .to_bits()
+        .max(x[1].abs().to_bits())
+        .max(x[2].abs().to_bits())
+}
+
 #[inline(always)]
 pub(super) fn transform(h: &Tensor, x: Vec3) -> Vec3 {
     add(add(mul(h[0], x[0]), mul(h[1], x[1])), mul(h[2], x[2]))
@@ -208,6 +218,88 @@ pub(super) fn shifted(cell: &Cell, a: Vec3, b: Vec3, image: Vec3) -> Vec3 {
     add(sub(b, a), transform(&cell.h, image))
 }
 
+/// A bounded displacement from integral image components in -1..=1.
+/// The caller checks cell shape and maximum period separately.
+#[inline(always)]
+pub(super) fn small_image(a: Vec3, b: Vec3, image: Vec3) -> bool {
+    let bounded = |v: Vec3| {
+        let small = |x: f64| (x.abs().to_bits() >> 32) < (1024_f64.to_bits() >> 32);
+        small(v[0]) & small(v[1]) & small(v[2])
+    };
+    let shifts = (image[0].to_bits() | image[1].to_bits() | image[2].to_bits()) << 1;
+    bounded(a) & bounded(b) & (shifts <= 1_f64.to_bits() << 1)
+}
+
+/// Use the same corrected displacement and squared length for the
+/// cutoff comparison and pair law. Retry tiny and ambiguous pairs.
+#[inline(always)]
+pub(super) fn screen_force(
+    cell: &Cell,
+    a: Vec3,
+    b: Vec3,
+    image: Vec3,
+    cutoff: f64,
+) -> Option<(bool, Vec3, f64)> {
+    if (cell.single == 0 && cell.diagonal != 0)
+        || cell.width.to_bits() > 1024_f64.to_bits()
+        || cell.defect.to_bits() > 1e-10_f64.to_bits()
+        || !(0.125_f64.to_bits()..=128_f64.to_bits()).contains(&cutoff.to_bits())
+        || !small_image(a, b, image)
+    {
+        return screen::<true>(cell, a, b, image, cutoff, 0.)
+            .map(|(inside, d)| (inside, d, dot(d, d)));
+    }
+
+    let shifts = (image[0].to_bits() | image[1].to_bits() | image[2].to_bits()) << 1;
+    let d = if cell.diagonal != 0 {
+        let d: Vec3 = std::array::from_fn(|k| image[k].mul_add(cell.h[k][k], b[k] - a[k]));
+        if shifts == 0 {
+            d
+        } else {
+            // For an accepted single-image displacement the last
+            // addition is exact by Sterbenz. Restore the low word
+            // of the subtraction only on translated axes.
+            std::array::from_fn(|k| {
+                if image[k].abs().to_bits() == 0 {
+                    d[k]
+                } else {
+                    d[k] + two_sum(b[k], -a[k]).1
+                }
+            })
+        }
+    } else if shifts == 0 {
+        sub(b, a)
+    } else {
+        tilted(cell, a, b, image)?
+    };
+    // At inputs bounded by 1024 the component error is below 2^-39 Å.
+    // Within 129 Å this gives less than 1e-9 Å² error including the
+    // dot product. Greater separations exceed the largest cutoff here.
+    let d2 = dot(d, d);
+    let gap = (-cutoff).mul_add(cutoff, d2);
+    if d2.to_bits() < 1e-8_f64.to_bits() || gap.abs().to_bits() <= 1e-8_f64.to_bits() {
+        return None;
+    }
+    Some((gap.is_sign_negative(), d, d2))
+}
+
+// Keep the cached translation and its residual off the diagonal path.
+#[inline(never)]
+fn tilted(cell: &Cell, a: Vec3, b: Vec3, image: Vec3) -> Option<Vec3> {
+    // small_image bounds the integer components to -1, 0, 1. Map
+    // either signed zero to 0 and use the sign bit for a unit shift.
+    let signed = |x: f64| {
+        if x.abs().to_bits() == 0 {
+            0
+        } else {
+            ((x.to_bits() as i64 >> 63) as i32) | 1
+        }
+    };
+    let index = 13 + 9 * signed(image[0]) + 3 * signed(image[1]) + signed(image[2]);
+    let t = cell.shifts.get(index as usize);
+    corrected(cell, a, b, image, 1024., Some(t))
+}
+
 /// Closed list and distance conditions need only the comparison sign.
 #[inline(always)]
 pub(super) fn within(cell: &Cell, a: Vec3, b: Vec3, image: Vec3, cutoff: f64, skin: f64) -> bool {
@@ -387,13 +479,13 @@ fn screen_pair<const DISPLACEMENT: bool, const CACHE: bool>(
     cutoff: f64,
     skin: f64,
 ) -> Option<(bool, Vec3)> {
-    let n = maxabs(image);
+    let n = magnitude_bits(image);
     let mut cached = None;
-    let d = if n == 0. {
+    let d = if n == 0 {
         sub(b, a)
-    } else if cell.defect > 1e-10 {
+    } else if cell.defect.to_bits() > 1e-10_f64.to_bits() {
         return None;
-    } else if CACHE && n == 1. && cell.diagonal == 0 {
+    } else if CACHE && n == 1_f64.to_bits() && cell.diagonal == 0 {
         // Integral image components in -1..=1 select exactly one slot
         // in 0..27. The setup lane initializes the table before any
         // force launches. Edits and isolated evaluations retain its owner.
@@ -407,21 +499,32 @@ fn screen_pair<const DISPLACEMENT: bool, const CACHE: bool>(
     let d2 = dot(d, d);
     let r = cutoff + skin;
     let r2 = r * r;
-    let bound = if n == 0. {
+    let bound = if n == 0 {
         r
     } else {
-        maxabs(a).max(maxabs(b)).max(r).max(cell.width * n)
+        let shift = cell.width * f64::from_bits(n);
+        f64::from_bits(
+            magnitude_bits(a)
+                .max(magnitude_bits(b))
+                .max(r.to_bits())
+                .max(shift.to_bits()),
+        )
     };
     let e = 32. * f64::EPSILON * bound;
     let guard = (8. * r + 4. * e) * e;
-    if (d2 - r2).abs() <= guard || d2 <= 16. * e * e || d2 < f64::MIN_POSITIVE || !d2.is_finite() {
+    let bits = d2.to_bits();
+    if (d2 - r2).abs().to_bits() <= guard.to_bits()
+        || bits <= (16. * e * e).to_bits()
+        || !(f64::MIN_POSITIVE.to_bits()..f64::INFINITY.to_bits()).contains(&bits)
+    {
         return None;
     }
     // Even a single lattice period can cancel almost all of the high
     // bits of b - a. The cutoff guard does not bound the relative error
     // of a force or virial close to equilibrium.
-    let d = if DISPLACEMENT && d2 < r2 && n != 0. {
-        if cell.single != 0 && n == 1. {
+    let inside = bits < r2.to_bits();
+    let d = if DISPLACEMENT && inside && n != 0 {
+        if cell.single != 0 && n == 1_f64.to_bits() {
             // Diagonal single-image cells have side lengths exceeding
             // twice this cutoff. An accepted shifted component therefore
             // cancels opposite terms within a factor of two. Sterbenz
@@ -434,7 +537,7 @@ fn screen_pair<const DISPLACEMENT: bool, const CACHE: bool>(
     } else {
         d
     };
-    Some((d2 < r2, d))
+    Some((inside, d))
 }
 
 #[inline(always)]

@@ -177,6 +177,36 @@ def translated_bond(rng, trial):
     return p, q, image, h, scale * (.0625 if trial % 11 == 0 else .375), 0.
 
 
+def force_screen(rng, trial, *, tilted=False):
+    """Single-period shifts, including the limits of the bounded CUDA screen."""
+    cutoff = rng.choice((.125, 128., rng.uniform(.125, 128.)))
+    widths = [rng.choice((-1, 1)) * rng.uniform(2.01, 4.) * cutoff for _ in range(3)]
+    h = [[width if i == j else 0. for i in range(3)] for j, width in enumerate(widths)]
+    image = [rng.randint(-1, 1) for _ in range(3)]
+    a = [rng.uniform(-.45, .45) * x for x in widths]
+    d = [rng.uniform(-.75, .75) * cutoff for _ in range(3)]
+    if trial % 2:
+        # Probe both sides of the physical cutoff and of the two guard bands.
+        center = rng.choice((cutoff, 1e-4, math.sqrt(cutoff**2 + rng.choice((-1, 1)) * 1e-8)))
+        d = [rng.choice((center, math.nextafter(center, 0.), math.nextafter(center, math.inf))),
+             0., 0.]
+    if tilted:
+        # A sum of two or three columns of the lattice usually needs a
+        # residual. The integer oracle below uses all the original terms.
+        for i in range(3):
+            for j in range(i):
+                h[i][j] = rng.uniform(-.45, .45) * cutoff
+        shift = [math.fsum(n * row[k] for n, row in zip(image, h)) for k in range(3)]
+    else:
+        shift = [n * width for n, width in zip(image, widths)]
+    b = [x - delta + dx for x, delta, dx in zip(a, shift, d)]
+    return a, b, image, h, cutoff, 0.
+
+
+def tilted_screen(rng, trial):
+    return force_screen(rng, trial, tilted=True)
+
+
 def oracle(a, b, images, lattice, cutoff, skin):
     d = [integer(y) - integer(x) for x, y in zip(a, b)]
     exceeds = 4 * sum(x*x for x in d) > integer(skin)**2
@@ -225,20 +255,26 @@ def main():
                         help="additional shared lattice translations")
     parser.add_argument("--bonds", type=int, default=0,
                         help="additional translated pair displacements")
+    parser.add_argument("--screens", type=int, default=0,
+                        help="additional single-period pair force screens")
+    parser.add_argument("--tilted-screens", type=int, default=0,
+                        help="additional pair force screens with tilted lattice shifts")
     parser.add_argument("--seed", type=int, default=72134)
     parser.add_argument("--write", type=Path,
                         help="write the oracle input for the CUDA test and exit")
     args = parser.parse_args()
-    total = args.cases + args.translations + args.grids + args.bonds
-    if min(args.cases, args.translations, args.grids, args.bonds) < 0 or total == 0:
+    suites = [(generate, args.cases), (translated, args.translations),
+              (batched_translation, args.grids), (translated_bond, args.bonds),
+              (force_screen, args.screens), (tilted_screen, args.tilted_screens)]
+    total = sum(count for _, count in suites)
+    if any(count < 0 for _, count in suites) or total == 0:
         parser.error("expected nonnegative counts and at least one case")
     rng = Random(args.seed)
     signs = Counter()
 
     def emit(stream):
         stream.write(struct.pack("<Q", total))
-        for draw, count in [(generate, args.cases), (translated, args.translations),
-                            (batched_translation, args.grids), (translated_bond, args.bonds)]:
+        for draw, count in suites:
             for i in range(count):
                 sign, record = oracle(*draw(rng, i))
                 signs[sign] += 1

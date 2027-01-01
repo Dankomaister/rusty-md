@@ -42,6 +42,7 @@ struct Arrays {
     v: Buffer<Vec3>,
     f: Buffer<Vec3>,
     reference: Buffer<Vec3>,
+    slabs: Option<Buffer<u32>>,
     degree: Buffer<u32>,
     site: Buffer<Site>,
     kinetic: Buffer<f64>,
@@ -60,12 +61,20 @@ impl Arrays {
         h: crate::Tensor,
         cap: usize,
         tables: &[u64],
+        reserve_masks: bool,
     ) -> Result<Self> {
         let lattice = Cell {
             h,
             shifts: shifts.as_deref().map_or_else(Array::default, Array::of),
             ..Cell::default()
         };
+        // A trial starts with an empty lattice and receives its cell from
+        // the live view. Reserve for that case too. Device code always
+        // checks the actual single-image range before using the index.
+        let diagonal = h
+            .iter()
+            .enumerate()
+            .all(|(i, row)| row.iter().enumerate().all(|(j, &x)| i == j || x == 0.));
         Ok(Self {
             tables: Buffer::from_host(stream, tables)?,
             cell: Buffer::from_host(stream, &[lattice, lattice])?,
@@ -84,6 +93,11 @@ impl Arrays {
             v: allocation(stream, cap)?,
             f: allocation(stream, cap)?,
             reference: allocation(stream, cap)?,
+            slabs: if diagonal && reserve_masks {
+                Some(allocation(stream, force::slabs::size(cap))?)
+            } else {
+                None
+            },
             degree: allocation(stream, cap)?,
             site: allocation(stream, cap)?,
             kinetic: allocation(stream, cap)?,
@@ -131,14 +145,23 @@ impl Arrays {
             v: Array::of(&self.v),
             f: Array::of(&self.f),
             reference: Array::of(&self.reference),
+            slabs: self.slabs.as_ref().map_or_else(Array::default, Array::of),
             degree: Array::of(&self.degree),
-            edge: Array::of(&rank.edges),
+            edge: Edges {
+                ids: Array::of(&rank.edges),
+                wide: Array::of(&rank.large_images),
+            },
             site: Array::of(&self.site),
             kinetic: Array::of(&self.kinetic),
             bath: Array::of(&self.bath),
             chain: Array::of(&self.chain),
             svr: Array::of(&self.svr),
             obs: self.completion.observation(),
+            history: if self.tables.len() == 1 && every_step(options.sampling) {
+                self.completion.history()
+            } else {
+                Array::default()
+            },
             counters: Array::of(&self.counters),
             status: self.completion.status(),
             root: Array::of(root),
@@ -217,7 +240,8 @@ struct Rank {
     event: CudaEvent,
     table: Buffer<View>,
     flags: Buffer<u32>,
-    edges: Buffer<Edge>,
+    edges: Buffer<PackedEdge>,
+    large_images: Buffer<Vec3>,
     exchange: Option<Buffer<Exchange>>,
     begin: usize,
     end: usize,
@@ -251,6 +275,7 @@ impl Rank {
             table: allocation(&stream, 1)?,
             flags: allocation(&stream, FLAGS)?,
             edges: allocation(&stream, (end - begin) * stride)?,
+            large_images: allocation(&stream, (end - begin) * stride)?,
             exchange: None,
             begin,
             end,
@@ -277,36 +302,89 @@ impl Rank {
         grid(n * 32, block)
     }
 
+    /// Small grids have no grouped rows. Keep their register count
+    /// independent of the partial sums needed by the larger layout.
+    fn assemble(&self, rows: usize, level: u32) -> Result<()> {
+        // SAFETY: The primary has joined the ranks or filtered a
+        // completed list. Each live site has one writer. The capacity
+        // bounds the grid even for a smaller isolated selection.
+        unsafe {
+            if nep::short_lanes(rows) == 0 {
+                self.code
+                    .nep_assemble(&self.stream, grid(rows * 32, 64), self.addr(), level)?;
+            } else {
+                self.code.nep_assemble_groups(
+                    &self.stream,
+                    grid(nep::assembly_lanes(rows), 32),
+                    self.addr(),
+                    level,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// The launch extent bounds the live row count. The latter is a
     /// device value for an isolated selection. In both cases each center
     /// has a complete list before entering the same force program.
-    fn forces(&self, family: u32, level: u32) -> Result<()> {
+    fn forces(
+        &self,
+        view: View,
+        level: u32,
+        pair_kick: Option<bool>,
+        screened_rows: bool,
+    ) -> Result<()> {
         let n = self.end - self.begin;
         let grid = self.row_grid(false);
         // SAFETY: Each row has one owner. The screened pair kernel
         // may also write the unique reverse slot in another local row.
         // Its consumer runs later on the same stream. The rank retains
-        // every allocation until all readers have joined.
+        // every allocation until all readers have joined. Only a single
+        // integrating rank may publish the second kick directly.
         unsafe {
             if let Some(fit) = &self.fit {
-                fit.evaluate(&self.code, &self.stream, self.addr(), n, level)?;
+                fit.evaluate(&self.code, &self.stream, self.addr(), view, level)?;
             } else {
                 // The extra screen only pays on larger grids.
-                // Samples that need energy use the full law directly.
-                let screened = level < 2 && n >= self.rows_per_wave();
+                // Energy and virial steps screen inside the pair kernel.
+                let screened = screened_rows || (level < 2 && n >= self.rows_per_wave());
+                let probe = if self.exchange.is_some() {
+                    rows(n, self.stride, 64)
+                } else {
+                    grid
+                };
                 let code = &self.code;
                 let stream = &self.stream;
                 let addr = self.addr();
-                if family == 0 {
-                    if screened {
-                        code.screen_lj(stream, grid, addr)?;
+                if view.model.family == 0 {
+                    if screened && !screened_rows {
+                        code.screen_lj(stream, probe, view, addr)?;
                     }
-                    code.lennard_jones(stream, grid, addr, level, screened as u32)?;
+                    if level >= 2 && pair_kick.is_some() {
+                        code.lennard_jones_sample_kick(stream, grid, view, addr, level)?;
+                    } else if let Some(kinetic) = pair_kick {
+                        code.lennard_jones_kick(
+                            stream,
+                            grid,
+                            view,
+                            addr,
+                            screened as u32,
+                            kinetic as u32,
+                        )?;
+                    } else {
+                        code.lennard_jones(stream, grid, view, addr, level, screened as u32)?;
+                    }
                 } else {
-                    if screened {
-                        code.screen_morse(stream, grid, addr)?;
+                    if screened && !screened_rows {
+                        code.screen_morse(stream, probe, view, addr)?;
                     }
-                    code.morse(stream, grid, addr, level, screened as u32)?;
+                    if level >= 2 && pair_kick.is_some() {
+                        code.morse_sample_kick(stream, grid, view, addr, level)?;
+                    } else if let Some(kinetic) = pair_kick {
+                        code.morse_kick(stream, grid, view, addr, screened as u32, kinetic as u32)?;
+                    } else {
+                        code.morse(stream, grid, view, addr, level, screened as u32)?;
+                    }
                 }
             }
         }
@@ -392,12 +470,32 @@ impl<T> Snapshot<T> {
 
 const BATCH: u64 = 8;
 const LEVELS: usize = Need::Full as usize + 1;
+// Cap a joint launch at eight warps including the reduction warp.
+const SMALL: usize = 7 * 32;
+
+fn every_step(sampling: crate::Sampling) -> bool {
+    use crate::Sampling::{Energy, Full, Kinetic};
+    matches!(sampling, Kinetic(1) | Energy(1) | Full(1))
+}
+
+fn boundary_block(threads: usize) -> cuda_core::LaunchConfig {
+    let n = threads.max(32).next_multiple_of(32);
+    grid(n, n as u32)
+}
+
+/// All graphs that advance time share the same lifetime. A change to
+/// the controller, launch arguments or storage retires them together.
+#[derive(Default)]
+struct Graphs {
+    steps: [[Option<Replay>; LEVELS]; 2],
+    sampled: Option<samples::Repeated>,
+}
 
 /// A snapshot is created only on an explicit read. These caches never feed
 /// the next MD step, including when a segment ends on an observation.
 pub(crate) struct Resident {
     // Drop captured handles before any of the addresses they contain.
-    graphs: [[Option<Replay>; LEVELS]; 2],
+    graphs: Graphs,
     pub trajectory: u64,
     pub edits: u64,
     storage_revision: u64,
@@ -520,18 +618,36 @@ impl Resident {
                 species,
             });
         }
+        let shape = fit
+            .as_ref()
+            .map(|model| Fit::select(model, n / selected.ordinals().count()))
+            .transpose()?;
         let modules = programs(selected)?;
         let mut ranks = Vec::with_capacity(modules.len());
         for (r, code) in modules.iter().enumerate() {
             let begin = r * n / modules.len();
             let end = (r + 1) * n / modules.len();
-            let mut rank = Rank::new(code, begin, end, 64)?;
-            if let Some(model) = &fit {
-                rank.fit = Some(Fit::new(&rank.stream, model, end - begin, 64)?);
+            ranks.push(Rank::new(code, begin, end, 64)?);
+        }
+        // A common layout covers the largest row partition on the
+        // smallest GPU. Forks keep it when only the workspace changes.
+        let local_block = shape.and_then(|s| {
+            let sm = ranks.iter().map(|rank| rank.multiprocessors).min()?;
+            Fit::local_block(s, n.div_ceil(ranks.len()), sm)
+        });
+        for rank in &mut ranks {
+            if let (Some(model), Some(shape)) = (&fit, shape) {
+                rank.fit = Some(Fit::new(
+                    &rank.stream,
+                    model,
+                    rank.end - rank.begin,
+                    64,
+                    shape,
+                    local_block,
+                )?);
             } else {
                 rank.pair = Some(Arc::new(allocation(&rank.stream, 1)?));
             }
-            ranks.push(rank);
         }
         let main = &ranks[0];
         let tables = ranks.iter().map(Rank::addr).collect::<Vec<_>>();
@@ -551,6 +667,7 @@ impl Resident {
             system.cell.vectors(),
             n,
             &tables,
+            force::slabs::useful(n, options.skin, fit.is_some()),
         )?;
         let observed = options.sampling.at(0);
         let mut state = Self {
@@ -650,6 +767,10 @@ impl Resident {
                     crate::Sampling::Energy(1) | crate::Sampling::Full(1)
                 )
                 && cap / rank.stride >= rank.rows_per_wave()
+                // Slot indices reserve u32::MAX for a missing partner.
+                // The ordinary row kernel can cover still wider lists.
+                && cap <= u32::MAX as usize
+                && rank.stride.is_power_of_two()
             {
                 rank.exchange = Some(allocation(&rank.stream, cap)?);
             }
@@ -667,9 +788,27 @@ impl Resident {
     }
 
     fn evaluate(&self, need: Need, advance: bool) -> Result<()> {
+        // Setup, edits and a resumed force evaluation end on a visible
+        // boundary, even when the interrupted drift was inside a graph.
+        self.forces_and_finish(need, advance, false)
+    }
+
+    fn small(&self) -> bool {
+        self.ranks.len() == 1 && self.n <= SMALL
+    }
+
+    fn joint(&self, need: Need) -> bool {
+        self.small() && need == Need::Forces
+    }
+
+    fn forces_and_finish(&self, need: Need, advance: bool, defer: bool) -> Result<()> {
         let root = &self.ranks[0];
         let level = need as u32;
         let mode = mode(self.options.ensemble);
+        let reduce = mode != 0 || level != 0 || !advance;
+        // A pair row is final after its local reduction. Wait for all
+        // ranks when another device also owns part of the force array.
+        let pair_kick = (advance && root.fit.is_none() && self.ranks.len() == 1).then_some(reduce);
         if self.ranks.len() > 1 || !advance {
             // Freeze input failures before any rank can overwrite its
             // local flags. All peers observe this status through the fork
@@ -678,6 +817,19 @@ impl Resident {
             unsafe {
                 root.code
                     .check_input(&root.stream, grid(1, 1), root.addr())?;
+            }
+        }
+        let indexed = self.data.slabs.is_some()
+            && force::slabs::useful(self.n, self.options.skin, root.fit.is_some());
+        if indexed {
+            // SAFETY: Each warp writes one tile in primary scratch sized
+            // for at least n atoms. All candidate readers follow the fork.
+            unsafe {
+                root.code.slab_index(
+                    &root.stream,
+                    grid(force::slabs::masks(self.n), 32),
+                    root.addr(),
+                )?;
             }
         }
         if self.ranks.len() > 1 {
@@ -696,15 +848,42 @@ impl Resident {
                 // A second launch pays for itself when the rank has
                 // enough warps of candidate pairs. With a buffered list
                 // most launches are idle, so require a longer sweep.
-                let warps = if self.options.skin == 0. { 8 } else { 32 };
-                let screen =
-                    n.saturating_mul(self.n) >= (warps * rank.multiprocessors).saturating_pow(2);
-                if screen {
+                // A workspace as large as the full pair count suggests
+                // many images per pair. These rows need the full search
+                // more often, even without a skin.
+                let pairs = n.saturating_mul(self.n);
+                let warps = if self.options.skin != 0. {
+                    32
+                } else if rank.fit.as_ref().is_some_and(|fit| fit.capacity() >= pairs) {
+                    8
+                } else {
+                    4
+                };
+                let screen = indexed || pairs >= (warps * rank.multiprocessors).saturating_pow(2);
+                // A zero-skin pair step has no persistent exchange map.
+                // Use the warp that just built each row to screen it.
+                let screened_rows = indexed
+                    && pair_kick.is_some()
+                    && need < Need::Energy
+                    && self.options.skin == 0.;
+                if indexed {
+                    let tiles = super::driver::grid(n * 32, force::slabs::THREADS as u32);
+                    if !screened_rows {
+                        rank.code.slab_rows(&rank.stream, tiles, rank.addr())?;
+                    } else if self.model.family == 0 {
+                        rank.code.slab_lj(&rank.stream, tiles, rank.addr())?;
+                    } else {
+                        rank.code.slab_morse(&rank.stream, tiles, rank.addr())?;
+                    }
+                } else if screen {
                     rank.code.candidate_rows(&rank.stream, grid, rank.addr())?;
                 }
                 rank.code
                     .neighbors(&rank.stream, grid, rank.addr(), u32::from(screen))?;
-                rank.forces(self.model.family, level)?;
+                let view = self
+                    .data
+                    .view(self.n, self.model, self.options, &root.flags, rank);
+                rank.forces(view, level, pair_kick, screened_rows)?;
             }
             if i > 0 {
                 rank.event.record(&rank.stream)?;
@@ -721,12 +900,24 @@ impl Resident {
         // SAFETY: The primary stream now owns all rows. One warp performs
         // the final reduction. Kicks and scaling have unique atom writers.
         unsafe {
-            if root.fit.is_some() {
-                root.code
-                    .nep_assemble(&root.stream, grid(self.n * 32, 128), root.addr(), level)?;
+            // Only the primary owns integration. On force and kinetic
+            // steps its gather can consume the gradient immediately, after
+            // every rank has finished the reverse sweep.
+            let fused = root.fit.as_ref().filter(|_| advance && level < 2);
+            if let Some(fit) = fused {
+                root.code.nep_kick(
+                    &root.stream,
+                    grid(nep::assembly_lanes(self.n), 64),
+                    self.data
+                        .view(self.n, self.model, self.options, &root.flags, root),
+                    root.addr(),
+                    fit.plan(),
+                    u32::from(reduce),
+                )?;
+            } else if root.fit.is_some() {
+                root.assemble(self.n, level)?;
             }
-            let reduce = mode != 0 || level != 0 || !advance;
-            if advance {
+            if advance && fused.is_none() && pair_kick.is_none() {
                 root.code.kick(
                     &root.stream,
                     grid(self.n, 128),
@@ -734,20 +925,56 @@ impl Resident {
                     u32::from(reduce),
                 )?;
             }
+            if defer && self.joint(need) {
+                let block = boundary_block(self.n + 32);
+                match self.options.ensemble {
+                    Ensemble::Nve => {
+                        root.code
+                            .finish_drift_nve(&root.stream, block, root.addr())?
+                    }
+                    Ensemble::NoseHoover { .. } => {
+                        root.code
+                            .finish_drift_nhc(&root.stream, block, root.addr())?
+                    }
+                    Ensemble::Svr { .. } => {
+                        root.code
+                            .finish_drift_svr(&root.stream, block, root.addr())?
+                    }
+                }
+                return Ok(());
+            }
             if !reduce {
                 root.code
                     .finish_nve(&root.stream, grid(32, 32), root.addr())?;
                 return Ok(());
             }
+            // Internal constant-temperature NHC steps share a scale
+            // with the next drift. Only this path can omit output and
+            // retargeting from the thermostat reduction together.
+            if advance && mode == 1 && need == Need::Forces && defer {
+                root.code
+                    .finish_nhc(&root.stream, grid(32, 32), root.addr())?;
+                return Ok(());
+            }
+            if advance && !defer && mode == 1 && self.small() {
+                root.code.finish_scale_nhc(
+                    &root.stream,
+                    boundary_block(self.n),
+                    root.addr(),
+                    level,
+                )?;
+                return Ok(());
+            }
             root.code.finish(
                 &root.stream,
-                grid(32, 32),
+                grid(1, dynamics::finish_threads(level)),
                 root.addr(),
                 mode,
                 level,
                 u32::from(advance),
+                u32::from(defer),
             )?;
-            if advance && mode != 0 {
+            if advance && mode != 0 && !defer {
                 root.code
                     .scale(&root.stream, grid(self.n, 128), root.addr())?;
             }
@@ -770,25 +997,49 @@ impl Resident {
         Ok(())
     }
 
-    fn enqueue(&self, need: Need) -> Result<()> {
+    fn enqueue(&self, need: Need, deferred: bool, defer: bool) -> Result<()> {
         let root = &self.ranks[0];
         let mode = mode(self.options.ensemble);
+        // The preceding node already completed this drift, including
+        // the skin check. A boundary never spans an edit or sample.
+        if deferred && self.joint(need) {
+            return self.forces_and_finish(need, true, defer);
+        }
         // SAFETY: This stream owns the thermostat and velocities, one
         // writer per atom for the drift and one for the global scale.
         unsafe {
-            if mode == 1 || self.driven != 0 {
+            if !deferred && mode == 1 && self.driven == 0 && self.small() {
+                root.code
+                    .drift_nhc(&root.stream, boundary_block(self.n), root.addr())?;
+                return self.forces_and_finish(need, true, defer);
+            }
+            if !deferred && (mode == 1 || self.driven != 0) {
                 let (t, out) = if let Some(f) = &self.feedback {
                     f.evaluate(self)?
                 } else {
                     (0, 0)
                 };
-                root.code
-                    .control(&root.stream, grid(1, 1), root.addr(), self.driven, t, out)?;
+                // The leader retargets once. Both NHC lanes then run
+                // the same pre-scale as for a constant prescription.
+                let lanes = if mode == 1 { 2 } else { 1 };
+                root.code.control(
+                    &root.stream,
+                    grid(1, lanes),
+                    root.addr(),
+                    self.driven,
+                    t,
+                    out,
+                )?;
             }
-            root.code
-                .drift(&root.stream, grid(self.n, 128), root.addr(), mode)?;
+            root.code.drift(
+                &root.stream,
+                grid(self.n, 128),
+                root.addr(),
+                mode,
+                u32::from(deferred),
+            )?;
         }
-        self.evaluate(need, true)
+        self.forces_and_finish(need, true, defer)
     }
 
     /// Cache one step and a block of steps per reduction level. A multi-device
@@ -796,29 +1047,35 @@ impl Resident {
     /// fork and join. Neither path captures a host-side numerical action.
     fn submit(&mut self, need: Need, batch: bool) -> Result<()> {
         if self.ranks.len() != 1 {
-            return self.enqueue(need);
+            return self.enqueue(need, false, false);
         }
         let block = usize::from(batch);
         let index = need as usize;
-        if self.graphs[block][index].is_none() {
+        if self.graphs.steps[block][index].is_none() {
             // SAFETY: Resident owns all views, parameter tables, stream and
             // feedback registers. Growth, edits and prescription changes
             // retire the graphs after completing the previous segment.
             let graph = unsafe {
                 Replay::capture(&self.ranks[0].stream, || {
-                    for _ in 0..if batch { BATCH } else { 1 } {
-                        self.enqueue(need)?;
+                    // Inside a graph, finish can prepare the next scale
+                    // or include the entire next drift. Feedback and
+                    // ramps retain every control launch.
+                    let steps = if batch { BATCH } else { 1 };
+                    let share = self.driven == 0
+                        && (self.options.ensemble != Ensemble::Nve || self.joint(need));
+                    for i in 0..steps {
+                        self.enqueue(need, share && i > 0, share && i + 1 < steps)?;
                     }
                     Ok(())
                 })?
             };
-            self.graphs[block][index] = Some(graph);
+            self.graphs.steps[block][index] = Some(graph);
         }
-        self.graphs[block][index].as_ref().unwrap().launch()
+        self.graphs.steps[block][index].as_ref().unwrap().launch()
     }
 
     fn complete(&mut self, sampling: crate::Sampling, evaluation: Option<Need>) -> Result<u64> {
-        self.complete_window(sampling, evaluation, None, None)
+        self.complete_window(sampling, evaluation, None, None, None)
     }
 
     fn complete_window(
@@ -827,15 +1084,23 @@ impl Resident {
         evaluation: Option<Need>,
         mut queue: Option<&mut Queue>,
         requested_step: Option<u64>,
+        mut first: Option<&Completion>,
     ) -> Result<u64> {
         let advance = evaluation.is_none();
         let requested = requested_step.map_or(Need::Forces, |step| sampling.at(step));
         loop {
-            let completion = read_result(
-                &self.ranks[0].stream,
-                &self.data.completion,
-                Request::Complete(requested),
-            )?;
+            // A stopped history read already contains this status.
+            let readback;
+            let completion = if let Some(record) = first.take() {
+                record
+            } else {
+                readback = read_result(
+                    &self.ranks[0].stream,
+                    &self.data.completion,
+                    Request::Complete(requested),
+                )?;
+                &readback
+            };
             let status = completion.status;
             // Cross-context events order memory access. A fault belongs to
             // the originating context, so check that stream at the same
@@ -877,10 +1142,14 @@ impl Resident {
             self.graphs = Default::default();
             let stride = (status.required as usize).next_power_of_two();
             for rank in &mut self.ranks {
-                rank.stride = stride;
-                rank.edges = allocation(&rank.stream, (rank.end - rank.begin) * stride)?;
-                if let Some(fit) = &mut rank.fit {
-                    fit.resize(&rank.stream, rank.end - rank.begin, stride)?;
+                let n = rank.end - rank.begin;
+                if rank.stride != stride {
+                    rank.stride = stride;
+                    rank.edges = allocation(&rank.stream, n * stride)?;
+                    rank.large_images = allocation(&rank.stream, n * stride)?;
+                }
+                if let Some(fit) = rank.fit.take() {
+                    rank.fit = Some(fit.resize(&rank.stream, n, stride)?);
                 }
                 let mut flags = [0; FLAGS];
                 flags[REBUILD] = 1;
@@ -921,15 +1190,88 @@ impl Resident {
                 Ok(())
             })
         } else {
-            self.advance(target, sampling, false)
+            self.advance(target, sampling, None)
         }
     }
 
     pub fn run_samples(&mut self, target: u64, mut observe: impl FnMut(Sample)) -> Result<()> {
-        self.callbacks(target, self.options.sampling, |_, sample| {
-            observe(sample);
-            Ok(())
-        })
+        let sampling = self.options.sampling;
+        let width = RECENT as u64;
+        let eligible = self.ranks.len() == 1 && every_step(sampling);
+        while self.step < target {
+            let end = if eligible && target - self.step >= width {
+                let offset = self.step % width;
+                if offset == 0 {
+                    self.sample_block(&mut observe)?;
+                    continue;
+                }
+                // At segment entry or after a resize, deliver the
+                // unaligned prefix before the next complete block.
+                self.step + (width - offset)
+            } else {
+                target
+            };
+            self.callbacks(end, sampling, |_, sample| {
+                observe(sample);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Scalar callbacks cannot inspect the live atoms. Retain the
+    /// observations on device in absolute-step order until the last
+    /// one in this block. Commands and frame callbacks still stop at
+    /// their exact boundaries.
+    fn sample_block(&mut self, observe: &mut impl FnMut(Sample)) -> Result<()> {
+        const { assert!((RECENT as u64).is_multiple_of(BATCH)) };
+        self.host.advance();
+        self.forces.advance();
+        self.observation = Readbacks::default();
+
+        let sampling = self.options.sampling;
+        let need = sampling.at(1);
+        let start = self.step;
+        let end = start + RECENT as u64;
+        for _ in 0..RECENT as u64 / BATCH {
+            self.submit(need.max(self.target_need), true)?;
+        }
+        let block = read_result(
+            &self.ranks[0].stream,
+            &self.data.completion,
+            Request::History(need),
+        )?;
+        let done = block.status.step;
+        let stopped = block.status.error != 0 || block.status.required != 0;
+        if !(start..=end).contains(&done) || stopped != (done < end) {
+            return invalid("inconsistent observation block");
+        }
+        self.observed = need;
+        self.step = done;
+        // Deliver every successful record, including the prefix of a
+        // failed block. The ordinary resume path completes exactly the
+        // interrupted step without a second drift or thermostat draw.
+        for step in (start + 1)..=done {
+            let record = if step == end {
+                block.obs
+            } else {
+                block.history.load((step - start - 1) as usize)
+            };
+            if record.step != step {
+                return invalid("missing CUDA observation");
+            }
+            observe(self.convert_sample(record));
+        }
+        if stopped {
+            self.step = self.complete_window(sampling, None, None, Some(done + 1), Some(&block))?;
+            if self.step != done + 1 {
+                return invalid("missed interrupted CUDA observation");
+            }
+            observe(self.convert_sample(self.observation()?));
+        } else {
+            self.cache_observation(block.obs);
+        }
+        Ok(())
     }
 
     fn callbacks(
@@ -939,7 +1281,7 @@ impl Resident {
         mut observe: impl FnMut(&Self, Sample) -> Result<()>,
     ) -> Result<()> {
         let period = match sampling {
-            crate::Sampling::None => return self.advance(target, sampling, false),
+            crate::Sampling::None => return self.advance(target, sampling, None),
             crate::Sampling::Kinetic(n) | crate::Sampling::Energy(n) | crate::Sampling::Full(n) => {
                 n
             }
@@ -949,7 +1291,7 @@ impl Resident {
                 .step
                 .saturating_add(period - self.step % period)
                 .min(target);
-            self.advance(next, sampling, true)?;
+            self.advance(next, sampling, Some(target))?;
             if let Some(sample) = self.sample()? {
                 observe(self, sample)?;
             }
@@ -957,19 +1299,22 @@ impl Resident {
         Ok(())
     }
 
-    fn advance(&mut self, target: u64, sampling: crate::Sampling, callback: bool) -> Result<()> {
+    fn advance(
+        &mut self,
+        target: u64,
+        sampling: crate::Sampling,
+        callback_end: Option<u64>,
+    ) -> Result<()> {
         if self.step == target {
             return Ok(());
         }
         self.host.advance();
         self.forces.advance();
         self.observation = Readbacks::default();
-        // A larger graph amortizes launch cost in short pair kernels.
-        // Its recording overhead outweighs the gain for a few steps and
-        // the longer NEP sweeps. Keep the same reduction order either way.
-        let batchable = self.ranks.len() == 1
-            && self.ranks[0].fit.is_none()
-            && target - self.step >= BATCH * BATCH;
+        // Graphs survive callbacks. Estimate reuse over the whole run,
+        // but never submit past the next observation.
+        let batchable =
+            self.ranks.len() == 1 && callback_end.unwrap_or(target) - self.step >= BATCH * BATCH;
         while self.step < target {
             let mut step = self.step;
             while step < target {
@@ -980,7 +1325,8 @@ impl Resident {
                 self.submit(need, batch)?;
                 step += if batch { BATCH } else { 1 };
             }
-            self.step = self.complete_window(sampling, None, None, callback.then_some(target))?;
+            self.step =
+                self.complete_window(sampling, None, None, callback_end.map(|_| target), None)?;
         }
         self.observed = sampling.at(target);
         Ok(())
@@ -1046,8 +1392,12 @@ impl Resident {
             return Ok(None);
         }
         let obs = self.observation()?;
+        Ok(Some(self.convert_sample(obs)))
+    }
+
+    fn convert_sample(&self, obs: Observation) -> Sample {
         let mode = mode(self.options.ensemble);
-        Ok(Some(Sample {
+        Sample {
             step: obs.step,
             time: obs.time,
             kinetic: obs.kinetic,
@@ -1056,7 +1406,7 @@ impl Resident {
             potential: (self.observed >= Need::Energy).then_some(obs.potential),
             virial: (self.observed == Need::Full).then_some(obs.virial),
             bath_energy: (mode == 1).then_some(obs.bath),
-        }))
+        }
     }
 
     pub fn current_options(&self) -> Result<Settings> {
@@ -1146,20 +1496,123 @@ impl Resident {
     pub(crate) fn directed_images(&self) -> Result<Vec<(usize, usize, [i64; 3])>> {
         let degree = prefix(&self.ranks[0].stream, &self.data.degree, self.n)?;
         let mut images = Vec::new();
+        let mut slots = Vec::new();
         for r in &self.ranks {
+            if let Some(fit) = &r.fit {
+                fit.gradient_slots(&r.stream, &degree[r.begin..r.end], &mut slots)?;
+            }
             let edges = prefix(&r.stream, &r.edges, (r.end - r.begin) * r.stride)?;
-            for i in r.begin..r.end {
-                let base = (i - r.begin) * r.stride;
-                assert!(degree[i] as usize <= r.stride);
-                for e in &edges[base..base + degree[i] as usize] {
+            let wide = prefix(&r.stream, &r.large_images, (r.end - r.begin) * r.stride)?;
+            for (row, &count) in degree[r.begin..r.end].iter().enumerate() {
+                let i = r.begin + row;
+                let base = row * r.stride;
+                assert!(count as usize <= r.stride);
+                for k in base..base + count as usize {
+                    let e = edges[k].expand(|| wide[k]);
                     let shift = e.shift.map(|x| x as i64);
                     assert_eq!(e.shift, shift.map(|x| x as f64));
-                    images.push((i, e.j, shift));
+                    images.push((i, e.j(), shift));
+                }
+            }
+        }
+        if self.ranks[0].fit.is_some() {
+            assert!(images.is_sorted());
+            assert_eq!(slots.len(), images.len());
+            for (&(i, j, image), &(_, reverse)) in images.iter().zip(&slots) {
+                let opposite = (j, i, image.map(|x| -x));
+                let k = images
+                    .binary_search(&opposite)
+                    .expect("missing reverse image");
+                if i == j {
+                    assert!(reverse.is_null());
+                } else {
+                    assert_eq!(reverse, slots[k].0, "wrong partner for {opposite:?}");
                 }
             }
         }
         Ok(images)
     }
+}
+
+#[test]
+fn nep_reverse_slots_include_self_images_and_inactive_neighbors() {
+    let model: crate::Nep4 =
+        "nep4 1 C\ncutoff 4 2 0 0\nn_max 0 0\nbasis_size 0 0\nl_max 1 0 0\nANN 1 0\n\
+         0.5 0 0 2 0 1 1 1 1"
+            .parse()
+            .unwrap();
+    let system = System::new(
+        crate::Cell::orthorhombic([3., 20., 20.]).unwrap(),
+        ["C"; 3],
+        vec![[0.; 3], [1.5, 0., 0.], [25.125, 4.125, 0.]],
+    )
+    .unwrap();
+    // Include both warp-owned rows and the four-lane packing of short
+    // rows. The third atom is in the skin via several distant images.
+    for (copies, skin) in [(1, 0.), (1, 1.), (350, 0.), (350, 1.)] {
+        let mut md = crate::Simulation::new(
+            system.replicate([1, 1, copies]).unwrap(),
+            model.clone(),
+            Settings {
+                backend: crate::Backend::Cuda(probes::devices()),
+                skin,
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let rows = md.gpu().unwrap().directed_images().unwrap();
+            assert!(rows.contains(&(0, 0, [1, 0, 0])));
+            assert!(rows.contains(&(0, 1, [0; 3])));
+            assert!(rows.contains(&(0, 1, [-1, 0, 0])));
+            assert_eq!(rows.iter().any(|&(i, j, _)| i == 0 && j == 2), skin > 0.);
+            md.advance(1).unwrap();
+        }
+    }
+}
+
+#[test]
+fn single_image_reverse_slots_span_long_short_and_empty_rows() -> Result<()> {
+    let model = crate::Nep4::read("tests/fixtures/synthetic/nep/C/nep.txt")?;
+    let system = System::new(
+        crate::Cell::orthorhombic([32.; 3])?,
+        ["C"; 7],
+        vec![
+            [0.; 3],
+            [1.5, 0., 0.],
+            [-61.5, 0., 0.],
+            [4.5, 0., 0.],
+            [7.5, 0., 0.],
+            [0., 2.5, 0.],
+            [0., 14., 0.],
+        ],
+    )?;
+    // The third atom needs the wide image even though the row contains
+    // at most one copy of each target. Only the buffered list includes
+    // the fifth atom in the first row. Replication enables short groups.
+    for copies in [1, 160] {
+        for skin in [0., 1.] {
+            let mut md = crate::Simulation::new(
+                system.replicate([1, 1, copies])?,
+                model.clone(),
+                Settings {
+                    backend: crate::Backend::Cuda(probes::devices()),
+                    dt: 0.01,
+                    skin,
+                    ..Settings::default()
+                },
+            )?;
+            for steps in [0, 1, 8] {
+                md.advance(steps)?;
+                // The readback also checks every cached gradient address.
+                let rows = md.gpu().unwrap().directed_images()?;
+                assert!(rows.contains(&(0, 2, [2, 0, 0])));
+                assert_eq!(rows.contains(&(0, 4, [0; 3])), skin > 0.);
+                assert!(!rows.iter().any(|&(i, _, _)| i == 6));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -1203,7 +1656,7 @@ fn pair_trajectory() {
     for step in 0..=10 {
         if step != 0 {
             cpu.advance(1).unwrap();
-            device.advance(step, Sampling::Full(1), false).unwrap();
+            device.advance(step, Sampling::Full(1), None).unwrap();
         }
         let x = device.sample().unwrap().unwrap();
         let reference = cpu.sample().unwrap();

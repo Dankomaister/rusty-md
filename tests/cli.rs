@@ -657,6 +657,26 @@ fn captured_deletion_conflicts_precede_md_and_all_output() {
         .unwrap();
     for (edits, offending, id) in [
         (
+            "let p = dt + 1\nmodify delete id (victim + p) every 2 steps\nmodify delete id (victim + (dt + 1)) every 3 steps\nrun 3 steps",
+            2,
+            "captured ID",
+        ),
+        (
+            "modify delete id 1 every 1 step\nfor i in 1..=65 { if i == 64 { run 2 steps } }",
+            0,
+            "ID 1",
+        ),
+        (
+            "modify delete id 1 every 1 step\nfor i in 1..=66 { if i == 64 { run 2 steps } }",
+            0,
+            "ID 1",
+        ),
+        (
+            "modify delete id 1 every 1 step\nfor i in 1..=66 { if i == 64 { run (i - 62) steps } }",
+            0,
+            "ID 1",
+        ),
+        (
             "modify delete id victim every 2 steps\nmodify delete id victim every 3 steps\nrun 3 steps",
             1,
             "captured ID",
@@ -806,5 +826,73 @@ fn replica_checks_follow_id_wraparound_and_deletion() {
             .unwrap()
             .to_string();
         assert!(e.contains(diagnostic), "{e}");
+    }
+}
+
+#[test]
+fn overflowing_thermo_total_never_opens_or_emits_a_partial_record() {
+    let dir = Directory::new();
+    fs::write(
+        dir.0.join("hot.xyz"),
+        concat!(
+            "2\nLattice=\"16 0 0 0 16 0 0 0 16\" Properties=species:S:1:pos:R:3:vel:R:3\n",
+            "Ar 0 0 0 3e150 0 0\nAr 1 0 0 0 0 0\n",
+        ),
+    )
+    .unwrap();
+    let setup = "system xyz hot.xyz
+potential morse depth 4.514292885150251e306 eV alpha 0.1 1/A equilibrium 21 A cutoff 2 A
+timestep 1 fs
+ensemble nve\n";
+    let script = dir.0.join("overflow.rmd");
+    let file = dir.0.join("saved.txt");
+    for backend in common::backends() {
+        fs::write(&script, format!("{setup}output print kinetic potential")).unwrap();
+        let launch = || run(backend, script.to_str().unwrap(), 1, false);
+        let ok = launch();
+        assert!(ok.status.success(), "{ok:?}");
+        let parts: Vec<_> = String::from_utf8(ok.stdout)
+            .unwrap()
+            .split_whitespace()
+            .map(|x| x.parse::<f64>().unwrap())
+            .collect();
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().all(|v| v.is_finite()) && (parts[0] + parts[1]).is_infinite());
+        for command in ["thermo", "print total", "thermo select element Ar"] {
+            for (dest, existing, prior) in [
+                (" to saved.txt", true, false),
+                (" to saved.txt", false, false),
+                ("", false, false),
+                (" to saved.txt", true, true),
+                ("", false, true),
+            ] {
+                if existing {
+                    fs::write(&file, "sentinel").unwrap();
+                }
+                let first = if prior {
+                    format!("output thermo select id 2{dest}\n")
+                } else {
+                    String::new()
+                };
+                fs::write(&script, format!("{setup}{first}output {command}{dest}\n")).unwrap();
+                let out = launch();
+                let expected = if prior { "0 0 1 0 0 0 0\n" } else { "" };
+                assert_eq!(
+                    out.stdout,
+                    if dest.is_empty() { expected } else { "" }.as_bytes()
+                );
+                let line = if prior { 6 } else { 5 };
+                error(out, &format!("overflow.rmd:{line}:1: non-finite"));
+                if existing {
+                    assert_eq!(
+                        fs::read_to_string(&file).unwrap(),
+                        if prior { expected } else { "sentinel" }
+                    );
+                    fs::remove_file(&file).unwrap();
+                } else {
+                    assert!(!file.exists());
+                }
+            }
+        }
     }
 }

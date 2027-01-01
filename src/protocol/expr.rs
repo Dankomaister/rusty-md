@@ -653,6 +653,36 @@ impl Expr {
         }
     }
 
+    // A direct comparison against an invariant integer can change
+    // truth only at the pivot and immediately after it. Use the same
+    // typed comparison as execution, including a reversed comparison.
+    pub fn index_guard(
+        &self,
+        index: usize,
+        spec: &crate::SimulationSpec,
+        slots: &[Option<Number>],
+    ) -> Option<(i128, impl Fn(i128) -> bool + use<>)> {
+        use Binary::*;
+        let Node::Binary(op @ (Eq | Ne | Lt | Le | Gt | Ge), x, y) = &*self.node else {
+            return None;
+        };
+        let op = *op;
+        let left = x.slot() == Some(index);
+        let value = if left {
+            y.known(spec, slots).ok()??
+        } else if y.slot() == Some(index) {
+            x.known(spec, slots).ok()??
+        } else {
+            return None;
+        };
+        let pivot = value.integer("loop comparison").ok()?;
+        Some((pivot, move |i| {
+            let i = Number::Int(i);
+            let (a, b) = if left { (i, value) } else { (value, i) };
+            op.apply(a, b).expect("comparison is infallible").truth()
+        }))
+    }
+
     // A scheduled command captures ordinary variables and loop indices
     // once. State lookups and named measurements can change at each tick.
     pub fn fixed_when_captured(&self) -> bool {

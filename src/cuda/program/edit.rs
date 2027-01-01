@@ -11,16 +11,37 @@ struct Plan {
     id: Option<i64>,
 }
 
+impl Arrays {
+    fn fits_atoms(&self, n: usize) -> bool {
+        self.atom.len() >= n
+            && self.packed.len() >= n
+            && self.order.len() > n
+            && self.p.len() >= n
+            && self.v.len() >= n
+            && self.f.len() >= n
+            && self.reference.len() >= n
+            && self.degree.len() >= n
+            && self.site.len() >= n
+            && self.kinetic.len() >= n
+            && self
+                .slabs
+                .as_ref()
+                .is_none_or(|b| b.len() >= force::slabs::size(n))
+    }
+}
+
 impl Resident {
     pub fn max_force(&self) -> Result<f64> {
         let r = &self.ranks[0];
-        // SAFETY: One owner reads complete force rows into one output.
+        // SAFETY: One block reduces complete rows into one output.
         unsafe {
             r.code.peak(
                 &r.stream,
-                grid(1, 1),
+                grid(1, reduction::PEAK_THREADS),
                 r.addr(),
                 self.data.peak.cu_deviceptr(),
+                0,
+                0,
             )?;
         }
         read(&r.stream, &self.data.peak)
@@ -77,6 +98,7 @@ impl Resident {
             [[0.; 3]; 3],
             cap,
             &tables,
+            force::slabs::useful(cap, self.options.skin, ranks[0].fit.is_some()),
         )?;
         Ok(Box::new(Self {
             graphs: Default::default(),
@@ -148,10 +170,14 @@ impl Resident {
     ) -> Result<()> {
         let count = self.ranks.len();
         let replace = slot.as_ref().is_none_or(|s| {
-            s.data.atom.len() < n
+            !s.data.fits_atoms(n)
                 || s.ranks.iter().enumerate().any(|(i, r)| {
                     let rows = (i + 1) * n / count - i * n / count;
-                    rows * r.stride > r.edges.len()
+                    let edges = rows * r.stride;
+                    edges > r.edges.len()
+                        || edges > r.large_images.len()
+                        || r.exchange.as_ref().is_some_and(|b| b.len() < edges)
+                        || r.fit.as_ref().is_some_and(|fit| !fit.fits_rows(rows))
                 })
         });
         // Never expose partially resized storage to another edit. On a

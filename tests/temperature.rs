@@ -293,6 +293,35 @@ fn invalid_targets_stop_before_mutating_the_invalid_step() {
     }
 }
 
+#[test]
+fn cuda_temperature_program_preserves_operands_and_guards_across_warp_loads() -> rusty_md::Result<()>
+{
+    let Some(backend) = common::required_cuda() else {
+        return Ok(());
+    };
+    // The sums on either side of the guard each exceed a warp. A failed
+    // instruction in the middle must stop the step before the next kick.
+    let part = ["step"; 37].join(" + ");
+    let long = format!("43 + ({part}) + (step < 3 || sqrt(2 - step)) + ({part})");
+    for bath in &ensembles()[1..] {
+        let mut actual = start(backend, *bath, Sampling::Full(1));
+        let mut expected = start(backend, *bath, Sampling::Full(1));
+        actual.set_temperature_expression(&long, &[])?;
+        expected.set_temperature_expression("44 + 74 * step", &[])?;
+        actual.advance(2)?;
+        expected.advance(2)?;
+        assert_eq!(actual.try_sample()?, expected.try_sample()?);
+        expected.advance(1)?;
+        let error = actual.advance(8).unwrap_err().to_string();
+        assert!(error.contains("step 3"), "{error}");
+        assert_eq!(actual.step(), 3);
+        assert_eq!(actual.try_system()?, expected.try_system()?);
+        assert!(actual.try_sample()?.is_none());
+        assert_eq!(actual.forces(), expected.forces());
+    }
+    Ok(())
+}
+
 fn protocol_gas() -> rusty_md::SimulationSpec {
     let mut system = System::new(
         Cell::orthorhombic([60.; 3]).unwrap(),
@@ -829,6 +858,31 @@ fn ramp_origin_survives_population_changes_and_unsampled_splits() {
                     md.statistics().neighbor_builds,
                     reference.statistics().neighbor_builds
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn constant_redeclaration_cancels_both_drives_even_at_the_same_target() {
+    for backend in backends() {
+        for &bath in &ensembles()[1..] {
+            for ramp in [false, true] {
+                for elapsed in [1, 3] {
+                    let mut md = start(backend, bath, Sampling::Full(1));
+                    if ramp {
+                        md.set_temperature_ramp(344., 3.).unwrap();
+                    } else {
+                        md.set_temperature_expression("44 + 30 * step", &[])
+                            .unwrap();
+                    }
+                    md.advance(elapsed).unwrap();
+                    let t = md.target_temperature().unwrap();
+                    assert_eq!(t == 44., elapsed == 1);
+                    md.set_ensemble(bath).unwrap();
+                    md.run_samples(9, |s| assert_eq!(s.target_temperature, Some(44.)))
+                        .unwrap();
+                }
             }
         }
     }

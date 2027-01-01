@@ -12,6 +12,7 @@ import re
 import struct
 
 import cuda_selection as gpu
+from cuda_resize import JOINED
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "src/cuda/mod.rs"
@@ -82,6 +83,20 @@ def launches(trace):
     return counts
 
 
+SOLO = {"lennard_jones_kick", "morse_kick",
+        "lennard_jones_sample_kick", "morse_sample_kick",
+        "slab_lj", "slab_morse", "finish_nhc",
+        "drift_nhc", "finish_scale_nhc", *JOINED}
+
+
+def primary_launches(path, devices):
+    """Supplement a peer audit with entries specific to single-device integration."""
+    activity = launches(path)
+    if {d for _, d in activity} != {min(devices)} or any(k == "join" for k, _ in activity):
+        raise ValueError(f"{path} expected a single-device trace on the primary")
+    return Counter({k: n for k, n in activity.items() if k[0] in SOLO})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", type=Path, nargs="+")
@@ -90,6 +105,8 @@ def main():
     parser.add_argument("--extract", type=Path, help="new file for the embedded PTX")
     parser.add_argument("--trace", type=Path, action="append", default=[],
                         help="CUPTI CSV for these kernels, may be repeated")
+    parser.add_argument("--single-trace", type=Path, action="append", default=[],
+                        help="supplement --all with single-device integration on the primary")
     parser.add_argument("--require", action="append", default=[],
                         help="kernel that must appear in the traces")
     parser.add_argument("--devices",
@@ -101,6 +118,8 @@ def main():
     opt = parser.parse_args()
     if opt.all and opt.single:
         parser.error("choose either --all or --single")
+    if opt.single_trace and not (opt.all and opt.devices):
+        parser.error("--single-trace needs --all and --devices")
     if (opt.require or opt.all or opt.single or opt.devices) and not opt.trace:
         parser.error("launch checks need --trace")
     native = opt.cubin.read_bytes() if opt.cubin else None
@@ -134,6 +153,8 @@ def main():
             if actual != expected:
                 raise ValueError(f"{path} expected devices {expected}, observed {actual}")
         counts.update(activity)
+    for path in opt.single_trace:
+        counts.update(primary_launches(path, gpu.ordinals(opt.devices)))
     called = {name for name, _ in counts}
     devices = {d for _, d in counts}
     if not called <= declared:

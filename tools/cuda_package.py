@@ -109,7 +109,9 @@ def package(release, dest, arch, assembler):
                    check=True)
     subprocess.run([assembler, "--version"], check=True)
     with (dest / "ptxas.log").open("x") as log:
-        subprocess.run([assembler, "-v", "-arch=" + arch, "-o", cubin, ptx],
+        # Match cargo-oxide --no-fmad even if a future PTX instruction
+        # omits its rounding modifier. Explicit fused operations stay fused.
+        subprocess.run([assembler, "-v", "--fmad=false", "-arch=" + arch, "-o", cubin, ptx],
                        stderr=log, check=True)
     library(release, dest, ptx.read_bytes(), cubin.read_bytes())
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]

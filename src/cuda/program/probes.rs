@@ -32,7 +32,7 @@ mod probes {
         }
         cell.shifts = Array::at(shifts).offset(i * storage::TRANSLATIONS);
         geometry::prepare_translations(&cell);
-        let mut y = [0.; 24];
+        let mut y = [0.; 28];
         if let Some((inside, d)) = geometry::screen::<true>(&cell, a, b, m, x[18], x[19]) {
             y[15] = if inside { -1. } else { 1. };
             if inside {
@@ -47,6 +47,17 @@ mod probes {
         }
         if let Some(inside) = geometry::screen_list(&cell, a, b, m, x[18], x[19]) {
             y[19] = if inside { -1. } else { 1. };
+        }
+        // The pair force screen tests the strict physical cutoff alone.
+        // The independent sign includes the skin, so compare only when
+        // the two distances coincide.
+        if x[19] == 0.
+            && let Some((inside, d, _)) = geometry::screen_force(&cell, a, b, m, x[18])
+        {
+            y[24] = if inside { -1. } else { 1. };
+            if inside {
+                y[25..28].copy_from_slice(&d);
+            }
         }
         y[0] = order as i8 as f64;
         y[4] = u8::from(exact::exceeds(a, b, x[19])) as f64;
@@ -179,6 +190,7 @@ fn exact_arithmetic_oracle() -> Result<()> {
         .map(|code| probes::load(&code.context).map_err(|e| Error(e.to_string())))
         .collect::<Result<Vec<_>>>()?;
     let mut translated = 0;
+    let mut force_screens = 0;
     const BATCH: usize = 8192;
     for start in (0..count).step_by(BATCH) {
         let n = BATCH.min(count - start);
@@ -195,7 +207,7 @@ fn exact_arithmetic_oracle() -> Result<()> {
         }
         for (stream, code) in streams.iter().zip(&modules) {
             let data = Buffer::from_host(stream, &values)?;
-            let out = allocation::<[f64; 24]>(stream, n)?;
+            let out = allocation::<[f64; 28]>(stream, n)?;
             let shifts = allocation::<storage::Translation>(stream, n * storage::TRANSLATIONS)?;
             // SAFETY: Each lane reads one checked input and owns one
             // output and its 27 shifts. Retain all through the download.
@@ -211,7 +223,7 @@ fn exact_arithmetic_oracle() -> Result<()> {
             }
             for (i, y) in prefix(stream, &out, n)?.into_iter().enumerate() {
                 let x = &rows[i];
-                for sign in [y[15], y[19], y[20]] {
+                for sign in [y[15], y[19], y[20], y[24]] {
                     if sign != 0. {
                         assert_eq!(
                             sign, x[20],
@@ -221,7 +233,8 @@ fn exact_arithmetic_oracle() -> Result<()> {
                     }
                 }
                 translated += usize::from(y[15] < 0. && y[20] < 0. && x[6..9] != [0.; 3]);
-                for base in [15, 20] {
+                force_screens += usize::from(y[24] != 0.);
+                for base in [15, 20, 24] {
                     if y[base] >= 0. {
                         continue;
                     }
@@ -250,6 +263,7 @@ fn exact_arithmetic_oracle() -> Result<()> {
     }
     assert_eq!(input.read(&mut header)?, 0);
     eprintln!("{translated} translated displacements checked on the force path");
+    eprintln!("{force_screens} conclusive pair force screens checked");
     eprintln!(
         "{count} exact arithmetic trials matched on each of {:?}",
         devices()
@@ -299,5 +313,91 @@ fn image_search_tracks_the_live_species_after_deletion() -> Result<()> {
         assert_eq!(search(&md)?, initial);
         assert_eq!(md.try_statistics()?.buffered_entries, 2);
     }
+    Ok(())
+}
+
+#[test]
+fn unchanged_nhc_preserves_the_device_chain_and_subcycles() -> Result<()> {
+    use crate::{Backend, KB, MASS_VELOCITY_TO_EV, Simulation};
+    let mut system = System::new(
+        crate::Cell::orthorhombic([48.; 3])?,
+        ["Ar"; 500],
+        (0..500)
+            .map(|i| [i % 8, (i / 8) % 8, i / 64].map(|x| 6. * x as f64))
+            .collect(),
+    )?;
+    let speed = (3. * KB * 1500. / (system.masses[0] * MASS_VELOCITY_TO_EV)).sqrt();
+    system.velocities.fill([speed, 0., 0.]);
+    let ensemble = Ensemble::NoseHoover {
+        temperature: 300.,
+        tau: 20.,
+    };
+    let start = || {
+        Simulation::new(
+            system.clone(),
+            Potential::LennardJones {
+                epsilon: 0.,
+                sigma: 1.,
+                cutoff: 2.,
+            },
+            Settings {
+                ensemble,
+                backend: Backend::Cuda(devices()),
+                ..Settings::default()
+            },
+        )
+    };
+    let snapshot = |md: &Simulation| {
+        let gpu = md.gpu().unwrap();
+        let mut chain = [Chain::new(300., 20., 1., 1500, 0.)];
+        gpu.data
+            .chain
+            .copy_to_host(&gpu.ranks[0].stream, &mut chain)
+            .unwrap();
+        chain[0].diagnostic()
+    };
+    let mut reference = start()?;
+    let mut samples = Vec::new();
+    reference.run_samples(12, |s| samples.push(s))?;
+    // A flat ramp visits the single-lane first half-step, whereas a
+    // constant prescription updates independent links in two lanes.
+    let mut driven = start()?;
+    driven.set_temperature_ramp(300., 24.)?;
+    driven.run_samples(12, |s| assert_eq!(s, samples[s.step as usize - 1]))?;
+    assert_eq!(snapshot(&driven), snapshot(&reference));
+    assert_eq!(driven.system(), reference.system());
+    for repeat in [false, true] {
+        let mut md = start()?;
+        md.advance(3)?;
+        let before = snapshot(&md);
+        assert_eq!(before.2, 3);
+        if repeat {
+            md.set_ensemble(ensemble)?;
+        }
+        let after = snapshot(&md);
+        eprintln!("step 3 repeat={repeat} (eta, z, cycles, half_dt) {before:?} -> {after:?}");
+        assert_eq!(after, before);
+        md.run_samples(9, |s| assert_eq!(s, samples[s.step as usize - 1]))?;
+        assert_eq!(md.system(), reference.system());
+        assert_eq!(snapshot(&md), snapshot(&reference));
+    }
+    // A real retargeting keeps the link coordinates and friction rates
+    // but chooses the integration resolution for the new target.
+    let mut md = start()?;
+    md.advance(3)?;
+    let before = snapshot(&md);
+    md.set_ensemble(Ensemble::NoseHoover {
+        temperature: 600.,
+        tau: 20.,
+    })?;
+    let after = snapshot(&md);
+    assert_eq!((before.0, before.1), (after.0, after.1));
+    assert_eq!(after.2, 2);
+    md.set_ensemble(Ensemble::NoseHoover {
+        temperature: 600.,
+        tau: 40.,
+    })?;
+    let reset = snapshot(&md);
+    assert_eq!((reset.0, reset.1), ([0.; 4], [0.; 4]));
     Ok(())
 }

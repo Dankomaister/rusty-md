@@ -506,10 +506,15 @@ impl Simulation {
 
     /// Deliver only scheduled scalar and tensor observations. On CUDA this
     /// leaves the system and force arrays resident even on callback steps.
+    /// CUDA can queue a block of these observations. If the callback
+    /// unwinds, the CUDA trajectory cannot be resumed.
     pub fn run_samples(&mut self, steps: u64, mut observe: impl FnMut(Sample)) -> Result<()> {
         #[cfg(feature = "cuda")]
         if self.gpu().is_some() {
             let target = self.checked_target(steps)?;
+            // The device can already be past the callback, including
+            // at a later failure. Never resume after an unwind here.
+            self.failed = true;
             let result = self.gpu_mut().unwrap().run_samples(target, observe);
             self.failed = result.is_err();
             return result;
@@ -733,11 +738,18 @@ impl Simulation {
     /// Maximum force magnitude at this boundary, in eV/Å.
     pub fn max_force(&self) -> Result<f64> {
         self.require_valid()?;
+        let checked = |peak: f64| {
+            if peak.is_finite() {
+                Ok(peak)
+            } else {
+                invalid("maximum force magnitude is not representable")
+            }
+        };
         #[cfg(feature = "cuda")]
         if let Some(g) = self.gpu() {
-            return g.max_force();
+            return checked(g.max_force()?);
         }
-        Ok(self.cpu().max_force(self.forces(), None))
+        checked(self.cpu().max_force(self.forces(), None))
     }
 
     /// Write one extended XYZ frame of the matching rows, including the

@@ -136,8 +136,8 @@ impl Histogram {
         }
     }
 
-    pub fn counts(&self) -> &[u64] {
-        &self.parts[0].counts
+    pub fn counts_mut(&mut self) -> &mut [u64] {
+        &mut self.parts[0].counts
     }
 
     pub fn sample(

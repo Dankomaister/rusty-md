@@ -56,24 +56,17 @@ impl Captures {
         known: &impl Fn(&Expr) -> Option<Number>,
         version: &impl Fn(usize) -> Option<usize>,
     ) -> Option<usize> {
+        // A stored constant and the same inline subtree must have the
+        // same typed value number. known() also handles lazy shortcuts
+        // before we try to identify either child of a logical operation.
+        if let Some(n) = known(expr) {
+            return Some(self.literal(n));
+        }
         let mut child = |x: &Expr| self.identify(x, known, version);
         let term = match &*expr.node {
-            Node::Literal(n) => Term::from(*n),
-            Node::Slot(i) => match known(expr) {
-                Some(n) => Term::from(n),
-                None => return version(*i),
-            },
-            Node::Live(_) => Term::from(known(expr)?),
+            Node::Slot(i) => return version(*i),
             Node::Not(x) => Term::Not(child(x)?),
-            Node::Binary(op, x, y) => {
-                if matches!(op, Binary::And | Binary::Or)
-                    && let Some(n) = known(x).and_then(|n| op.shortcut(n))
-                {
-                    Term::from(n)
-                } else {
-                    Term::Binary(*op, child(x)?, child(y)?)
-                }
-            }
+            Node::Binary(op, x, y) => Term::Binary(*op, child(x)?, child(y)?),
             Node::Call(op, x, y) if op.pure() => Term::Call(
                 *op,
                 child(x)?,

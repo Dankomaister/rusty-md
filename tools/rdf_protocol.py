@@ -54,10 +54,10 @@ def script(case, interval):
     return "\n".join(lines) + "\n", radius, bins
 
 
-def measure(binary, backend, workers, root, case, interval, checks):
+def measure(binary, backend, workers, root, case, interval, checks, suffix=""):
     text, radius, bins = script(case, interval)
     source = root / f"{case.name}-{interval}.rmd"
-    source.write_text(text)
+    source.write_text(text + suffix)
     thermo, xyz, rdf = [root / f for f in ("thermo.txt", "movie.xyz", "rdf.txt")]
     for path in (thermo, xyz, rdf):
         path.unlink(missing_ok=True)

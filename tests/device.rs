@@ -339,6 +339,144 @@ fn periodic_screen_and_precise_rows_preserve_shell_ties() -> rusty_md::Result<()
 }
 
 #[test]
+fn shared_pair_screen_recovers_shift_residuals_and_retries_collisions() -> rusty_md::Result<()> {
+    let Some(backend) = common::required_cuda() else {
+        return Ok(());
+    };
+    let backend = common::single_device(backend);
+    for tilt in [[0., 0.], [0.875, -1.25]] {
+        translated_pairs(backend, tilt)?;
+    }
+    Ok(())
+}
+
+fn translated_pairs(backend: Backend, [dy, dz]: [f64; 2]) -> rusty_md::Result<()> {
+    // Both orientations of a one-period shift. The rounded high
+    // difference loses low bits at the shell and near equilibrium.
+    let cutoff = 2.5_f64;
+    let gaps = [
+        cutoff.next_down(),
+        cutoff,
+        cutoff.next_up(),
+        1.13,
+        1.13_f64.next_down(),
+        1.625,
+        2.1875,
+    ];
+    let cell = Cell::new([[128., dy, dz], [0., 264., 0.], [0., 0., 256.]])?;
+    let mut xyz = Vec::new();
+    for i in 0..1056 {
+        let y = (i % 33 * 8) as f64;
+        let z = (i / 33 * 8) as f64;
+        let a = [127.75, y, z];
+        let b = [gaps[i % gaps.len()] - 0.25, y - dy, z - dz];
+        xyz.extend(if i % 2 == 0 { [a, b] } else { [b, a] });
+    }
+    let mut system = System::new(cell, vec!["Ar"; xyz.len()], xyz)?;
+    for law in [
+        Potential::LennardJones {
+            epsilon: 0.1,
+            sigma: 1.25,
+            cutoff,
+        },
+        Potential::Morse {
+            depth: 0.5,
+            alpha: 3.,
+            equilibrium: 1.13,
+            cutoff,
+        },
+    ] {
+        let mut spec = SimulationSpec::new(system.clone(), law);
+        spec.dt = 0.125;
+        let mut sparse = spec.clone().start(backend, 1, Sampling::Full(17))?;
+        let mut full = spec.clone().start(backend, 1, Sampling::Full(1))?;
+        // A zero skin rebuilds every step. The directed row screen
+        // must agree with both shared edges and the full interaction.
+        let mut direct = spec.clone();
+        direct.skin = 0.;
+        let mut direct = direct.start(backend, 1, Sampling::Full(17))?;
+        for n in [1, 15, 1, 2] {
+            sparse.advance(n)?;
+            full.advance(n)?;
+            direct.advance(n)?;
+            assert_eq!(sparse.try_system()?, full.try_system()?);
+            assert_eq!(sparse.try_forces()?, full.try_forces()?);
+            assert_eq!(direct.try_system()?, full.try_system()?);
+            assert_eq!(direct.try_forces()?, full.try_forces()?);
+            spec.system = sparse.try_system()?.clone();
+            let cpu = spec
+                .clone()
+                .start(Backend::Portable, 1, Sampling::Full(1))?;
+            for (p, q) in sparse
+                .try_forces()?
+                .iter()
+                .flatten()
+                .zip(cpu.try_forces()?.iter().flatten())
+            {
+                common::close(*p, *q, 2e-13, 2e-13);
+            }
+        }
+        // A rejected chain clears the device flags, including the
+        // compact pair count. Reconstruct the map without a rebuild.
+        let builds = sparse.try_statistics()?.neighbor_builds;
+        let err = sparse
+            .set_ensemble(Ensemble::NoseHoover {
+                temperature: 1e-200,
+                tau: 20.,
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("substep"), "{err}");
+        sparse.advance(2)?;
+        full.advance(2)?;
+        assert_eq!(sparse.try_statistics()?.neighbor_builds, builds);
+        assert_eq!(sparse.try_system()?, full.try_system()?);
+        assert_eq!(sparse.try_forces()?, full.try_forces()?);
+
+        // Delete the first endpoint so the row indices and the starts
+        // of both planes change. Refill the cached extent after reuse.
+        let first = sparse.try_system()?;
+        let id = first.ids[0];
+        let atom = rusty_md::Atom {
+            species: first.species[0].clone(),
+            position: first.positions[0],
+            velocity: first.velocities[0],
+            mass: first.masses[0],
+        };
+        for md in [&mut sparse, &mut full] {
+            md.delete(id)?;
+            md.advance(3)?;
+        }
+        assert_eq!(sparse.try_forces()?, full.try_forces()?);
+        assert_eq!(sparse.insert(atom.clone())?, full.insert(atom)?);
+        sparse.advance(10)?;
+        full.advance(10)?;
+        assert_eq!(sparse.try_system()?, full.try_system()?);
+        assert_eq!(sparse.try_sample()?, full.try_sample()?);
+        assert_eq!(sparse.try_forces()?, full.try_forces()?);
+    }
+    // Even a force-free pair must report a coincident image. Exercise
+    // both a retained pair and an indexed row screened during rebuild.
+    system.positions[1][0] = 0.25;
+    system.velocities[0][0] = 0.25;
+    system.velocities[1][0] = -0.25;
+    let mut spec = SimulationSpec::new(
+        system,
+        Potential::LennardJones {
+            epsilon: 0.,
+            sigma: 1.,
+            cutoff,
+        },
+    );
+    for skin in [1., 0.] {
+        spec.skin = skin;
+        let mut md = spec.clone().start(backend, 1, Sampling::None)?;
+        let error = md.advance(1).unwrap_err();
+        assert!(error.to_string().contains("overlap"), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
 fn skew_screen_preserves_closed_lists_and_open_forces() -> rusty_md::Result<()> {
     // Every dimer has a separate y plane. Only the central copy and
     // its neighbor along -a can be within 3 Å. In the short cell both
@@ -419,6 +557,466 @@ fn skew_screen_preserves_closed_lists_and_open_forces() -> rusty_md::Result<()> 
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+fn periodic_masks_keep_distant_partners_and_closed_ties() -> rusty_md::Result<()> {
+    let Some(backend) = common::required_cuda() else {
+        return Ok(());
+    };
+    let shifts = [0., 1., -8., 4095., -4096., 4097., -65536.];
+    let cutoff = 2.5_f64;
+    let gaps = [
+        cutoff.next_down(),
+        cutoff,
+        cutoff.next_up(),
+        3.0_f64.next_down(),
+        3.,
+        3.0_f64.next_up(),
+        1.75,
+        2.125,
+    ];
+    // The large cases separate the dimer partners by more than 32 mask
+    // words. The unbuffered cases cross a word boundary by deleting the
+    // last atom and exercise both full and partial words. Large translations
+    // exercise the unfiltered axis in both directions.
+    for (z, pairs, skin) in [
+        (64., 1025, 0.5),
+        (-64., 1025, 0.5),
+        (64., 192, 0.),
+        (-64., 193, 0.),
+    ] {
+        let height = 8. * (pairs + 1) as f64;
+        let cell = Cell::new([[128., 0., 0.], [0., height, 0.], [0., 0., z]])?;
+        let mut xyz = Vec::new();
+        let mut other = Vec::new();
+        let mut entries = 0;
+        for i in 0..pairs {
+            let y = 8. * i as f64;
+            let r = gaps[i % gaps.len()];
+            let k = shifts[i % shifts.len()];
+            xyz.push([128. * k, y, -z]);
+            other.push([r, y - height, 0.]);
+            entries += usize::from(r <= cutoff + skin) * 2;
+        }
+        xyz.extend(other);
+        let system = System::new(cell, vec!["Ar"; xyz.len()], xyz)?;
+        let mut spec = SimulationSpec::new(
+            system,
+            Potential::Morse {
+                depth: 0.25,
+                alpha: 1.,
+                equilibrium: 2.375,
+                cutoff,
+            },
+        );
+        spec.skin = skin;
+        let mut md = spec.start(backend, 1, Sampling::Full(1))?;
+        let before = md.try_forces()?.to_vec();
+        assert_eq!(md.try_statistics()?.buffered_entries, entries);
+        for i in 0..pairs {
+            let r = gaps[i % gaps.len()];
+            let u = (2.375 - r).exp();
+            let f = if r < cutoff { 0.5 * u * (1. - u) } else { 0. };
+            common::close(before[i][0], f, 1e-14, 1e-13);
+            assert_eq!(before[i][1..], [0., 0.]);
+            assert_eq!(before[pairs + i][0], -before[i][0]);
+        }
+        // Force an extent change and reuse the original scratch.
+        let last = 2 * pairs - 1;
+        let state = md.try_system()?;
+        let id = state.ids[last];
+        let atom = rusty_md::Atom::new("Ar", state.positions[last])?;
+        md.delete(id)?;
+        assert_eq!(md.try_statistics()?.buffered_entries, entries - 2);
+        assert_ne!(md.insert(atom)?, id);
+        assert_eq!(md.try_statistics()?.buffered_entries, entries);
+        assert_eq!(md.try_forces()?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn scattered_mask_words_cover_multiple_tiles_and_a_partial_tail() -> rusty_md::Result<()> {
+    let Some(backend) = common::required_cuda() else {
+        return Ok(());
+    };
+    // Multiplication by an odd number permutes the 4096 lattice sites.
+    // This spreads a center's neighbors across sparse words in all four
+    // tiles. One interstitial occupies a fifth, single-bit tile.
+    let cell = Cell::orthorhombic([32.; 3])?;
+    let mut xyz = Vec::new();
+    for i in 0..4096 {
+        let k = (i * 1511) % 4096;
+        xyz.push(std::array::from_fn(|axis| {
+            let site = (k >> (4 * axis)) & 15;
+            let perturb = (i * (11 + 2 * axis)) % 43;
+            2. * site as f64 + perturb as f64 / 512.
+        }));
+    }
+    xyz.push([-1., 33., 1.]);
+    let system = System::new(cell, vec!["Ar"; xyz.len()], xyz)?;
+    let mut spec = SimulationSpec::new(
+        system,
+        Potential::Morse {
+            depth: 0.02,
+            alpha: 1.2,
+            equilibrium: 2.,
+            cutoff: 3.45,
+        },
+    );
+    spec.dt = 0.125;
+    spec.skin = 0.;
+    let mut cpu = spec
+        .clone()
+        .start(Backend::Portable, 1, Sampling::Full(1))?;
+    let mut gpu = spec.start(backend, 1, Sampling::Full(1))?;
+    for steps in [0, 1, 3] {
+        cpu.advance(steps)?;
+        gpu.advance(steps)?;
+        // A single Portable worker keeps one entry per physical
+        // pair. CUDA stores both directed rows, even without skin.
+        assert_eq!(
+            gpu.try_statistics()?.buffered_entries,
+            2 * cpu.try_statistics()?.buffered_entries
+        );
+        let a = gpu.try_sample()?.unwrap();
+        let b = cpu.try_sample()?.unwrap();
+        common::close(a.potential.unwrap(), b.potential.unwrap(), 5e-13, 5e-13);
+        for (u, v) in a
+            .virial
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .zip(b.virial.unwrap().into_iter().flatten())
+        {
+            common::close(u, v, 5e-13, 5e-13);
+        }
+        for (u, v) in gpu
+            .try_forces()?
+            .iter()
+            .flatten()
+            .zip(cpu.try_forces()?.iter().flatten())
+        {
+            common::close(*u, *v, 2e-13, 2e-13);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cuda_edits_cross_the_single_block_drift_limit() -> rusty_md::Result<()> {
+    let Some(backend) = common::required_cuda() else {
+        return Ok(());
+    };
+    let backend = common::single_device(backend);
+    // At 224 atoms seven warps can cover the drifts. The eighth
+    // performs the reduction. One more atom requires a separate grid.
+    let positions = (0..224)
+        .map(|i| [4. * (i % 16) as f64, 4. * (i / 16) as f64, 0.])
+        .collect();
+    let mut gas = System::new(Cell::orthorhombic([80.; 3])?, ["Ar"; 224], positions)?;
+    for (i, v) in gas.velocities.iter_mut().enumerate() {
+        v[0] = (i % 7) as f64 * 0.0004 - 0.001;
+    }
+    let mut spec = SimulationSpec::new(gas, common::laws()[0].clone());
+    spec.dt = 0.25;
+    for ensemble in [
+        Ensemble::Nve,
+        Ensemble::NoseHoover {
+            temperature: 300.,
+            tau: 50.,
+        },
+        Ensemble::Svr {
+            temperature: 300.,
+            tau: 50.,
+            seed: 39,
+        },
+    ] {
+        spec.ensemble = ensemble;
+        for sampling in [
+            Sampling::Full(19),
+            Sampling::Kinetic(1),
+            Sampling::Energy(1),
+            Sampling::Full(1),
+        ] {
+            let start = || spec.clone().start(backend, 1, sampling);
+            let mut queued = start()?;
+            let mut serial = start()?;
+            let mut added = None;
+            for n in [224, 225, 224] {
+                assert_eq!(queued.try_system()?.positions.len(), n);
+                let mut observed = Vec::new();
+                queued.run_samples(73, |row| observed.push(row))?;
+                let mut expected = Vec::new();
+                for _ in 0..73 {
+                    serial.advance(1)?;
+                    expected.extend(serial.try_sample()?);
+                }
+                assert_eq!(observed, expected);
+                assert_eq!(queued.try_system()?, serial.try_system()?);
+                assert_eq!(queued.try_forces()?, serial.try_forces()?);
+                if let Some(id) = added.take() {
+                    queued.delete(id)?;
+                    serial.delete(id)?;
+                } else if queued.step() == 73 {
+                    let atom = rusty_md::Atom::new("Ar", [0., 0., 4.])?;
+                    let id = queued.insert(atom.clone())?;
+                    assert_eq!(id, serial.insert(atom)?);
+                    added = Some(id);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cuda_sample_callbacks_stop_at_the_last_successful_step() -> rusty_md::Result<()> {
+    let Some(backend) = common::required_cuda() else {
+        return Ok(());
+    };
+    let backend = common::single_device(backend);
+    let cell = Cell::orthorhombic([512.; 3])?;
+    for sampling in [Sampling::Kinetic(1), Sampling::Energy(1), Sampling::Full(1)] {
+        let make = |hit: u64, ensemble| {
+            let mut gas = System::new(cell, ["Ar"; 2], vec![[0.; 3], [hit as f64, 0., 0.]])?;
+            gas.velocities[1][0] = if ensemble == Ensemble::Nve {
+                -1.
+            } else {
+                -0.003
+            };
+            let mut spec = SimulationSpec::new(
+                gas,
+                Potential::LennardJones {
+                    epsilon: 0.,
+                    sigma: 1.,
+                    cutoff: 1.5,
+                },
+            );
+            spec.dt = 1.;
+            spec.skin = 0.;
+            spec.ensemble = ensemble;
+            spec.start(backend, 1, sampling)
+        };
+        // A panic while delivering an earlier record must not expose
+        // a trajectory that has already hit a later numerical failure.
+        let mut interrupted = make(9, Ensemble::Nve)?;
+        let mut seen = Vec::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            interrupted.run_samples(93, |sample| {
+                seen.push(sample.step);
+                if sample.step == 3 {
+                    panic!("stop observation");
+                }
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(seen, [1, 2, 3]);
+        assert!(interrupted.try_sample()?.is_none());
+        assert!(interrupted.advance(1).is_err());
+        for hit in [1, 7, 8, 9, 16, 23, 31, 32, 33, 72] {
+            let mut md = make(hit, Ensemble::Nve)?;
+            let mut seen = Vec::new();
+            let err = md.run_samples(93, |s| seen.push(s.step)).unwrap_err();
+            assert!(err.to_string().contains("overlap"), "{err}");
+            assert_eq!(seen, (1..hit).collect::<Vec<_>>());
+            assert_eq!(md.step(), hit - 1);
+            assert!(md.try_sample()?.is_none());
+        }
+        for ensemble in [
+            Ensemble::NoseHoover {
+                temperature: 300.,
+                tau: 20.,
+            },
+            Ensemble::Svr {
+                temperature: 300.,
+                tau: 20.,
+                seed: 14,
+            },
+        ] {
+            let mut batch = make(150, ensemble)?;
+            let mut single = make(150, ensemble)?;
+            for md in [&mut batch, &mut single] {
+                md.advance(3)?;
+                md.set_temperature_expression("300 + (step < 49 || sqrt(48 - step))", &[])?;
+            }
+            let mut seen = Vec::new();
+            let err = batch.run_samples(93, |s| seen.push(s)).unwrap_err();
+            for row in seen {
+                single.advance(1)?;
+                assert_eq!(single.try_sample()?, Some(row));
+            }
+            assert_eq!(single.step(), 49);
+            assert_eq!(batch.step(), 49);
+            assert_eq!(err.to_string(), single.advance(1).unwrap_err().to_string());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cuda_kinetic_refresh_keeps_the_sampled_tree() -> rusty_md::Result<()> {
+    let Some(backend) = common::required_cuda() else {
+        return Ok(());
+    };
+    let backend = common::single_device(backend);
+    // Compare the single-block path, a full tile and two partial tails.
+    // The varied speeds make the sum sensitive to its grouping.
+    for n in [137, 256, 257, 1025] {
+        let cell = Cell::orthorhombic([n as f64 * 8., 16., 16.])?;
+        let positions = (0..n).map(|k| [k as f64 * 8. + 2., 8., 8.]).collect();
+        let mut state = System::new(cell, vec!["Ar"; n], positions)?;
+        for (i, v) in state.velocities.iter_mut().enumerate() {
+            *v = [
+                ((i * 13 + 19) % 97) as f64 * 0.00009,
+                ((i * 7 + 4) % 31) as f64 * 0.00002,
+                ((i * 47 + 1) % 103) as f64 * -0.00001,
+            ];
+        }
+        let spec = SimulationSpec::new(
+            state,
+            Potential::LennardJones {
+                epsilon: 0.,
+                sigma: 1.,
+                cutoff: 2.,
+            },
+        );
+        let make = |sampling| spec.clone().start(backend, 1, sampling);
+        let mut lazy = make(Sampling::None)?;
+        let mut sampled = make(Sampling::Full(1))?;
+        for ensemble in [
+            Ensemble::Nve,
+            Ensemble::NoseHoover {
+                temperature: 300.,
+                tau: 50.,
+            },
+            Ensemble::Nve,
+            Ensemble::Svr {
+                temperature: 300.,
+                tau: 50.,
+                seed: 163,
+            },
+        ] {
+            lazy.set_ensemble(ensemble)?;
+            sampled.set_ensemble(ensemble)?;
+            lazy.advance(33)?;
+            let mut rows = 0;
+            sampled.run_samples(11, |_| rows += 1)?;
+            sampled.run_samples(22, |_| rows += 1)?;
+            assert_eq!(rows, 33);
+            assert_eq!(
+                lazy.kinetic_energy()?,
+                sampled.kinetic_energy()?,
+                "n={n} {ensemble:?}"
+            );
+            assert_eq!(
+                lazy.try_system()?.velocities,
+                sampled.try_system()?.velocities
+            );
+            assert_eq!(
+                lazy.try_system()?.positions,
+                sampled.try_system()?.positions
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cuda_deferred_thermostats_resume_inside_a_batch() -> rusty_md::Result<()> {
+    let Some(backend) = common::required_cuda() else {
+        return Ok(());
+    };
+    let backend = common::single_device(backend);
+    // Nearly ballistic motion makes all atoms neighbors on step four.
+    // The pair of transverse coordinates rules out coincident positions.
+    // Cover both the joint finish/drift block and the separate launches.
+    for (n, skin) in [(137, 0.25), (417, 0.25), (417, 0.)] {
+        let cell = Cell::orthorhombic([131072., 16., 16.])?;
+        let positions = (0..n)
+            .map(|k| {
+                [
+                    65536. + 8. * (k as f64 - (n / 2) as f64),
+                    (k % 22) as f64 / 32.,
+                    (k / 22) as f64 / 32.,
+                ]
+            })
+            .collect();
+        let mut state = System::new(cell, vec!["Ar"; n], positions)?;
+        for (p, v) in state.positions.iter().zip(&mut state.velocities) {
+            v[0] = (65536. - p[0]) / 4.;
+        }
+        let mut spec = SimulationSpec::new(
+            state,
+            Potential::LennardJones {
+                epsilon: 0.,
+                sigma: 1.,
+                cutoff: 1.5,
+            },
+        );
+        spec.dt = 1.;
+        spec.skin = skin;
+        for ensemble in [
+            Ensemble::NoseHoover {
+                temperature: 300.,
+                tau: 1e10,
+            },
+            Ensemble::Svr {
+                temperature: 300.,
+                tau: 1e10,
+                seed: 39,
+            },
+        ] {
+            spec.ensemble = ensemble;
+            let make = || spec.clone().start(backend, 1, Sampling::Full(37));
+            let mut batch = make()?;
+            let mut single = make()?;
+            assert_eq!(batch.try_statistics()?.buffered_entries, 0);
+            let mut records = Vec::new();
+            batch.run_samples(74, |row| records.push(row))?;
+            let mut expected = Vec::new();
+            for step in 1..=74 {
+                single.advance(1)?;
+                if step == 4 {
+                    assert_eq!(single.try_statistics()?.buffered_entries, n * (n - 1));
+                }
+                expected.extend(single.try_sample()?);
+            }
+            assert_eq!(expected.len(), 2);
+            assert_eq!(records, expected);
+            assert_eq!(batch.try_system()?, single.try_system()?);
+            assert_eq!(batch.try_forces()?, single.try_forces()?);
+            assert_eq!(batch.try_sample()?, single.try_sample()?);
+            assert_eq!(batch.try_statistics()?.force_evaluations, 75);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_energy_only_finish_matches_full_observations() -> rusty_md::Result<()> {
+    let Some(backend) = common::required_cuda() else {
+        return Ok(());
+    };
+    // The energy-only finish has just two warps. Initcheck must also
+    // verify the shared load when the virial warps are absent.
+    let spec = SimulationSpec::new(common::argon(), common::laws()[0].clone());
+    let mut energy = spec.clone().start(backend, 1, Sampling::Energy(1))?;
+    let mut full = spec.start(backend, 1, Sampling::Full(1))?;
+    for step in 0..=3 {
+        if step != 0 {
+            energy.advance(1)?;
+            full.advance(1)?;
+        }
+        let mut expected = full.try_sample()?.unwrap();
+        assert!(expected.virial.take().is_some());
+        assert!(expected.potential.unwrap().is_finite());
+        assert_eq!(energy.try_sample()?, Some(expected));
+    }
+    Ok(())
+}
+
 #[test]
 fn queued_steps_resume_once_after_list_growth() -> rusty_md::Result<()> {
     // At step 8 every row goes from zero to 136 neighbors. The next
@@ -467,15 +1065,26 @@ fn queued_steps_resume_once_after_list_growth() -> rusty_md::Result<()> {
         // the same submitted window. A retry must publish only its final
         // completed sample. Compare against synchronous one-step reads.
         for sampling in [
+            Sampling::Kinetic(1),
+            Sampling::Energy(1),
+            Sampling::Full(1),
             Sampling::Kinetic(8),
             Sampling::Energy(11),
             Sampling::Full(8),
             Sampling::Full(13),
         ] {
+            let steps = if matches!(
+                sampling,
+                Sampling::Kinetic(1) | Sampling::Energy(1) | Sampling::Full(1)
+            ) {
+                73
+            } else {
+                16
+            };
             let start = || spec.clone().start(backend, 1, sampling);
             let mut reference = start()?;
             let mut expected = Vec::new();
-            for _ in 0..16 {
+            for _ in 0..steps {
                 reference.advance(1)?;
                 expected.extend(reference.try_sample()?);
             }
@@ -483,8 +1092,8 @@ fn queued_steps_resume_once_after_list_growth() -> rusty_md::Result<()> {
             let mut frames = start()?;
             let mut first = Vec::new();
             let mut second = Vec::new();
-            scalars.run_samples(16, |s| first.push(s))?;
-            frames.run(16, |f| second.push(f.sample))?;
+            scalars.run_samples(steps, |s| first.push(s))?;
+            frames.run(steps, |f| second.push(f.sample))?;
             assert_eq!(first, expected);
             assert_eq!(second, expected);
             for md in [&scalars, &frames] {
@@ -536,6 +1145,26 @@ fn queued_steps_resume_once_after_list_growth() -> rusty_md::Result<()> {
         let mut fast = spec.clone();
         for v in &mut fast.system.velocities {
             v[0] *= 2.;
+        }
+        #[cfg(feature = "cuda")]
+        if matches!(backend, Backend::Cuda(_)) {
+            // The fourth sample needs a larger list halfway through the
+            // first graph. Its dense RDF contributes to every later mean.
+            let run =
+                |prefix: &str| {
+                    let source = format!(
+                        "{prefix}\ncompute rdf cutoff 1.5 A bins 6 as g every 1 step\nrun 97 steps"
+                    );
+                    rusty_md::Protocol::from_spec(fast.clone(), &source, "sample-growth.rmd")?
+                        .execute(common::single_device(backend), 1, std::io::sink())
+                };
+            let grouped = run("")?;
+            let separate = run("output print step every 1 step")?;
+            assert_eq!(grouped.readings, separate.readings);
+            assert_eq!(grouped.readings["g"].samples, 97);
+            assert!(grouped.readings["g"].values.iter().any(|&v| v > 0.));
+            assert_eq!(grouped.simulation.statistics().force_evaluations, 98);
+            assert_eq!(grouped.simulation.system(), separate.simulation.system());
         }
         let mut batch = fast.clone().start(backend, 1, Sampling::Full(64))?;
         let mut split = fast.start(backend, 1, Sampling::Full(64))?;

@@ -1718,3 +1718,52 @@ fn pair_rows_follow_population_and_stride_changes() {
         }
     }
 }
+
+#[test]
+fn finite_pair_observables_can_exceed_half_the_binary64_range() {
+    // Summing both directed rows before halving can overflow either
+    // energy or virial even for an isolated, representable dimer.
+    for backend in backends() {
+        for (r, law) in [
+            (
+                1.,
+                Potential::Morse {
+                    depth: 4.514292885150251e306,
+                    alpha: 0.1,
+                    equilibrium: 21.,
+                    cutoff: 2.,
+                },
+            ),
+            (
+                0.9,
+                Potential::LennardJones {
+                    epsilon: 1e306,
+                    sigma: 1.,
+                    cutoff: 2.,
+                },
+            ),
+        ] {
+            let (energy, derivative) = untruncated(&law, r);
+            let system = System::new(
+                Cell::orthorhombic([16.; 3]).unwrap(),
+                ["Ar"; 2],
+                vec![[0.; 3], [r, 0., 0.]],
+            )
+            .unwrap();
+            let md = Simulation::new(
+                system,
+                law,
+                Settings {
+                    backend,
+                    ..Settings::default()
+                },
+            )
+            .unwrap();
+            let sample = md.sample().unwrap();
+            close(sample.potential.unwrap(), energy, 0., 1e-14);
+            close(sample.virial.unwrap()[0][0], -r * derivative, 0., 1e-14);
+            close(md.forces()[0][0], derivative, 0., 1e-14);
+            close(md.forces()[1][0], -derivative, 0., 1e-14);
+        }
+    }
+}

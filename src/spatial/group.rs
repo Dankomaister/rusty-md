@@ -482,7 +482,7 @@ impl Selection {
                     Force(k) => op.fill(out, t, f.map(|p| p[k])),
                     Mass => op.fill(out, t, masses),
                     Speed => op.fill(out, t, v.map(norm)),
-                    ForceNorm => op.fill(out, t, f.map(norm)),
+                    ForceNorm => op.fill(out, t, f.copied().map(crate::geometry::force_norm)),
                     Kinetic => op.fill(
                         out,
                         t,

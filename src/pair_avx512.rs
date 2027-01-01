@@ -288,7 +288,17 @@ impl<L: VectorLaw> Wide<L> {
             let [xx, yy, zz, xy, xz, yz] = virial.map(|v| 0.5 * _mm512_reduce_add_pd(v));
             out.virial = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]];
         }
-        if _mm512_cmp_pd_mask::<_CMP_LE_OQ>(closest, v(list.pair_guard)) != 0 {
+        // The two directed sums can overflow before halving even when
+        // the physical result fits. Replay with per-edge shares as for
+        // subnormal well depths, including any deferred boundary pairs.
+        if (E && !out.energy.is_finite())
+            || (W && !out.virial.iter().flatten().all(|w| w.is_finite()))
+        {
+            out.energy = 0.;
+            out.virial = [[0.; 3]; 3];
+            out.force.as_flattened_mut().fill(0.);
+            finish_borderline::<E, W, true>(&self.0, &view, f64::INFINITY, rows, out);
+        } else if _mm512_cmp_pd_mask::<_CMP_LE_OQ>(closest, v(list.pair_guard)) != 0 {
             finish_borderline::<E, W, true>(&self.0, &view, list.pair_guard, rows, out);
         }
     }

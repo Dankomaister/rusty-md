@@ -351,11 +351,18 @@ impl Analysis<'_> {
         by: i128,
         mut n: u128,
     ) -> Option<Path> {
-        if n > 1
-            && let Some(total) = series(body, index, i, by, n)
-        {
-            path.advance(total);
-            return Some(path);
+        if n > 1 {
+            path.slots[index] = None;
+            let range = Series {
+                index,
+                first: i,
+                stride: by,
+                n,
+            };
+            if let Some(total) = range.steps(body, self.spec, &mut path.slots, true) {
+                path.advance(u64::try_from(total).unwrap_or(u64::MAX));
+                return Some(path);
+            }
         }
         let mut exit = None;
         let mut extra = self.reserve(body, n.saturating_sub(1));
@@ -421,26 +428,92 @@ impl Analysis<'_> {
     }
 }
 
-// Sum a long sequence of split runs with a direct index duration as an
-// integer progression, including descending ranges.
-fn series(body: &Block, index: usize, first: i128, stride: i128, n: u128) -> Option<u64> {
-    let mut total = 0_u128;
-    for stmt in body {
-        match &stmt.instruction {
-            Instruction::Continue => break,
-            Instruction::Run(len) if len.unit.is_none() && len.value.slot() == Some(index) => {
-                let last = first.checked_add(stride.checked_mul(i128::try_from(n - 1).ok()?)?)?;
-                let sum = u128::try_from(first)
-                    .ok()?
-                    .checked_add(u128::try_from(last).ok()?)?;
-                total = total.saturating_add(sum.saturating_mul(n) / 2);
-            }
-            Instruction::Run(len) => {
-                total = total
-                    .saturating_add(n.saturating_mul(u128::from(len.fixed?.deadline(0, 1)?.step)))
-            }
-            _ => return None,
+// Sum run-only loops without walking their index range. Each comparison
+// partitions the current progression into at most three disjoint parts.
+// A nested guard can add at most two new boundaries across all parts.
+// For mutations, live guards and conditional transfers use the bounded
+// path analysis above instead.
+#[derive(Clone, Copy)]
+struct Series {
+    index: usize,
+    first: i128,
+    stride: i128,
+    n: u128,
+}
+
+impl Series {
+    fn at(self, offset: u128) -> Option<i128> {
+        let d = self.stride.unsigned_abs().checked_mul(offset)?;
+        if self.stride > 0 {
+            self.first.checked_add_unsigned(d)
+        } else {
+            self.first.checked_sub_unsigned(d)
         }
     }
-    Some(u64::try_from(total).unwrap_or(u64::MAX))
+
+    fn steps(
+        self,
+        body: &Block,
+        spec: &SimulationSpec,
+        slots: &mut [Option<Number>],
+        outer: bool,
+    ) -> Option<u128> {
+        use Instruction::*;
+        let mut total = 0_u128;
+        for stmt in body {
+            let steps = match &stmt.instruction {
+                Continue if outer => break,
+                Run(len) if self.n == 1 && len.fixed.is_none() => {
+                    // A guard isolated this index. Evaluate its duration with
+                    // ordinary typed arithmetic and physical-time rounding.
+                    // Restore the unknown index before visiting another part.
+                    slots[self.index] = Some(Number::Int(self.first));
+                    let value = len.value.known(spec, slots);
+                    slots[self.index] = None;
+                    let period =
+                        schedule::Period::new(value.ok()??, len.unit, spec.dt, false).ok()?;
+                    u128::from(period.deadline(0, 1)?.step)
+                }
+                Run(len) if len.unit.is_none() && len.value.slot() == Some(self.index) => {
+                    let sum = u128::try_from(self.first)
+                        .ok()?
+                        .checked_add(u128::try_from(self.at(self.n - 1)?).ok()?)?;
+                    sum.saturating_mul(self.n) / 2
+                }
+                Run(len) => self
+                    .n
+                    .saturating_mul(u128::from(len.fixed?.deadline(0, 1)?.step)),
+                If(cond, yes, no) => {
+                    let (pivot, test) = cond.index_guard(self.index, spec, slots)?;
+                    let before = if (self.stride > 0 && pivot > self.first)
+                        || (self.stride < 0 && pivot < self.first)
+                    {
+                        self.first
+                            .abs_diff(pivot)
+                            .div_ceil(self.stride.unsigned_abs())
+                            .min(self.n)
+                    } else {
+                        0
+                    };
+                    let after = before + u128::from(before < self.n && self.at(before)? == pivot);
+                    let mut sum = 0_u128;
+                    for (start, end) in [(0, before), (before, after), (after, self.n)] {
+                        if start < end {
+                            let part = Self {
+                                first: self.at(start)?,
+                                n: end - start,
+                                ..self
+                            };
+                            let branch = if test(part.first) { yes } else { no };
+                            sum = sum.saturating_add(part.steps(branch, spec, slots, false)?);
+                        }
+                    }
+                    sum
+                }
+                _ => return None,
+            };
+            total = total.saturating_add(steps);
+        }
+        Some(total)
+    }
 }

@@ -1540,6 +1540,103 @@ fn masked_batches_respect_species_and_do_not_repeat_zbl() {
     }
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_thermostats_resume_inside_a_queued_nep_segment() -> rusty_md::Result<()> {
+    use rusty_md::{Cell, Ensemble, KB, Sampling, SimulationSpec};
+    let Some(backend) = required_cuda() else {
+        return Ok(());
+    };
+    // At step five all 136 other atoms enter each row. This exceeds
+    // both initial buffers in the middle of an eight-step graph. Keep
+    // the bath weak enough for the compression to occur with either
+    // thermostat. The transverse offsets rule out coincident atoms.
+    const N: usize = 137;
+    let cell = Cell::orthorhombic([65536., 16., 16.])?;
+    let positions = (0..N)
+        .map(|k| [4. * k as f64, (k % 13) as f64 / 16., (k / 13) as f64 / 16.])
+        .collect();
+    let mut system = System::new(cell, ["C"; N], positions)?;
+    for (p, v) in system.positions.iter().zip(&mut system.velocities) {
+        v[0] = (272. - p[0]) / 5.;
+    }
+    let temperature = system.kinetic_energy() / (1.5 * N as f64 * KB);
+    let tau = 1e6;
+    let mut spec = SimulationSpec::new(system, minimal(false));
+    spec.skin = 0.;
+    spec.dt = 1.;
+    for bath in [
+        Ensemble::Nve,
+        Ensemble::NoseHoover { temperature, tau },
+        Ensemble::Svr {
+            temperature,
+            tau,
+            seed: 812,
+        },
+    ] {
+        spec.ensemble = bath;
+        let start = || spec.clone().start(backend, 1, Sampling::Full(67));
+        let mut serial = start()?;
+        assert_eq!(serial.try_statistics()?.buffered_entries, 0);
+        let mut samples = Vec::new();
+        for step in 1..=134 {
+            serial.advance(1)?;
+            if step == 5 {
+                assert_eq!(serial.try_statistics()?.buffered_entries, N * (N - 1));
+            }
+            samples.extend(serial.try_sample()?);
+        }
+        assert_eq!(samples.len(), 2);
+        let mut batch = start()?;
+        batch.advance(134)?;
+        let mut queued = start()?;
+        let mut actual = Vec::new();
+        queued.run_samples(134, |s| actual.push(s))?;
+        assert_eq!(actual, samples);
+        for md in [&batch, &queued] {
+            assert_eq!(md.step(), 134);
+            assert_eq!(md.try_system()?, serial.try_system()?);
+            assert_eq!(md.try_sample()?, serial.try_sample()?);
+            assert_eq!(md.try_forces()?, serial.try_forces()?);
+            same_work(md.try_statistics()?, serial.try_statistics()?);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_nep_collision_stops_after_the_last_completed_step() -> rusty_md::Result<()> {
+    let Some(backend) = required_cuda() else {
+        return Ok(());
+    };
+    // The overlap at step 72 interrupts a graph after the first callback.
+    // Try periods on both sides of the graph reuse threshold.
+    let mut system = System::new(
+        rusty_md::Cell::orthorhombic([256.; 3])?,
+        ["C"; 2],
+        vec![[0.; 3], [72., 0., 0.]],
+    )?;
+    system.velocities[1][0] = -1.;
+    let mut spec = rusty_md::SimulationSpec::new(system, minimal(false));
+    spec.dt = 1.;
+    for period in [37, 67] {
+        let mut run = spec
+            .clone()
+            .start(backend, 1, rusty_md::Sampling::Full(period))?;
+        let mut observed = Vec::new();
+        let error = run
+            .run_samples(134, |sample| observed.push(sample.step))
+            .unwrap_err();
+        assert!(error.to_string().contains("overlap"), "{error}");
+        assert_eq!(observed, [period]);
+        assert_eq!(run.step(), 71);
+        assert_eq!(run.try_sample()?, None);
+        assert!(run.advance(1).is_err());
+    }
+    Ok(())
+}
+
 #[test]
 fn aggregate_workspace_grows_inside_a_replayed_run() -> rusty_md::Result<()> {
     // At setup the largest row has 70 edges, but 52 rows are empty.
@@ -1649,6 +1746,131 @@ fn short_and_dense_rows_alternate_in_the_same_trajectory() -> rusty_md::Result<(
         assert_eq!(batch.try_system()?, observed.try_system()?);
         assert_eq!(batch.try_sample()?, observed.try_sample()?);
         assert_eq!(batch.try_forces()?, observed.try_forces()?);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn unbuffered_nep_edits_cross_the_slab_threshold() -> rusty_md::Result<()> {
+    let Some(backend) = common::required_cuda() else {
+        return Ok(());
+    };
+    // At 768 atoms the last word fills and the periodic mask is enabled.
+    // Test separations one ulp below, at and one ulp above the cutoff
+    // across a periodic face. The list includes the exact tie.
+    let fit: Nep4 = "nep4 1 C\ncutoff 2.5 2 0 0\nn_max 0 0\nbasis_size 0 0\n\
+                     l_max 1 0 0\nANN 1 0\n1 1 0 1 0 1 1 1 1"
+        .parse()?;
+    let cutoff = 2.5_f64;
+    let gaps = [cutoff.next_down(), cutoff, cutoff.next_up(), 1.25];
+    let mut xyz = Vec::new();
+    for i in 0..384 {
+        let y = 8. * i as f64;
+        xyz.extend([[32., y, 0.], [gaps[i % 4], y, 0.]]);
+    }
+    let last = xyz.pop().unwrap();
+    let mut sim = Simulation::new(
+        System::new(
+            rusty_md::Cell::orthorhombic([32., 3200., 32.])?,
+            vec!["C"; xyz.len()],
+            xyz,
+        )?,
+        fit.clone(),
+        Settings {
+            backend,
+            skin: 0.,
+            sampling: rusty_md::Sampling::Full(1),
+            ..Settings::default()
+        },
+    )?;
+    let entries = 96 * 3 * 2;
+    assert_eq!(sim.try_statistics()?.buffered_entries, entries - 2);
+    let id = sim.insert(rusty_md::Atom::new("C", last)?)?;
+    assert_eq!(sim.try_statistics()?.buffered_entries, entries);
+    let forces = sim.try_forces()?.to_vec();
+    assert!(forces.last().unwrap()[0].abs() > 0.);
+    sim.delete(id)?;
+    assert_eq!(sim.try_statistics()?.buffered_entries, entries - 2);
+    sim.insert(rusty_md::Atom::new("C", last)?)?;
+    assert_eq!(sim.try_statistics()?.buffered_entries, entries);
+    assert_eq!(sim.try_forces()?, forces);
+    sim.run(1, |frame| assert_fresh(&fit, frame))?;
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn intermixed_nep_rows_survive_growth_and_edits() -> rusty_md::Result<()> {
+    let Some(backend) = common::required_cuda() else {
+        return Ok(());
+    };
+    // Interleave degrees 0..5 across the four-lane boundary. A large
+    // cluster forces the initial 64-slot list to grow. Both tails are
+    // partial, and removing one site changes which end owns its molecule.
+    let fit: Nep4 = concat!(
+        "nep4 1 C\ncutoff 2 0.9 0 0\nn_max 0 0\nbasis_size 0 0\n",
+        "l_max 1 0 0\nANN 1 0\n0.01 0.001 0 1 0 1 1 1 1"
+    )
+    .parse()?;
+    let mut xyz = Vec::new();
+    for k in 0..85 {
+        xyz.push([
+            0.2 * (k % 4) as f64,
+            0.2 * (k / 4 % 4) as f64,
+            0.2 * (k / 16) as f64,
+        ]);
+    }
+    for g in 0..270 {
+        for i in 0..=g % 6 {
+            xyz.push([4. * (g + 1) as f64, i as f64 * 0.25, 0.]);
+        }
+    }
+    let mut system = System::new(
+        rusty_md::Cell::orthorhombic([1100., 12., 12.])?,
+        vec!["C"; xyz.len()],
+        xyz,
+    )?;
+    system.masses.fill(1e8);
+    let mut kinetic = Simulation::new(
+        system.clone(),
+        fit.clone(),
+        Settings {
+            backend,
+            skin: 0.1,
+            sampling: rusty_md::Sampling::Kinetic(2),
+            ..Settings::default()
+        },
+    )?;
+    let mut sim = Simulation::new(
+        system,
+        fit.clone(),
+        Settings {
+            backend,
+            skin: 0.1,
+            sampling: rusty_md::Sampling::Full(1),
+            ..Settings::default()
+        },
+    )?;
+    let degrees = 85 * 84 + 45 * 70;
+    for entries in [degrees, degrees - 10] {
+        if entries != degrees {
+            let last = *sim.try_system()?.ids.last().unwrap();
+            sim.delete(last)?;
+            kinetic.delete(last)?;
+        }
+        assert_eq!(sim.statistics().buffered_entries, entries);
+        assert_eq!(kinetic.statistics().buffered_entries, entries);
+        sim.run(2, |f| assert_fresh(&fit, f))?;
+        // The combined force gather and kick publishes both force-only
+        // and kinetic steps. Full sampling uses the separate launches.
+        kinetic.advance(2)?;
+        assert_eq!(kinetic.try_system()?, sim.try_system()?);
+        assert_eq!(kinetic.try_forces()?, sim.try_forces()?);
+        assert_eq!(
+            kinetic.try_sample()?.unwrap().kinetic,
+            sim.try_sample()?.unwrap().kinetic
+        );
     }
     Ok(())
 }

@@ -1,13 +1,15 @@
-//! Keep the scalar ABI and the device entry points in a single declaration.
+//! Keep the launch ABI and the device entry points in a single declaration.
 //! At the pinned revision the generated synchronous launchers build a Vec
 //! of argument pointers on every call. Use the same embedded module loader
 //! and cuda-core stream launcher with a fixed array for each signature.
-//! Only plain scalar kernel arguments are allowed, never slices or tuples.
+//! Pass scalars and fixed-layout repr(C) DeviceCopy values by value.
+//! Slices and tuples would require a different marshalling convention.
 
 macro_rules! device_program {
     ($(#[kernel] pub fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $body:block)*) => {
         #[cuda_module]
         #[expect(dead_code, reason = "the generated Vec launchers only check ABI types")]
+        #[expect(clippy::too_many_arguments, reason = "each launch argument is a separate ABI field")]
         mod entries {
             use super::*;
             $(#[kernel] pub fn $name($($arg: $ty),*) $body)*
@@ -48,7 +50,7 @@ macro_rules! device_program {
                             &CudaStream, LaunchConfig, $($ty),*) -> Result<(), DriverError>
                             = super::entries::LoadedModule::$name;
                         let mut parameters = [$((&raw mut $arg).cast()),*];
-                        // SAFETY: Each argument is one scalar of the exact type in the
+                        // SAFETY: Each argument is one value of the exact type in the
                         // kernel declaration above. cuLaunchKernel consumes the stack
                         // array and copies the values before returning. Device lifetimes
                         // and the indexing contract are the caller's responsibility.
